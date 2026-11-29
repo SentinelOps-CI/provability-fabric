@@ -2,7 +2,7 @@
 // Native entrypoint qualification. Disposable PostgreSQL and independent local
 // RSA issuer only. No mock middleware, database-context function or IdP.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:https";
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -68,16 +68,37 @@ function positive(result) {
   assert(result.body && !result.body.errors, "positive GraphQL execution");
   return result.body.data;
 }
-async function runProfile(profile, entry, port, exercise, extraEnv = {}) {
-  let exited = false;
-  const child = spawn(process.execPath, [entry], {
-    env: { ...process.env, PROFILE: profile, PF_PROFILE: profile, NODE_ENV: "production",
+// Image-mode production probes execute the image's actual default CMD.
+// The allowlisted environment excludes administrative fixture credentials.
+function startProfile(profile, entry, port, extraEnv = {}) {
+  const env = { ...process.env, PROFILE: profile, PF_PROFILE: profile, NODE_ENV: "production",
       PORT: String(port), AUTH0_DOMAIN: "fixture.invalid", AUTH0_AUDIENCE: audience,
       JWKS_URI: "https://127.0.0.1:" + jwks.address().port + "/.well-known/jwks.json",
       NODE_EXTRA_CA_CERTS: tlsDir + "/cert.pem", CERTIFICATE_PINS: "",
       ...(profile === "production" ? { DATABASE_URL: servingUrl.toString() } : {}), ...extraEnv,
-    }, stdio: ["ignore", "pipe", "pipe"],
-  });
+  };
+  const image = process.env.PF_LEDGER_CONTAINER_IMAGE;
+  if (profile === "production" && image) {
+    const name = "pf-ledger-native-" + randomBytes(8).toString("hex");
+    env.NODE_EXTRA_CA_CERTS = "/run/pf-fixture-ca.pem";
+    const keys = ["DATABASE_URL", "PORT", "AUTH0_DOMAIN", "AUTH0_AUDIENCE", "JWKS_URI",
+      "NODE_EXTRA_CA_CERTS", "CERTIFICATE_PINS"];
+    const args = ["run", "--rm", "--network", "host", "--name", name,
+      "--mount", "type=bind,src=" + tlsDir + "/cert.pem,dst=/run/pf-fixture-ca.pem,readonly",
+      ...keys.flatMap(key => ["-e", key]), image];
+    const child = spawn("docker", args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    return { child, cleanup: () => {
+      const result = spawnSync("docker", ["rm", "-f", name], { encoding: "utf8", timeout: 10000 });
+      if (result.status !== 0 && !/No such container/.test(result.stderr ?? "")) {
+        throw new Error("Failed to clean up qualification container");
+      }
+    } };
+  }
+  return { child: spawn(process.execPath, [entry], { env, stdio: ["ignore", "pipe", "pipe"] }), cleanup: () => {} };
+}
+async function runProfile(profile, entry, port, exercise, extraEnv = {}) {
+  let exited = false;
+  const { child, cleanup } = startProfile(profile, entry, port, extraEnv);
   child.on("exit", () => { exited = true; });
   // Preserve bounded process diagnostics, never send credentials to the logger.
   let logs = "";
@@ -113,6 +134,7 @@ async function runProfile(profile, entry, port, exercise, extraEnv = {}) {
       await Promise.race([done, delay(3000)]);
       if (!exited) { child.kill("SIGKILL"); await done; }
     }
+    cleanup();
     if (failed || checks.some(c => !c.pass)) console.error("Bounded entrypoint diagnostics:", logs);
   }
 }
@@ -172,10 +194,8 @@ try {
     assert.deepEqual(positive(await request(port, "{ capsules { hash tenantId } }", token)), { capsules: [{ hash: "native-hash-a", tenantId: "native-a" }] });
   }));
   await check("production refuses migration owner before serving", async () => {
-    const child = spawn(process.execPath, ["dist/index.js"], {
-      env: { ...process.env, PROFILE: "production", PF_PROFILE: "production", NODE_ENV: "production",
-        DATABASE_URL: ownerUrl.toString(), PORT: "18405", AUTH0_DOMAIN: "fixture.invalid", AUTH0_AUDIENCE: audience },
-      stdio: ["ignore", "pipe", "pipe"],
+    const { child, cleanup } = startProfile("production", "dist/index.js", 18405, {
+      DATABASE_URL: ownerUrl.toString(),
     });
     let logs = "";
     for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { logs = (logs + data).slice(-12000); });
@@ -187,6 +207,7 @@ try {
       assert(!logs.includes("Ledger service ready"));
     } finally {
       if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await done; }
+      cleanup();
     }
   });
   await check("production actual entrypoint", () => runProfile("production", "dist/index.js", 18403, async port => {
@@ -336,5 +357,5 @@ try {
     if (jwks.listening) await new Promise(resolve => jwks.close(resolve));
   }
 }
-console.log(JSON.stringify({ checks, jwksRequests }));
+console.log(JSON.stringify({ checks, jwksRequests, productionTransport: process.env.PF_LEDGER_CONTAINER_IMAGE ? "image-default-command" : "native" }));
 assert(checks.length === 33 && checks.every(c => c.pass), "native entrypoint qualification failed");

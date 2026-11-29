@@ -17,7 +17,11 @@ permissions:
 jobs:
   entrypoints:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [native, image]
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:15
@@ -55,10 +59,14 @@ jobs:
         env:
           PF_LEDGER_RLS_FIXTURE: '1'
         run: node tests/qualify-tenant-rls.mjs
+      - name: Build the locked production image
+        if: matrix.transport == 'image'
+        run: docker build -t pf-ledger-native:qualification runtime/ledger
       - name: Exercise actual simple, development and production entrypoints
         working-directory: runtime/ledger
         env:
           PF_LEDGER_RLS_FIXTURE: '1'
+          PF_LEDGER_TEST_TRANSPORT: ${{ matrix.transport }}
         run: |
           set -euo pipefail
           umask 077
@@ -67,6 +75,11 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' \
             -addext 'subjectAltName=IP:127.0.0.1' \
             -keyout "$PF_TEST_TLS_DIR/key.pem" -out "$PF_TEST_TLS_DIR/cert.pem" >/dev/null 2>&1
+          if [[ "$PF_LEDGER_TEST_TRANSPORT" == image ]]; then
+            # Mount only the public issuer certificate into the serving image.
+            chmod 644 "$PF_TEST_TLS_DIR/cert.pem"
+            export PF_LEDGER_CONTAINER_IMAGE=pf-ledger-native:qualification
+          fi
           node tests/qualify-native-graphql-entrypoints.mjs
       - name: Verify immutable manifests and locks
         if: always()

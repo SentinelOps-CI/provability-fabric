@@ -43,4 +43,6 @@ ENV PROFILE=production
 RUN chown -R node:node /app
 USER node
 
-CMD ["sh", "-c", "npx prisma migrate deploy && node dist/index.js"] 
+# Production serving must never run administrative schema migrations.
+# Apply migrations in a separate one-shot deployment job using the same image.
+CMD ["node", "dist/index.js"]
