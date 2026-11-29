@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Ledger native resolution candidate
+on:
+  pull_request:
+    branches: [security/ledger-dependency-qualification-20261129]
+    paths:
+      - 'scripts/resolve_ledger_dependency_candidate.sh'
+      - '.github/workflows/ledger-native-resolution.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Resolve native candidate and execute regression gates
+        run: |
+          set -euo pipefail
+          bash scripts/resolve_ledger_dependency_candidate.sh "$RUNNER_TEMP/ledger-resolution"
+      - name: Preserve native candidate and audit records
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ledger-native-resolution-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/ledger-resolution
+          if-no-files-found: error
