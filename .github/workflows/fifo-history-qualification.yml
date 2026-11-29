@@ -6,11 +6,33 @@ on:
     paths:
       - 'runtime/sidecar-watcher/src/concurrency.rs'
       - 'runtime/sidecar-watcher/examples/queue_performance_diagnostic.rs'
+      - 'runtime/sidecar-watcher/formal/ShortSectionMutex.lean'
       - '.github/workflows/fifo-history-qualification.yml'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  abstract-lock-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check finite lock-transition model with pinned Lean
+        env:
+          ELAN_INIT_REF: v4.2.1
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_INIT_REF}/elan-init.sh" | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          toolchain="$(tr -d '\n\r' < lean-toolchain)"
+          elan toolchain install "$toolchain"
+          lean --version
+          lean -DwarningAsError=true runtime/sidecar-watcher/formal/ShortSectionMutex.lean | tee "$RUNNER_TEMP/fifo-lean-axioms.txt"
+          grep -F 'PF.Sidecar.ShortSectionMutex.reachable_exclusive' "$RUNNER_TEMP/fifo-lean-axioms.txt"
+          grep -F 'PF.Sidecar.ShortSectionMutex.invalid_acquisition_detected' "$RUNNER_TEMP/fifo-lean-axioms.txt"
+          if grep -Fq sorryAx "$RUNNER_TEMP/fifo-lean-axioms.txt"; then exit 1; fi
   qualify:
     strategy:
       fail-fast: false
@@ -58,6 +80,31 @@ jobs:
               out.writerow(("backend", "value_type", "wrapper", "reference", "round", "push_ns", "pop_ns"))
               out.writerows(parsed)
           print("PASS: 360 factorial timing pairs, all FIFO outputs verified")
+          PY
+      - name: Measure contended workload diagnostics even after rejection
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p sidecar-watcher --lib concurrency::tests::test_fifo_contended_diagnostics -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/fifo-history/contended.txt"
+          python3 - <<'PY'
+          import csv, os, re
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "fifo-history"
+          rows = list(csv.reader(re.findall(r"PF_FIFO_CONTENDED,([^\r\n]+)", (root / "contended.txt").read_text())))
+          expected = {(b, str(p), str(c), str(r)) for b in ("candidate", "crossbeam") for p,c in ((1,1),(4,1),(4,4)) for r in range(6)}
+          assert len(rows) == 36 and {tuple(row[:4]) for row in rows} == expected
+          for row in rows:
+              assert len(row) == 10
+              p, c, r, total, elapsed, minimum, maximum, push_retries, pop_retries = map(int, row[1:])
+              assert total == p * 5000 and elapsed > 0
+              assert 0 <= minimum <= maximum <= total
+              assert minimum * c <= total <= maximum * c
+              assert push_retries >= 0 and pop_retries >= 0
+          with (root / "contended.csv").open("w", newline="") as f:
+              out = csv.writer(f)
+              out.writerow(("backend", "producers", "consumers", "round", "deliveries", "elapsed_ns", "min_consumer_deliveries", "max_consumer_deliveries", "push_retries", "pop_retries"))
+              out.writerows(rows)
+          print("PASS: 36 complete contention records")
           PY
       - name: Collect paired diagnostics even after failed release gate
         if: ${{ !cancelled() }}

@@ -55,3 +55,20 @@ pairs per runner). Finite tests and the documented unsafe trait argument
 are not a machine-checked Rust memory-model proof. Before integration,
 require the unchanged release gate on both images, existing FIFO histories,
 contention characterization and independent review of the raw mutex.
+
+The follow-up qualification also runs 36 complete contended workload
+measurements per runner: candidate and exact Crossbeam capacity control,
+1/1, 4/1 and 4/4 producers/consumers, six rotated rounds. Every delivered
+value is independently checked for exactly-once delivery. Record elapsed
+time, per-consumer minimum/maximum delivery counts and retries. These
+diagnostics include the common completion counter and scheduler overhead;
+they are not uncontended timing samples or a fairness guarantee.
+
+A separate Lean 4.7.0 model checks preservation of an atomic lock-word/
+three-contender ownership invariant for every abstract state and action,
+and arbitrary finite reachable traces. A guard-bypass mutation demonstrates
+that the invariant rejects two owners. It assumes atomic acquisition and
+owner-only release. It does not certify the Rust unsafe implementation,
+memory ordering, lock_api integration, scheduler progress or performance.
+The dedicated qualification job must compile the model with no sorryAx;
+its execution result is pending.

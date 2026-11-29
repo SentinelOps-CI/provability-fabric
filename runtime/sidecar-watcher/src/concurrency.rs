@@ -1059,6 +1059,119 @@ mod tests {
         }
     }
 
+    // Compare the candidate with the previous Crossbeam implementation under
+    // concurrent workloads, separately from the original release gate. Timing
+    // includes the shared completion counter, barriers and thread joins.
+    #[test]
+    #[ignore = "explicit release-only contention diagnostic"]
+    fn test_fifo_contended_diagnostics() {
+        assert!(!cfg!(debug_assertions), "release build required");
+        const ITEMS: usize = 5000;
+        const ROUNDS: usize = 6;
+        const SLOTS: usize = 128;
+        trait ConcurrentQueue: Send + Sync + 'static {
+            fn push(&self, item: usize) -> Result<(), usize>;
+            fn pop(&self) -> Option<usize>;
+        }
+        impl ConcurrentQueue for LockFreeRingBuffer<usize> {
+            fn push(&self, item: usize) -> Result<(), usize> { self.push(item) }
+            fn pop(&self) -> Option<usize> { self.pop() }
+        }
+        impl ConcurrentQueue for crossbeam_queue::ArrayQueue<usize> {
+            fn push(&self, item: usize) -> Result<(), usize> { self.push(item) }
+            fn pop(&self) -> Option<usize> { self.pop() }
+        }
+
+        fn measure<Q: ConcurrentQueue>(
+            queue: Q, producers: usize, consumers: usize,
+        ) -> (u128, usize, usize, usize, usize) {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let queue = Arc::new(queue);
+                let total = producers * ITEMS;
+                let barrier = Arc::new(std::sync::Barrier::new(producers + consumers + 1));
+                let popped = Arc::new(AtomicUsize::new(0));
+                let mut producers_handles = Vec::new();
+                let mut consumers_handles = Vec::new();
+                for producer in 0..producers {
+                    let (queue, barrier) = (Arc::clone(&queue), Arc::clone(&barrier));
+                    producers_handles.push(thread::spawn(move || {
+                        let mut retries = 0usize;
+                        barrier.wait();
+                        for item in 0..ITEMS {
+                            let mut value = producer * ITEMS + item;
+                            loop {
+                                match queue.push(value) {
+                                    Ok(()) => break,
+                                    Err(returned) => {
+                                        value = returned;
+                                        retries += 1;
+                                        thread::yield_now();
+                                    }
+                                }
+                            }
+                        }
+                        retries
+                    }));
+                }
+                for _ in 0..consumers {
+                    let (queue, barrier, popped) =
+                        (Arc::clone(&queue), Arc::clone(&barrier), Arc::clone(&popped));
+                    consumers_handles.push(thread::spawn(move || {
+                        let mut values = Vec::with_capacity(total);
+                        let mut retries = 0usize;
+                        barrier.wait();
+                        while popped.load(Ordering::Acquire) < total {
+                            if let Some(value) = queue.pop() {
+                                values.push(value);
+                                popped.fetch_add(1, Ordering::AcqRel);
+                            } else {
+                                retries += 1;
+                                thread::yield_now();
+                            }
+                        }
+                        (values, retries)
+                    }));
+                }
+                let start = Instant::now();
+                barrier.wait();
+                let push_retries: usize = producers_handles.into_iter()
+                    .map(|h| h.join().unwrap()).sum();
+                let results: Vec<_> = consumers_handles.into_iter()
+                    .map(|h| h.join().unwrap()).collect();
+                let elapsed = start.elapsed().as_nanos();
+                let min_deliveries = results.iter().map(|r| r.0.len()).min().unwrap();
+                let max_deliveries = results.iter().map(|r| r.0.len()).max().unwrap();
+                let pop_retries = results.iter().map(|r| r.1).sum();
+                let mut values: Vec<_> = results.into_iter().flat_map(|r| r.0).collect();
+                values.sort_unstable();
+                assert_eq!(values, (0..total).collect::<Vec<_>>());
+                assert!(queue.pop().is_none());
+                tx.send((elapsed, min_deliveries, max_deliveries, push_retries, pop_retries)).unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("contended diagnostic failed or stalled")
+        }
+
+        for round in 0..ROUNDS {
+            for (producers, consumers) in [(1, 1), (4, 1), (4, 4)] {
+                for offset in 0..2 {
+                    let crossbeam = (round + offset) % 2 != 0;
+                    let result = if crossbeam {
+                        measure(crossbeam_queue::ArrayQueue::new(SLOTS - 1), producers, consumers)
+                    } else {
+                        measure(LockFreeRingBuffer::new(SLOTS), producers, consumers)
+                    };
+                    println!("PF_FIFO_CONTENDED,{},{},{},{},{},{},{},{},{},{}",
+                        if crossbeam { "crossbeam" } else { "candidate" },
+                        producers, consumers, round, producers * ITEMS,
+                        result.0, result.1, result.2, result.3, result.4);
+                }
+            }
+        }
+        println!("PASS: 36 contended workload measurements, all deliveries verified");
+    }
+
     #[test]
     fn test_performance_benchmark() {
         // Capacity must exceed push count: single-threaded push cannot drain while filling.
