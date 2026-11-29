@@ -5,6 +5,7 @@ on:
     branches: [security/ledger-dependency-qualification-20261129]
     paths:
       - 'scripts/resolve_ledger_dependency_candidate.sh'
+      - 'scripts/qualify_ledger_graphql_http.mjs'
       - '.github/workflows/ledger-native-resolution.yml'
   workflow_dispatch:
 permissions:
@@ -19,7 +20,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
       - name: Resolve native candidate and execute regression gates
         run: |
           set -euo pipefail

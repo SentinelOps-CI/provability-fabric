@@ -20,13 +20,13 @@ assert set(changed) == {"runtime/ledger/src/simple-server.ts",
                         "runtime/ledger/src/profiles/dev.ts",
                         "runtime/ledger/src/profiles/production.ts"}, changed
 PY
-# The first native resolution chose Apollo 5.5.2 with utils 12.0.1,
-# still affected by GHSA-c4qx-w738-7hr3. Apollo permits 10.9.1,
-# while its resolved merge/schema packages need ^12.0.1. Pin the
-# former as an explicit resolution constraint and let npm resolve
-# the latter separately. Verify every affected edge and audit again.
-# Align the four shared dev tools to the previously resolved workspace
-# versions, preserving explicit parity across both standalone paths.
+# The two observed advisories cover Apollo 5.5.2's entire utils range.
+# Capture current registry metadata, then qualify a narrowly scoped,
+# explicit compatibility override. This is NOT an upstream-supported range.
+npm view @apollo/server@5 version dependencies engines --json > "$out/apollo-registry.json"
+npm view @graphql-tools/utils@12.1.0 version engines dependencies --json > "$out/utils-registry.json"
+# Align shared dev tools and use Node 22 for the workspace and ledger.
+export npm_config_engine_strict=true
 python3 - <<'PY'
 import json
 from pathlib import Path
@@ -38,6 +38,24 @@ for name in ("runtime/ledger/package.json", "core/sdk/typescript/package.json"):
         assert key in data["devDependencies"]
         data["devDependencies"][key] = version
     path.write_text(json.dumps(data, indent=2) + "\n")
+for name in ("package.json", "runtime/ledger/package.json"):
+    path = Path(name)
+    data = json.loads(path.read_text())
+    data["engines"]["node"] = ">=22.15.0"
+    overrides = data.setdefault("overrides", {})
+    assert "@apollo/server" not in overrides
+    overrides["@apollo/server"] = {"@graphql-tools/utils": "12.1.0"}
+    path.write_text(json.dumps(data, indent=2) + "\n")
+path = Path("runtime/ledger/Dockerfile")
+text = path.read_text()
+assert text.count("node:20-bookworm-slim") == 2
+path.write_text(text.replace("node:20-bookworm-slim", "node:22-bookworm-slim"))
+for name in (".github/workflows/ledger-dependency-qualification.yml",
+             ".github/workflows/reusable-ci-go-node.yml"):
+    path = Path(name)
+    text = path.read_text()
+    path.write_text(text.replace("node-version: '20'", "node-version: '22'")
+                        .replace('node-version: "20"', 'node-version: "22"'))
 PY
 (
   cd core/sdk/typescript
@@ -47,7 +65,7 @@ PY
 (
   cd runtime/ledger
   npm install --workspaces=false --package-lock-only --ignore-scripts --save-exact --no-audit --no-fund \
-    '@apollo/server@5.5.2' '@as-integrations/express4@1.1.2' 'graphql@16.15.0' 'morgan@1.12.1' '@graphql-tools/utils@10.9.1'
+    '@apollo/server@5.5.2' '@as-integrations/express4@1.1.2' 'graphql@16.15.0' 'morgan@1.12.1'
   if npm audit fix --workspaces=false --package-lock-only --ignore-scripts --no-fund --json > "$out/standalone-fix.json"; then
     echo "Standalone audit fix exited zero"
   else
@@ -68,6 +86,7 @@ fi
 git diff --binary > "$out/candidate.patch"
 git diff --name-only > "$out/changed-files.txt"
 mkdir -p "$out/locks"
+cp package.json "$out/locks/root-package.json"
 cp package-lock.json "$out/locks/root-package-lock.json"
 cp runtime/ledger/package-lock.json "$out/locks/ledger-package-lock.json"
 cp runtime/ledger/package.json "$out/locks/ledger-package.json"
@@ -102,15 +121,28 @@ for (const file of ["package-lock.json", "runtime/ledger/package-lock.json"]) {
       if (resolved || !parent || parent === ".") break;
       parent = path.dirname(parent);
     }
-    assert(resolved && semver.satisfies(resolved.version, range), file + ": " + location + " " + range);
-    assert(!semver.satisfies(resolved.version, ">=10.10.1 <=12.0.1"), "vulnerable utils: " + resolved.version);
+    assert(resolved, file + ": unresolved " + location);
+    const compatible = semver.satisfies(resolved.version, range);
+    if (!compatible) {
+      assert(location.endsWith("/@apollo/server") && pkg.version === "5.5.2" &&
+             resolved.version === "12.1.0", file + ": unexpected override " + location + " " + range);
+      console.log("EXPLICIT APOLLO RANGE EXCEPTION", file, location, range, resolved.version);
+    }
+    assert(semver.gt(resolved.version, "12.0.1"), "vulnerable utils: " + resolved.version);
     edges++;
     console.log(file, location, range, resolved.version);
   }
   assert(edges >= 3, file + ": missing dependency edges");
+  for (const [location, pkg] of Object.entries(packages)) {
+    if (location.endsWith("/@graphql-tools/utils")) {
+      assert(semver.gt(pkg.version, "12.0.1"), file + ": vulnerable locked package " + location);
+    }
+  }
 }
 JS
 npm ci -w @provability-fabric/core-sdk-typescript --include-workspace-root=false --no-audit --no-fund
 npm test -w @provability-fabric/core-sdk-typescript -- --runInBand
+node scripts/qualify_ledger_graphql_http.mjs
 docker build -t pf-ledger:apollo5-candidate runtime/ledger
+docker run --rm --entrypoint node pf-ledger:apollo5-candidate --version
 node scripts/ledger_dependency_audit.mjs "$out/reports" --gate
