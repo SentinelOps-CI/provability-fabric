@@ -25,6 +25,7 @@ jobs:
           rustc --version --verbose
           cargo --version
       - name: Construct isolated candidate and resolve with Cargo
+        id: resolve
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/dalek-evidence"
@@ -49,12 +50,29 @@ jobs:
               updated = text.replace(old, new)
               tomllib.loads(updated)
               path.write_text(updated)
+          # Rand 0.8 OsRng and Dalek 3 use different rand_core traits.
+          # Only the benchmark and test key factories are changed here.
+          # Preserve their OS CSPRNG source and 32-byte Ed25519 seed semantics.
+          for filename, counts in {
+              "bench/performance_benchmarks.rs": (1, 0),
+              "runtime/sidecar-watcher/src/crypto.rs": (5, 1),
+          }.items():
+              path = Path(filename)
+              text = path.read_text()
+              for arg, count in zip(("rng", "OsRng"), counts):
+                  old = f"SigningKey::generate(&mut {arg})"
+                  assert text.count(old) == count, (filename, old)
+                  new = ("{ let mut seed = [0u8; 32]; "
+                         f"rand::RngCore::fill_bytes(&mut {arg}, &mut seed); "
+                         "SigningKey::from_bytes(&seed) }")
+                  text = text.replace(old, new)
+              path.write_text(text)
           PY
           cargo update -p ed25519-dalek --precise 3.0.0
           cargo update -p curve25519-dalek --precise 5.1.0
           cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/dalek-evidence/metadata.json"
           cp Cargo.lock "$RUNNER_TEMP/dalek-evidence/Cargo.lock"
-          git diff -- Cargo.lock '**/Cargo.toml' > "$RUNNER_TEMP/dalek-evidence/candidate.patch"
+          git diff -- Cargo.lock '**/Cargo.toml' bench/performance_benchmarks.rs runtime/sidecar-watcher/src/crypto.rs > "$RUNNER_TEMP/dalek-evidence/candidate.patch"
           python3 - <<'PY'
           from pathlib import Path
           import tomllib
@@ -76,6 +94,7 @@ jobs:
           cargo test --locked -p pf-dsse -p kms-proxy -p retrieval-gateway -p sidecar-watcher -p tool-broker --all-features --lib --bins --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/dalek-evidence/tests.log"
           cmp Cargo.lock "$RUNNER_TEMP/dalek-evidence/Cargo.lock"
       - name: Apply unchanged full advisory and dependency policy
+        if: ${{ always() && steps.resolve.outcome == 'success' }}
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans licenses sources
