@@ -1082,6 +1082,79 @@ mod tests {
             fn pop(&self) -> Option<usize> { self.pop() }
         }
 
+        // Diagnostic-only safe alternatives. SyncChannel serializes receiver
+        // access and exposes only push/pop; no concurrent size API is inferred.
+        struct ParkingReference(parking_lot::Mutex<VecDeque<usize>>, usize);
+        impl ParkingReference {
+            fn new(usable: usize) -> Self {
+                Self(parking_lot::Mutex::new(VecDeque::with_capacity(usable)), usable)
+            }
+        }
+        impl ConcurrentQueue for ParkingReference {
+            fn push(&self, item: usize) -> Result<(), usize> {
+                let mut q = self.0.lock();
+                if q.len() >= self.1 { Err(item) } else { q.push_back(item); Ok(()) }
+            }
+            fn pop(&self) -> Option<usize> { self.0.lock().pop_front() }
+        }
+        struct SyncChannel {
+            sender: mpsc::SyncSender<usize>,
+            receiver: parking_lot::Mutex<mpsc::Receiver<usize>>,
+        }
+        impl SyncChannel {
+            fn new(usable: usize) -> Self {
+                let (sender, receiver) = mpsc::sync_channel(usable);
+                Self { sender, receiver: parking_lot::Mutex::new(receiver) }
+            }
+        }
+        impl ConcurrentQueue for SyncChannel {
+            fn push(&self, item: usize) -> Result<(), usize> {
+                self.sender.try_send(item).map_err(|err| match err {
+                    mpsc::TrySendError::Full(value) | mpsc::TrySendError::Disconnected(value) => value,
+                })
+            }
+            fn pop(&self) -> Option<usize> { self.receiver.lock().try_recv().ok() }
+        }
+
+        fn validate<Q: ConcurrentQueue>(make: impl Fn(usize) -> Q) {
+            for usable in [0usize, 1, 3, 7, 16] {
+                for trace in 0usize..1024 {
+                    let queue = make(usable);
+                    let mut reference = VecDeque::new();
+                    for i in 0..10 {
+                        if trace & (1 << i) != 0 {
+                            let expected = if reference.len() == usable {
+                                Err(i)
+                            } else { reference.push_back(i); Ok(()) };
+                            assert_eq!(queue.push(i), expected);
+                        } else {
+                            assert_eq!(queue.pop(), reference.pop_front());
+                        }
+                    }
+                    while let Some(expected) = reference.pop_front() {
+                        assert_eq!(queue.pop(), Some(expected));
+                    }
+                    assert_eq!(queue.pop(), None);
+                }
+            }
+        }
+
+        fn sequential<Q: ConcurrentQueue>(queue: Q) -> (u128, u128) {
+            let queue = Arc::new(queue);
+            let start = Instant::now();
+            for i in 0..100_000 {
+                assert_eq!(std::hint::black_box(&queue).push(std::hint::black_box(i)), Ok(()));
+            }
+            let push = start.elapsed().as_nanos();
+            let start = Instant::now();
+            for i in 0..100_000 {
+                assert_eq!(std::hint::black_box(std::hint::black_box(&queue).pop()), Some(i));
+            }
+            let pop = start.elapsed().as_nanos();
+            assert_eq!(queue.pop(), None);
+            (push, pop)
+        }
+
         fn measure<Q: ConcurrentQueue>(
             queue: Q, producers: usize, consumers: usize,
         ) -> (u128, usize, usize, usize, usize) {
@@ -1143,6 +1216,18 @@ mod tests {
                 let min_deliveries = results.iter().map(|r| r.0.len()).min().unwrap();
                 let max_deliveries = results.iter().map(|r| r.0.len()).max().unwrap();
                 let pop_retries = results.iter().map(|r| r.1).sum();
+                // A single consumer has a total dequeue order. Check each
+                // producer's FIFO subsequence before the multiset check.
+                if consumers == 1 {
+                    let mut next = vec![0usize; producers];
+                    for &value in &results[0].0 {
+                        let producer = value / ITEMS;
+                        assert!(producer < producers);
+                        assert_eq!(value % ITEMS, next[producer]);
+                        next[producer] += 1;
+                    }
+                    assert!(next.iter().all(|&n| n == ITEMS));
+                }
                 let mut values: Vec<_> = results.into_iter().flat_map(|r| r.0).collect();
                 values.sort_unstable();
                 assert_eq!(values, (0..total).collect::<Vec<_>>());
@@ -1153,23 +1238,39 @@ mod tests {
                 .expect("contended diagnostic failed or stalled")
         }
 
+        validate(ParkingReference::new);
+        validate(SyncChannel::new);
+        println!("PASS: 10240 sequential bounded traces for two safe diagnostic alternatives");
+        let names = ["candidate", "crossbeam", "parking_lot", "sync_channel"];
         for round in 0..ROUNDS {
+            for offset in 0..4 {
+                let backend = (round + offset) % 4;
+                let (push, pop) = match backend {
+                    0 => sequential(LockFreeRingBuffer::new(131_072)),
+                    1 => sequential(crossbeam_queue::ArrayQueue::new(131_071)),
+                    2 => sequential(ParkingReference::new(131_071)),
+                    3 => sequential(SyncChannel::new(131_071)),
+                    _ => unreachable!(),
+                };
+                println!("PF_FIFO_ALTERNATIVE_SEQ,{},{},{},{}", names[backend], round, push, pop);
+            }
             for (producers, consumers) in [(1, 1), (4, 1), (4, 4)] {
-                for offset in 0..2 {
-                    let crossbeam = (round + offset) % 2 != 0;
-                    let result = if crossbeam {
-                        measure(crossbeam_queue::ArrayQueue::new(SLOTS - 1), producers, consumers)
-                    } else {
-                        measure(LockFreeRingBuffer::new(SLOTS), producers, consumers)
+                for offset in 0..4 {
+                    let backend = (round + offset) % 4;
+                    let result = match backend {
+                        0 => measure(LockFreeRingBuffer::new(SLOTS), producers, consumers),
+                        1 => measure(crossbeam_queue::ArrayQueue::new(SLOTS - 1), producers, consumers),
+                        2 => measure(ParkingReference::new(SLOTS - 1), producers, consumers),
+                        3 => measure(SyncChannel::new(SLOTS - 1), producers, consumers),
+                        _ => unreachable!(),
                     };
                     println!("PF_FIFO_CONTENDED,{},{},{},{},{},{},{},{},{},{}",
-                        if crossbeam { "crossbeam" } else { "candidate" },
-                        producers, consumers, round, producers * ITEMS,
+                        names[backend], producers, consumers, round, producers * ITEMS,
                         result.0, result.1, result.2, result.3, result.4);
                 }
             }
         }
-        println!("PASS: 36 contended workload measurements, all deliveries verified");
+        println!("PASS: 72 contended workload measurements, all deliveries verified");
     }
 
     #[test]

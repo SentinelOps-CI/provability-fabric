@@ -91,8 +91,9 @@ jobs:
           from pathlib import Path
           root = Path(os.environ["RUNNER_TEMP"]) / "fifo-history"
           rows = list(csv.reader(re.findall(r"PF_FIFO_CONTENDED,([^\r\n]+)", (root / "contended.txt").read_text())))
-          expected = {(b, str(p), str(c), str(r)) for b in ("candidate", "crossbeam") for p,c in ((1,1),(4,1),(4,4)) for r in range(6)}
-          assert len(rows) == 36 and {tuple(row[:4]) for row in rows} == expected
+          backends = ("candidate", "crossbeam", "parking_lot", "sync_channel")
+          expected = {(b, str(p), str(c), str(r)) for b in backends for p,c in ((1,1),(4,1),(4,4)) for r in range(6)}
+          assert len(rows) == 72 and {tuple(row[:4]) for row in rows} == expected
           for row in rows:
               assert len(row) == 10
               p, c, r, total, elapsed, minimum, maximum, push_retries, pop_retries = map(int, row[1:])
@@ -104,7 +105,18 @@ jobs:
               out = csv.writer(f)
               out.writerow(("backend", "producers", "consumers", "round", "deliveries", "elapsed_ns", "min_consumer_deliveries", "max_consumer_deliveries", "push_retries", "pop_retries"))
               out.writerows(rows)
-          print("PASS: 36 complete contention records")
+          print("PASS: 72 complete contention records")
+          log = (root / "contended.txt").read_text()
+          assert "PASS: 10240 sequential bounded traces" in log
+          seq = list(csv.reader(re.findall(r"PF_FIFO_ALTERNATIVE_SEQ,([^\r\n]+)", log)))
+          assert len(seq) == 24
+          assert {tuple(row[:2]) for row in seq} == {(b, str(r)) for b in backends for r in range(6)}
+          assert all(len(row) == 4 and int(row[2]) > 0 and int(row[3]) > 0 for row in seq)
+          with (root / "alternative-sequential.csv").open("w", newline="") as f:
+              out = csv.writer(f)
+              out.writerow(("backend", "round", "push_ns", "pop_ns"))
+              out.writerows(seq)
+          print("PASS: 24 complete alternative sequential measurements")
           PY
       - name: Collect paired diagnostics even after failed release gate
         if: ${{ !cancelled() }}

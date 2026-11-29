@@ -104,3 +104,20 @@ both named theorems but exited nonzero because an unused induction
 variable was promoted to an error. The correction replaces that binder
 with an anonymous pattern; the statement, induction and proof
 obligations are unchanged. A successful strict rerun is still needed.
+
+## Safe alternative diagnostic campaign
+
+The rejected experimental mutex remains isolated. The next matched experiment
+compares it, Crossbeam, the existing parking_lot VecDeque architecture, and
+a standard-library sync_channel adapter with serialized receiver access.
+No new dependency or unsafe implementation is introduced. The new
+alternatives first execute 10,240 sequential bounded push/pop traces
+against an independent queue model including zero usable capacity, full
+rejection and drain. Each runner then records 24 rotated uncontended
+100,000-operation timing pairs and 72 matched contended measurements (six
+rounds per backend and producer/consumer cell); the single-consumer
+workloads verify each producer's FIFO subsequence before the exactly-once
+multiset check. Same-binary measurements include synchronization overhead.
+The channel adapter has no concurrent size/snapshot API and is not a
+drop-in production replacement. No threshold changes or selection claims
+are made; qualification is pending.
