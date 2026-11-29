@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Fixed-revision FIFO repeatability
+
+on:
+  pull_request:
+    branches: [security/main-rust-consolidation-20261129]
+    paths:
+      - '.github/workflows/fifo-fixed-revision-repeatability.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  repeatability:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-latest]
+        replicate: [1, 2, 3]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      QUALIFIED_REVISION: d702119508d1eb986b3fabac25336b8129e57f95
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.QUALIFIED_REVISION }}
+          persist-credentials: false
+      - name: Bind immutable target and record build environment
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$QUALIFIED_REVISION"
+          mkdir -p "$RUNNER_TEMP/fifo-repeatability"
+          {
+            git rev-parse HEAD
+            sha256sum Cargo.lock .cargo/config.toml
+            rustc --version --verbose
+            cargo --version
+            uname -a
+            lscpu
+            cat /etc/os-release
+          } > "$RUNNER_TEMP/fifo-repeatability/environment.txt"
+          cargo test --locked --release -p sidecar-watcher --lib --no-run 2>&1 | tee "$RUNNER_TEMP/fifo-repeatability/build.log"
+      - name: Execute all ten original gates; retain every outcome
+        run: |
+          set -euo pipefail
+          directory="$RUNNER_TEMP/fifo-repeatability"
+          printf 'round,exit_code\n' > "$directory/status.csv"
+          failed=0
+          for round in $(seq 1 10); do
+            log="$directory/round-$round.log"
+            set +e
+            cargo test --locked --release -p sidecar-watcher --lib concurrency::tests::test_performance_benchmark -- --exact --test-threads=1 --nocapture > "$log" 2>&1
+            code=$?
+            set -e
+            printf '%s,%s\n' "$round" "$code" >> "$directory/status.csv"
+            cat "$log"
+            if [ "$code" -ne 0 ] || ! grep -Fq 'running 1 test' "$log" || ! grep -Fq '1 passed; 0 failed' "$log"; then
+              failed=1
+            fi
+          done
+          git diff --exit-code -- Cargo.lock
+          test "$failed" -eq 0
+      - name: Record original paired diagnostics even when a gate failed
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo run --locked --release -p sidecar-watcher --example queue_performance_diagnostic > "$RUNNER_TEMP/fifo-repeatability/paired.csv"
+          python3 - <<'PY'
+          import csv, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "fifo-repeatability"
+          rows = list(csv.DictReader((root / "paired.csv").open()))
+          expected = {(n, s, r) for n in
+                      ("production", "std_mutex", "parking_lot_reference", "sequential_control", "crossbeam_arrayqueue")
+                      for s in ("fresh", "warm") for r in range(31)}
+          observed = [(r["implementation"], r["allocation_state"], int(r["round"])) for r in rows]
+          assert len(observed) == len(expected) and set(observed) == expected
+          assert all(int(r["push_ns"]) > 0 and int(r["pop_ns"]) > 0 for r in rows)
+          PY
+      - name: Preserve all diagnostic and failure evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fifo-repeatability-${{ matrix.runner }}-${{ matrix.replicate }}
+          path: ${{ runner.temp }}/fifo-repeatability/
+          if-no-files-found: error
