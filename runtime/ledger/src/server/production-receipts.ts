@@ -53,7 +53,7 @@ export function loadReceiptSigners(raw: string | undefined): ReadonlyMap<string,
 
 function parseReceipt(body: unknown): WireReceipt | undefined {
   if (!record(body) || Object.keys(body).length !== fields.length ||
-      !fields.every(field => Object.hasOwn(body, field))) return
+      !fields.every(field => Object.prototype.hasOwnProperty.call(body, field))) return
   const integer = (value: unknown, max: number): value is number =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= max
   if (typeof body.receipt_id !== 'string' || !uuid.test(body.receipt_id) ||
@@ -94,9 +94,10 @@ export function registerProductionReceipts(app: Express, prisma: PrismaClient,
       res.status(403).json({ error: 'Receipt authorization denied' }); return
     }
     const payload = canonicalReceiptPayload(receipt)
-    if (!verify(null, Buffer.from(payload, 'utf8'), signer.key, Buffer.from(receipt.sig, 'base64'))) {
-      res.status(403).json({ error: 'Receipt authorization denied' }); return
-    }
+    let verified = false
+    try { verified = verify(null, Buffer.from(payload, 'utf8'), signer.key, Buffer.from(receipt.sig, 'base64')) }
+    catch { /* Invalid signature/key material never grants admission. */ }
+    if (!verified) { res.status(403).json({ error: 'Receipt authorization denied' }); return }
     try {
       const outcome = await withVerifiedTenantTransaction(prisma, receipt.tenant, async (tx, tenantId) => {
         // ON CONFLICT serializes simultaneous duplicate insertions. A separate
