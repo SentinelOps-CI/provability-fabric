@@ -7,6 +7,9 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'scripts/ledger_dependency_audit.mjs'
+      - 'core/sdk/typescript/**'
+      - 'scripts/qualify_ledger_graphql_http.mjs'
+      - 'scripts/verify_ledger_graphql_resolution.cjs'
       - '.github/workflows/ledger-dependency-qualification.yml'
   workflow_dispatch:
 permissions:
@@ -55,3 +58,35 @@ jobs:
             node --input-type=module -e "import { PrismaClient } from \"@prisma/client\"; if (typeof PrismaClient !== \"function\") process.exit(1)"
             npm ls --omit=dev --all
           '
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      npm_config_engine_strict: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked ledger workspace
+        run: npm ci -w provability-fabric-ledger --include-workspace-root=false --no-audit --no-fund
+      - name: Verify explicit Apollo range exception
+        run: node scripts/verify_ledger_graphql_resolution.cjs
+      - name: Ledger typecheck, build, tests and actual middleware controls
+        working-directory: runtime/ledger
+        run: |
+          set -euo pipefail
+          npm run prisma:generate
+          npm run typecheck:server
+          npm run build
+          npm test -- --runInBand
+          node --input-type=module < ../../scripts/qualify_ledger_graphql_http.mjs
+      - name: Install and test locked SDK workspace
+        run: |
+          set -euo pipefail
+          npm ci -w @provability-fabric/core-sdk-typescript --include-workspace-root=false --no-audit --no-fund
+          npm test -w @provability-fabric/core-sdk-typescript -- --runInBand
+      - name: Check lockfiles and manifests stayed unchanged
+        run: git diff --exit-code -- package.json package-lock.json runtime/ledger/package.json runtime/ledger/package-lock.json core/sdk/typescript/package.json core/sdk/typescript/package-lock.json
