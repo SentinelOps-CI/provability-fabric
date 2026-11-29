@@ -101,8 +101,20 @@ def qualify_admission(binary: Path, env: dict, directory: Path,
                 if not release.wait(8):
                     self.send_error(503)
                     return
-            self.send_response(204)
+            # Acknowledgment fixture only; it does not persist records.
+            if body["subject_id"] == "wrong-ack":
+                body["receipt_id"] = "other"
+            if body["subject_id"] == "empty-ack":
+                self.send_response(204)
+                self.end_headers()
+                return
+            ack = json.dumps({"contract": "pf-retrieval-receipt-v1",
+                              "receipt_id": body["receipt_id"], "persisted": True}).encode()
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(ack)))
             self.end_headers()
+            self.wfile.write(ack)
         def log_message(self, *_args):
             pass
 
@@ -112,7 +124,8 @@ def qualify_admission(binary: Path, env: dict, directory: Path,
     server = None
     endpoint = "http://127.0.0.1:18081"
     run_env = {**env, "RETRIEVAL_LISTEN_ADDR": "127.0.0.1:18081",
-               "LEDGER_ENDPOINT": f"http://127.0.0.1:{sink.server_port}"}
+               "LEDGER_ENDPOINT": f"http://127.0.0.1:{sink.server_port}",
+               "RETRIEVAL_RECEIPT_DELIVERY": "required"}
 
     def payload(tenant, subject, label="public"):
         claims = claims_for(tenant, subject, int(time.time()))
@@ -171,6 +184,11 @@ def qualify_admission(binary: Path, env: dict, directory: Path,
                 assert receipts == [("tenant-a", "alice"), ("tenant-b", "alice"),
                                     ("tenant-a", "alice"), ("tenant-a", "bob")]
             print("PASS: actual PostgreSQL HTTP quota/concurrency controls and exactly four downstream receipt attempts")
+            verify("required delivery rejects wrong acknowledgment", payload("tenant-b", "wrong-ack"), 503)
+            verify("required delivery rejects empty acknowledgment", payload("tenant-b", "empty-ack"), 503)
+            with counter_lock:
+                assert len(receipts) == 6
+            print("PASS: required acknowledgment rejection withheld results for both admitted queries")
         finally:
             release.set()
             if server is not None:
@@ -214,7 +232,7 @@ def main() -> None:
         env.update(RETRIEVAL_POSTGRES_URL=APP, RETRIEVAL_LISTEN_ADDR="127.0.0.1:18080",
                    RETRIEVAL_JWT_VERIFY_KEYS_JSON=json.dumps(verifier_key_map(issuer)),
                    RETRIEVAL_JWT_ISSUER=ISSUER, RECEIPT_SIGNING_KEY_PATH=str(signer),
-                   LEDGER_ENDPOINT="http://127.0.0.1:1")
+                   LEDGER_ENDPOINT="http://127.0.0.1:1", RETRIEVAL_RECEIPT_DELIVERY="best_effort")
         binary = ROOT / "target/debug/retrieval-gateway"
         cwd = ROOT / "runtime/retrieval-gateway"
         # An administrator connection must be rejected before serving.
