@@ -14,6 +14,10 @@ does not establish hardware attestation, issue credentials, or manage issuer key
   nonempty allowlists, matched exactly after trimming configuration entries.
 - `VAULT_URL`: root HTTPS Vault transit endpoint (literal loopback HTTP is
   supported for isolated development tests).
+- `VAULT_CA_CERT_PATH`: path to a separately provisioned DER trust-anchor certificate
+  (required for HTTPS, at most 64 KiB). The HTTPS client disables built-in
+  roots and retains hostname verification. Missing or malformed trust
+  configuration fails signing; do not set this variable for loopback HTTP.
 - `VAULT_TOKEN`: operator-provisioned token restricted to intended transit signing
   keys. Redirects are disabled; provider calls have a ten-second timeout.
 
@@ -148,3 +152,16 @@ authority. Before production cutover:
 Production provisioning and caller migration cannot be established by the
 disposable test. Keep the incompatible candidate undeployed until these
 obligations have actual evidence.
+
+## Explicit HTTPS transport qualification (candidate)
+
+The existing loopback HTTP campaign remains intact. A second campaign starts
+real Vault 1.21.4 in disposable TLS development mode with a generated CA,
+provisions transit keys and the same restricted signing ACL over verified HTTPS,
+and configures the proxy with that CA converted to DER. The missing, unrelated
+and malformed CA controls must return 502 and no signature before the positive
+signing and revocation checks execute. The unrelated-CA control supplies the
+actual Vault CA via ambient SSL_CERT_FILE as well. This is a native TLS
+qualification candidate, not a production issuer or Vault rollout. Trust-anchor
+rotation needs coordinated configuration and process restart; the public CA is
+operator-controlled and must be distributed independently of caller inputs.

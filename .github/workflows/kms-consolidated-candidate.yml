@@ -4,7 +4,7 @@ name: Consolidated KMS authority candidate
 
 on:
   pull_request:
-    branches: [security/rust-final-consolidation-20261127, main, security/kms-authority-consolidated-20261127]
+    branches: [security/rust-final-consolidation-20261127, main, security/kms-authority-consolidated-20261127, security/main-rust-consolidation-20261129]
     paths:
       - 'runtime/kms-proxy/**'
       - 'scripts/test_kms_live_vault.py'
@@ -97,6 +97,7 @@ jobs:
           "$fixture/vault" version
           openssl version
           PF_TEST_VAULT_BIN="$fixture/vault" python3 tests/integration/test_kms_attestation.py
+          PF_TEST_VAULT_BIN="$fixture/vault" PF_TEST_VAULT_TLS=1 python3 tests/integration/test_kms_attestation.py
           cmp Cargo.lock "$RUNNER_TEMP/native.lock"
       - name: Apply full advisory and scoped certificate-data license policy
         uses: EmbarkStudios/cargo-deny-action@v2
