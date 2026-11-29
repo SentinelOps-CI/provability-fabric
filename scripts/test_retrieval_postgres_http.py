@@ -116,6 +116,9 @@ def main() -> None:
                     return {"query": "integration-query", "tenant": tenant, "subject_id": "user_ci",
                             "capability_token": sign_token(key, claims), "labels_filter": labels, "limit": limit}
 
+                observations = []
+                retained = {"tenant A public", "tenant B public", "private denied", "tenant A repeat"}
+
                 def check(name, request, status, ids=None):
                     code, result = request_gateway(BASE + "/query", request)
                     assert code == status, (name, code, status)
@@ -123,6 +126,12 @@ def main() -> None:
                         observed = [r["document_id"] for r in result["results"]]
                         assert len(observed) == len(ids) and set(observed) == set(ids), (name, observed)
                         verify_receipt(result, request, public, directory)
+                    if name in retained:
+                        # Capture the actual decoded HTTP response; never retain bearer tokens.
+                        observations.append({"case": name, "request": {k: v for k, v in request.items()
+                            if k != "capability_token"}, "credential_digest": hashlib.sha256(
+                            request["capability_token"].encode("ascii")).hexdigest(),
+                            "status": code, "response": result})
                     print("PASS", name, code)
 
                 a = payload()
@@ -137,6 +146,7 @@ def main() -> None:
                 check("subject substitution", {**a, "subject_id": "other"}, 403)
                 check("forged issuer", payload(key=untrusted), 403)
                 check("legacy token", {**a, "capability_token": "legacy"}, 403)
+                check("tenant A repeat", a, 200, {"a-public", "a-public-two"})
                 with ThreadPoolExecutor(max_workers=4) as pool:
                     futures = [pool.submit(check, f"parallel tenant {i}", a if i % 2 == 0 else b, 200,
                                 {"a-public", "a-public-two"} if i % 2 == 0 else {"b-public"})
@@ -151,6 +161,11 @@ def main() -> None:
                 finally:
                     sql("GRANT SELECT ON documents TO pf_retrieval_ci")
                 check("database permission restored", a, 200, {"a-public"})
+                if os.environ.get("PF_RETRIEVAL_EVIDENCE_OUT"):
+                    from retrieval_observation_evidence import publish
+                    publish(observations, public, directory,
+                            Path(os.environ["PF_RETRIEVAL_EVIDENCE_OUT"]),
+                            Path(os.environ["PF_EVIDENCE_CLI"]))
             finally:
                 server.terminate()
                 try:
