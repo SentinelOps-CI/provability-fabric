@@ -49,7 +49,7 @@ inductive Reachable : State → Prop where
 theorem reachable_valid {s : State} (h : Reachable s) : valid s = true := by
   induction h with
   | start => decide
-  | next h op ih => exact step_preserves _ op ih
+  | next _ op ih => exact step_preserves _ op ih
 
 theorem exclusive (s : State) :
     valid s = true →

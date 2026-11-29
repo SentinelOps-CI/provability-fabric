@@ -72,3 +72,35 @@ owner-only release. It does not certify the Rust unsafe implementation,
 memory ordering, lock_api integration, scheduler progress or performance.
 The dedicated qualification job must compile the model with no sorryAx;
 its execution result is pending.
+
+## Observed qualification results at 8394bfe6
+
+Run 46267389272: both optimized release jobs passed all five original
+benchmarks. The FIFO push/pop timings were 956.815/753.151 us on
+ubuntu-24.04 and 673.551/604.398 us on ubuntu-latest. Both native jobs
+completed the bounded histories, critical-section checks, 360 factorial
+timing pairs and 36 contended workload measurements.
+
+Contended elapsed-time medians (ms, six rounds per cell):
+
+| Runner | Producers/consumers | Candidate | Crossbeam |
+| --- | --- | ---: | ---: |
+| ubuntu-24.04 | 1/1 | 0.2788425 | 0.203291 |
+| ubuntu-24.04 | 4/1 | 6.3979955 | 0.709559 |
+| ubuntu-24.04 | 4/4 | 5.8555365 | 2.1235315 |
+| ubuntu-latest | 1/1 | 0.315493 | 0.124009 |
+| ubuntu-latest | 4/1 | 1.4148165 | 0.609250 |
+| ubuntu-latest | 4/4 | 1.592586 | 0.7038365 |
+
+These same-binary comparisons exhibit a material slowdown in all six
+cells. Reject the experimental mutex for integration on this evidence,
+even though the single-thread benchmark passed. No retrospectively
+chosen quantitative contention threshold is claimed. The existing
+runtime workload and concurrency contract need characterization before
+another backend change.
+
+The abstract lock-model job 141360315694 printed axiom-free results for
+both named theorems but exited nonzero because an unused induction
+variable was promoted to an error. The correction replaces that binder
+with an anonymous pattern; the statement, induction and proof
+obligations are unchanged. A successful strict rerun is still needed.
