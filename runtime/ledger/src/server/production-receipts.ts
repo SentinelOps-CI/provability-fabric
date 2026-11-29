@@ -115,7 +115,7 @@ export function registerProductionReceipts(app: Express, prisma: PrismaClient,
         if (!prior) throw new Error('Receipt conflict could not be resolved')
         return prior.payload === payload && prior.signature === receipt.sig &&
           prior.signerFingerprint === signer.fingerprint ? 'replayed' : 'conflict'
-      })
+      }, { isolationLevel: 'ReadCommitted' })
       if (outcome === 'conflict') { res.status(409).json({ error: 'Receipt identity conflict' }); return }
       res.status(outcome === 'created' ? 201 : 200).json({
         contract: 'pf-retrieval-receipt-v1', receipt_id: receipt.receipt_id, persisted: true,

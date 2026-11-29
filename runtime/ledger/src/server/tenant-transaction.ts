@@ -22,6 +22,7 @@ export async function withVerifiedTenantTransaction<T>(
   prisma: PrismaClient,
   externalTenantId: string,
   operation: (tx: Prisma.TransactionClient, tenantId: string) => Promise<T>,
+  options?: { isolationLevel: Prisma.TransactionIsolationLevel },
 ): Promise<T> {
   if (typeof externalTenantId !== 'string' || externalTenantId.length === 0) {
     throw new UnknownTenantError()
@@ -37,5 +38,5 @@ export async function withVerifiedTenantTransaction<T>(
     await tx.$queryRaw`SELECT set_config('app.tenant_id', ${tenant.id}, true)`
     await tx.$queryRaw`SELECT set_config('app.external_tenant_id', '', true)`
     return operation(tx, tenant.id)
-  })
+  }, options)
 }
