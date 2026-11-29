@@ -7,6 +7,8 @@ on:
       - 'core/cli/pf/evidence_http_client*'
       - 'core/cli/pf/platform_commands.go'
       - '.github/workflows/evidence-authenticated-cli.yml'
+      - 'scripts/test_evidence_cli_postgres.py'
+      - 'services/evidence-service/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,3 +37,62 @@ jobs:
       - name: Verify explicit client options
         run: |
           "$RUNNER_TEMP/pf-evidence-client" cert search --help
+  postgres-interoperability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: evidence_ci
+          POSTGRES_PASSWORD: disposable_evidence_fixture
+          POSTGRES_DB: evidence_ci
+        ports:
+          - 15432:5432
+        options: >-
+          --health-cmd "pg_isready -U evidence_ci -d evidence_ci"
+          --health-interval 3s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/cli/pf/go.mod
+          cache-dependency-path: |
+            core/cli/pf/go.sum
+            services/evidence-service/go.sum
+      - name: Build exact client and service
+        run: |
+          set -euo pipefail
+          (cd core/cli/pf && go build -trimpath -o "$RUNNER_TEMP/pf-evidence-client" .)
+          (cd services/evidence-service && go build -trimpath -o "$RUNNER_TEMP/evidence-server" .)
+      - name: Migrate and provision disposable restricted role
+        env:
+          EVIDENCE_MIGRATION_DATABASE_URL: postgres://evidence_ci:disposable_evidence_fixture@127.0.0.1:15432/evidence_ci?sslmode=disable
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/evidence-server" --migrate
+          docker exec -i "$POSTGRES_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U evidence_ci -d evidence_ci <<'SQL'
+          CREATE ROLE evidence_cli_runtime LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD 'disposable_cli_fixture';
+          GRANT USAGE ON SCHEMA public TO evidence_cli_runtime;
+          GRANT SELECT, INSERT ON certificates TO evidence_cli_runtime;
+          SQL
+      - name: Exercise real CLI and PostgreSQL-backed service
+        env:
+          DATABASE_URL: postgres://evidence_cli_runtime:disposable_cli_fixture@127.0.0.1:15432/evidence_ci?sslmode=disable
+        run: |
+          set -euo pipefail
+          python3 scripts/test_evidence_cli_postgres.py "$RUNNER_TEMP/pf-evidence-client" "$RUNNER_TEMP/evidence-server"
+      - name: Independently check persisted tenant rows and restricted-role visibility
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          actual="$(docker exec "$POSTGRES_CONTAINER" psql -XAt -v ON_ERROR_STOP=1 -U evidence_ci -d evidence_ci -c "SELECT count(*) FROM certificates WHERE session_id = 'cli-shared-session' AND tenant_id IN ('tenant-a','tenant-b')")"
+          test "$actual" = 2
+          actual="$(docker exec "$POSTGRES_CONTAINER" psql -XAt -v ON_ERROR_STOP=1 -U evidence_ci -d evidence_ci -c 'SET ROLE evidence_cli_runtime; SELECT count(*) FROM certificates;' | tail -n 1)"
+          test "$actual" = 0

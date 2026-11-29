@@ -21,3 +21,15 @@ it is not a fallback after any authenticated failure. Browser console
 credential mediation, packet export (currently unavailable), server-side
 signing, and deployed TLS/role provisioning are separate migration
 obligations. This client path does not establish production compatibility.
+
+## Live PostgreSQL qualification
+
+The dedicated campaign builds the exact CLI and service, migrates a disposable
+PostgreSQL 16 schema, provisions a restricted runtime role, creates separate
+tenant credentials and seeds two unsigned records through real HTTP storage.
+Four authorized CLI searches must return exactly their tenant record. Cross-
+tenant requests, a write-only credential, an invalid credential and implicit
+HTTP must fail. The database administrator independently checks two persisted
+rows and zero rows for the restricted role outside a tenant transaction.
+Credentials remain temporary. This is loopback interoperability evidence,
+not deployed TLS, browser mediation or production provisioning.
