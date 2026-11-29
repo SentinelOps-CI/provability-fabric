@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:https";
+import { createServer as createHttpServer } from "node:http";
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { once } from "node:events";
@@ -75,6 +76,7 @@ function startProfile(profile, entry, port, extraEnv = {}) {
       PORT: String(port), AUTH0_DOMAIN: "fixture.invalid", AUTH0_AUDIENCE: audience,
       JWKS_URI: "https://127.0.0.1:" + jwks.address().port + "/.well-known/jwks.json",
       NODE_EXTRA_CA_CERTS: tlsDir + "/cert.pem", CERTIFICATE_PINS: "",
+      SIDECAR_URL: "http://127.0.0.1:8006", PF_MCP_POLICY_TOKEN: "",
       ...(profile === "production" ? { DATABASE_URL: servingUrl.toString() } : {}), ...extraEnv,
   };
   const image = process.env.PF_LEDGER_CONTAINER_IMAGE;
@@ -82,7 +84,7 @@ function startProfile(profile, entry, port, extraEnv = {}) {
     const name = "pf-ledger-native-" + randomBytes(8).toString("hex");
     env.NODE_EXTRA_CA_CERTS = "/run/pf-fixture-ca.pem";
     const keys = ["DATABASE_URL", "PORT", "AUTH0_DOMAIN", "AUTH0_AUDIENCE", "JWKS_URI",
-      "NODE_EXTRA_CA_CERTS", "CERTIFICATE_PINS"];
+      "NODE_EXTRA_CA_CERTS", "CERTIFICATE_PINS", "SIDECAR_URL", "PF_MCP_POLICY_TOKEN"];
     const args = ["run", "--rm", "--network", "host", "--name", name,
       "--mount", "type=bind,src=" + tlsDir + "/cert.pem,dst=/run/pf-fixture-ca.pem,readonly",
       ...keys.flatMap(key => ["-e", key]), image];
@@ -338,6 +340,151 @@ try {
     });
     await check("production JWKS actually contacted", async () => assert(jwksRequests > 0));
   }));
+  // Positive authorization uses the actual compiled Rust sidecar listener.
+  const sidecarBinary = process.env.PF_LEDGER_SIDECAR_BIN;
+  assert(sidecarBinary, "actual sidecar binary required");
+  const policyToken = randomBytes(32).toString("hex");
+  const operations = ["discover", "list_tools", "list_resources", "query_capsules", "read_capsules"];
+  const grants = ["a", "b"].flatMap(suffix => operations.map(operation => ({
+    issuer, tenantId: "native-" + suffix, subject: "fixture-user-" + suffix, operation,
+  })));
+  grants.push({ issuer, tenantId: "native-a", subject: "discover-only", operation: "discover" });
+  const sidecarUrl = "http://127.0.0.1:18407";
+  const sidecar = spawn(sidecarBinary, [], {
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, PORT: "18407",
+      PF_MCP_POLICY_TOKEN: policyToken, PF_MCP_READ_GRANTS: JSON.stringify(grants),
+      LEDGER_URL: "http://127.0.0.1:18406", ENABLE_HEARTBEAT: "0" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let sidecarLogs = "";
+  for (const stream of [sidecar.stdout, sidecar.stderr]) stream.on("data", data => { sidecarLogs = (sidecarLogs + data).slice(-8000); });
+  const sidecarDone = once(sidecar, "exit");
+  async function stopSidecar() {
+    if (sidecar.exitCode !== null || sidecar.signalCode !== null) return;
+    sidecar.kill("SIGTERM");
+    await Promise.race([sidecarDone, delay(3000, undefined, { ref: false })]);
+    if (sidecar.exitCode === null && sidecar.signalCode === null) { sidecar.kill("SIGKILL"); await sidecarDone; }
+  }
+  try {
+    let ready = false;
+    for (let i = 0; i < 100; i++) {
+      if (sidecar.exitCode !== null || sidecar.signalCode !== null) break;
+      try { if ((await fetch(sidecarUrl + "/health", { signal: AbortSignal.timeout(500) })).ok) { ready = true; break; } } catch {}
+      await delay(200);
+    }
+    assert(ready, "actual sidecar failed to become healthy: " + sidecarLogs);
+    await check("production MCP actual sidecar read transport", () => runProfile("production", "dist/index.js", 18406, async port => {
+      const rpc = async (method, params, token, id = "mcp") => {
+        const response = await fetch("http://127.0.0.1:" + port + "/api/mcp/jsonrpc", {
+          method: "POST", headers: { "content-type": "application/json", ...(token === undefined ? {} : { authorization: "Bearer " + token }) },
+          body: JSON.stringify({ jsonrpc: "2.0", id, method, params }), signal: AbortSignal.timeout(5000),
+        });
+        return { status: response.status, body: await response.json().catch(() => undefined) };
+      };
+      const tokenFor = suffix => jwt({ tid: "external-" + suffix, sub: "fixture-user-" + suffix });
+      const query = { name: "query_capsules", arguments: { limit: 10 } };
+      await check("MCP rejects missing and invalid JWT and unknown tenant", async () => {
+        assert.equal((await rpc("tools/call", query)).status, 401);
+        assert.equal((await rpc("tools/call", query, jwt({}, untrusted))).status, 401);
+        assert.equal((await rpc("tools/call", query, jwt({ tid: "missing" }))).status, 403);
+      });
+      await check("MCP actual policy denies signed subject lacking grant", async () => {
+        const denied = await rpc("tools/call", query, jwt({ sub: "discover-only" }));
+        assert.equal(denied.status, 403);
+        assert(denied.body?.error && !denied.body.result);
+        assert.equal((await rpc("tools/call", query, jwt({ tid: "external-b", sub: "fixture-user-a" }))).status, 403);
+      });
+      await check("MCP both granted tenant subjects receive only their own capsules", async () => {
+        for (const suffix of ["a", "b"]) {
+          const result = await rpc("tools/call", query, tokenFor(suffix), "query-" + suffix);
+          assert.equal(result.status, 200);
+          assert.equal(result.body.id, "query-" + suffix);
+          const data = JSON.parse(result.body.result.content[0].text);
+          assert.equal(data.tenantId, "native-" + suffix);
+          assert.deepEqual(data.capsules.map(row => [row.hash, row.tenantId]), [["native-hash-" + suffix, "native-" + suffix]]);
+        }
+      });
+      await check("MCP discovery and lists contain only supported operations", async () => {
+        const response = await fetch("http://127.0.0.1:" + port + "/api/mcp/servers", {
+          headers: { authorization: "Bearer " + tokenFor("a") }, signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(response.status, 200);
+        assert.deepEqual((await response.json()).servers.map(row => row.tenantId), ["native-a"]);
+        const tools = await rpc("tools/list", {}, tokenFor("a"));
+        assert.equal(tools.status, 200);
+        assert.deepEqual(tools.body.result.tools.map(row => row.name), ["query_capsules"]);
+        const resources = await rpc("resources/list", {}, tokenFor("a"));
+        assert.equal(resources.status, 200);
+        assert.deepEqual(resources.body.result.resources.map(row => row.uri), ["provability://capsules/active"]);
+        assert.equal((await rpc("tools/list", {}, jwt({ sub: "discover-only" }))).status, 403);
+      });
+      await check("MCP resource reads are tenant scoped", async () => {
+        for (const suffix of ["a", "b"]) {
+          const result = await rpc("resources/read", { uri: "provability://capsules/active" }, tokenFor(suffix));
+          assert.equal(result.status, 200);
+          assert.deepEqual(JSON.parse(result.body.result.contents[0].text).capsules.map(row => row.tenantId), ["native-" + suffix]);
+        }
+      });
+      await check("MCP rejects unsupported filters, tenant injection, synthetic proofs and audit", async () => {
+        for (const [method, params] of [
+          ["tools/call", { name: "query_capsules", arguments: { tenantId: "native-b" } }],
+          ["tools/call", { name: "query_capsules", arguments: { filter: { status: "active" } } }],
+          ["tools/call", { name: "query_capsules", arguments: { limit: 101 } }],
+          ["tools/call", { name: "verify_behavior_guarantee", arguments: {} }],
+          ["tools/call", { name: "log_audit_event", arguments: {} }],
+          ["resources/read", { uri: "provability://proofs/lean" }],
+          ["resources/read", { uri: "provability://audit/events" }],
+        ]) {
+          const result = await rpc(method, params, tokenFor("a"));
+          assert.equal(result.status, 400);
+          assert(result.body?.error && !result.body.result);
+        }
+      });
+      await check("MCP concurrent alternating tenant reads preserve RLS", async () => {
+        const suffixes = Array.from({ length: 12 }, (_, i) => i % 2 ? "b" : "a");
+        const results = await Promise.all(suffixes.map(suffix => rpc("tools/call", query, tokenFor(suffix))));
+        for (let i = 0; i < results.length; i++) {
+          assert.equal(results[i].status, 200);
+          assert.deepEqual(JSON.parse(results[i].body.result.content[0].text).capsules.map(row => row.tenantId), ["native-" + suffixes[i]]);
+        }
+      });
+      await check("MCP actual sidecar outage fails closed and ledger remains live", async () => {
+        await stopSidecar();
+        assert.equal((await rpc("tools/call", query, tokenFor("a"))).status, 503);
+        assert.equal((await fetch("http://127.0.0.1:" + port + "/health")).status, 200);
+      });
+    }, { SIDECAR_URL: sidecarUrl, PF_MCP_POLICY_TOKEN: policyToken }));
+  } finally { await stopSidecar(); }
+
+  // Negative-only responder: none of these deliberately malformed replies
+  // may authorize a database operation.
+  let mode = "string";
+  const adversarial = createHttpServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    if (mode === "redirect") { res.writeHead(302, { location: "/allowed" }).end(); return; }
+    const decision = { contract: "pf-mcp-read-v1", nonce: body.nonce, allowed: true };
+    if (mode === "string") decision.allowed = "true";
+    if (mode === "nonce") decision.nonce = "different";
+    if (mode === "extra") decision.extra = true;
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(decision));
+  });
+  adversarial.listen(0, "127.0.0.1");
+  await once(adversarial, "listening");
+  try {
+    await check("MCP malformed sidecar decisions never authorize", () => runProfile("production", "dist/index.js", 18408, async port => {
+      for (mode of ["string", "nonce", "extra", "redirect"]) {
+        const response = await fetch("http://127.0.0.1:" + port + "/api/mcp/jsonrpc", {
+          method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + jwt() },
+          body: JSON.stringify({ jsonrpc: "2.0", id: mode, method: "tools/call", params: { name: "query_capsules" } }),
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(response.status, 503, mode);
+        assert((await response.json()).error);
+      }
+    }, { SIDECAR_URL: "http://127.0.0.1:" + adversarial.address().port, PF_MCP_POLICY_TOKEN: policyToken }));
+  } finally { await new Promise(resolve => adversarial.close(resolve)); }
   await check("production rejects incorrect pin without exiting", () => runProfile("production", "dist/index.js", 18404, async port => {
     const before = jwksRequests;
     const denied = await request(port, "{ capsules { hash } }", jwt());
@@ -358,4 +505,4 @@ try {
   }
 }
 console.log(JSON.stringify({ checks, jwksRequests, productionTransport: process.env.PF_LEDGER_CONTAINER_IMAGE ? "image-default-command" : "native" }));
-assert(checks.length === 33 && checks.every(c => c.pass), "native entrypoint qualification failed");
+assert(checks.length === 43 && checks.every(c => c.pass), "native entrypoint qualification failed");

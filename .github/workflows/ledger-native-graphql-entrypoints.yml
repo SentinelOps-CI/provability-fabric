@@ -4,12 +4,16 @@ on:
   pull_request:
     paths:
       - 'runtime/ledger/**'
+      - 'runtime/sidecar-watcher/**'
+      - 'Cargo.lock'
       - 'package*.json'
       - '.github/workflows/ledger-native-graphql-entrypoints.yml'
   push:
     branches: [main]
     paths:
       - 'runtime/ledger/**'
+      - 'runtime/sidecar-watcher/**'
+      - 'Cargo.lock'
       - 'package*.json'
       - '.github/workflows/ledger-native-graphql-entrypoints.yml'
 permissions:
@@ -21,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         transport: [native, image]
-    timeout-minutes: 30
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:15
@@ -59,6 +63,11 @@ jobs:
         env:
           PF_LEDGER_RLS_FIXTURE: '1'
         run: node tests/qualify-tenant-rls.mjs
+      - name: Build actual sidecar and qualify its policy HTTP router
+        run: |
+          set -euo pipefail
+          cargo test --locked -p sidecar-watcher --bin sidecar-watcher http_health::tests::mcp_read_policy_wire_contract -- --exact
+          cargo build --locked -p sidecar-watcher --bin sidecar-watcher
       - name: Build the locked production image
         if: matrix.transport == 'image'
         run: docker build -t pf-ledger-native:qualification runtime/ledger
@@ -67,6 +76,7 @@ jobs:
         env:
           PF_LEDGER_RLS_FIXTURE: '1'
           PF_LEDGER_TEST_TRANSPORT: ${{ matrix.transport }}
+          PF_LEDGER_SIDECAR_BIN: ${{ github.workspace }}/target/debug/sidecar-watcher
         run: |
           set -euo pipefail
           umask 077
@@ -83,4 +93,4 @@ jobs:
           node tests/qualify-native-graphql-entrypoints.mjs
       - name: Verify immutable manifests and locks
         if: always()
-        run: git diff --exit-code -- package.json package-lock.json runtime/ledger/package.json runtime/ledger/package-lock.json core/sdk/typescript/package.json core/sdk/typescript/package-lock.json
+        run: git diff --exit-code -- Cargo.lock package.json package-lock.json runtime/ledger/package.json runtime/ledger/package-lock.json core/sdk/typescript/package.json core/sdk/typescript/package-lock.json
