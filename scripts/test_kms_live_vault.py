@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -109,6 +110,35 @@ def ready(process, url, path, expected):
     raise RuntimeError("fixture readiness timed out")
 
 
+def start_proxy(binary, env, log):
+    # Port 0 makes the kernel allocate a fresh loopback listener. Read the
+    # actual bound address from the child, never probe a guessed port.
+    env = dict(env, KMS_LISTEN_PORT="0", RUST_LOG="info", NO_COLOR="1")
+    offset = log.tell()
+    process = subprocess.Popen([str(binary)], env=env, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError("proxy exited before readiness")
+            with open(log.name, "rb") as reader:
+                reader.seek(offset)
+                for line in reader:
+                    marker = b"KMS Proxy listening on 127.0.0.1:"
+                    if marker in line:
+                        port = int(line.split(marker, 1)[1].strip())
+                        if not 1 <= port <= 65535:
+                            raise RuntimeError("invalid bound port")
+                        url = f"http://127.0.0.1:{port}"
+                        ready(process, url, "/kms/sign", (404,))
+                        return process, url
+            time.sleep(0.1)
+        raise RuntimeError("proxy listener address not reported")
+    except BaseException:
+        stop(process)
+        raise
+
+
 def stop(process):
     if process is None or process.poll() is not None:
         return
@@ -125,9 +155,6 @@ def main():
         raise RuntimeError("this fixture is restricted to the isolated Linux CI runner")
     vault_bin = Path(os.environ["PF_TEST_VAULT_BIN"]).resolve(strict=True)
     proxy_bin = Path("target/debug/kms-proxy").resolve(strict=True)
-    # Fail rather than accidentally interact with an existing local service.
-    with socket.socket() as check:
-        check.bind(("127.0.0.1", 8082))
     with tempfile.TemporaryDirectory(prefix="pf-vault-test-") as tmp:
         root = Path(tmp)
         issuer = root / "issuer.pem"
@@ -136,18 +163,36 @@ def main():
         if len(public) != len(SPKI_PREFIX) + 32 or not public.startswith(SPKI_PREFIX):
             raise RuntimeError("unexpected issuer public key format")
         root_token = secrets.token_hex(32)
-        vault_url = f"http://127.0.0.1:{free_port()}"
-        proxy_url = "http://127.0.0.1:8082"
+        tls = os.environ.get("PF_TEST_VAULT_TLS") == "1"
+        scheme = "https" if tls else "http"
+        vault_address = f"127.0.0.1:{free_port()}"
+        vault_url = f"{scheme}://{vault_address}"
+        cert_dir = root / "vault-tls"
+        cert_dir.mkdir()
+        proxy_url = None
         # No production credentials or ambient Vault configuration are inherited.
         env = {k: os.environ[k] for k in ("PATH", "LANG") if k in os.environ}
         env["HOME"] = str(root)
         vault = proxy = None
         with (root / "vault.log").open("wb") as vault_log, (root / "proxy.log").open("wb") as proxy_log:
             try:
-                vault = subprocess.Popen([str(vault_bin), "server", "-dev", "-dev-no-store-token",
-                                          f"-dev-listen-address={vault_url.removeprefix('http://')}",
-                                          f"-dev-root-token-id={root_token}"],
-                                         env=env, stdout=vault_log, stderr=subprocess.STDOUT)
+                args = [str(vault_bin), "server", "-dev", "-dev-no-store-token",
+                        f"-dev-listen-address={vault_address}", f"-dev-root-token-id={root_token}"]
+                if tls:
+                    args += ["-dev-tls", f"-dev-tls-cert-dir={cert_dir}"]
+                vault = subprocess.Popen(args, env=env, stdout=vault_log, stderr=subprocess.STDOUT)
+                if tls:
+                    ca_pem = cert_dir / "vault-ca.pem"
+                    deadline = time.monotonic() + 30
+                    while not ca_pem.is_file() or not ca_pem.stat().st_size:
+                        if vault.poll() is not None or time.monotonic() >= deadline:
+                            raise RuntimeError("Vault TLS CA generation failed")
+                        time.sleep(0.2)
+                    ca_der = root / "vault-ca.der"
+                    openssl("x509", "-in", ca_pem, "-outform", "DER", "-out", ca_der)
+                    global HTTP
+                    HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                        urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(ca_pem))))
                 ready(vault, vault_url, "/v1/sys/health", (200,))
                 require(vault_url, "/v1/sys/mounts/transit", {"type": "transit"}, root_token)
                 keys = {}
@@ -177,9 +222,34 @@ def main():
                                  KMS_ATTESTATION_AUDIENCE="isolated-test",
                                  KMS_ALLOWED_POLICY_HASHES="policy-a",
                                  KMS_ALLOWED_POD_IDENTITIES="pod-a")
-                proxy = subprocess.Popen([str(proxy_bin)], env=proxy_env,
-                                         stdout=proxy_log, stderr=subprocess.STDOUT)
-                ready(proxy, proxy_url, "/kms/sign", (404,))
+                if tls:
+                    # The same Vault CA is also supplied through the ambient OpenSSL
+                    # configuration. Explicit wrong trust must still reject it.
+                    proxy_env["SSL_CERT_FILE"] = str(ca_pem)
+                    other_ca = root / "wrong-ca.pem"
+                    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                            "-subj", "/CN=Unrelated fixture root", "-addext", "basicConstraints=critical,CA:TRUE",
+                            "-keyout", root / "wrong-ca.key", "-out", other_ca)
+                    other_der = root / "wrong-ca.der"
+                    openssl("x509", "-in", other_ca, "-outform", "DER", "-out", other_der)
+                    malformed = root / "malformed.der"
+                    malformed.write_bytes(b"not a certificate")
+                    for label, path in (("absent CA", None), ("wrong CA", other_der),
+                                        ("malformed CA", malformed)):
+                        test_env = dict(proxy_env)
+                        if path is not None:
+                            test_env["VAULT_CA_CERT_PATH"] = str(path)
+                        proxy, proxy_url = start_proxy(proxy_bin, test_env, proxy_log)
+                        try:
+                            denied = require(proxy_url, "/kms/sign", signed_request(root, issuer), expected=(502,))
+                            if denied.get("success") is not False or denied.get("result") is not None:
+                                raise RuntimeError("invalid trust configuration returned signature")
+                            print("PASS TLS", label, "rejected")
+                        finally:
+                            stop(proxy)
+                            proxy = None
+                    proxy_env["VAULT_CA_CERT_PATH"] = str(ca_der)
+                proxy, proxy_url = start_proxy(proxy_bin, proxy_env, proxy_log)
                 request = signed_request(root, issuer)
                 response = require(proxy_url, "/kms/sign", request)
                 if response["success"] is not True:
@@ -218,7 +288,7 @@ def main():
                 denied = require(proxy_url, "/kms/sign", signed_request(root, issuer), expected=(502,))
                 if denied["success"] or denied["result"] is not None:
                     raise RuntimeError("revoked provider credential returned success")
-                print("PASS: native Vault Ed25519 signature independently verified; wrong message, wrong key, "
+                print(f"PASS: native Vault transport {scheme}; Ed25519 signature independently verified; wrong message, wrong key, "
                       "tampered request, missing authority, provider ACL denial, revoked provider token, retired operations and endpoint mismatch rejected")
             finally:
                 stop(proxy)

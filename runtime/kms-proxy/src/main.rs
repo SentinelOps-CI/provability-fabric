@@ -95,12 +95,7 @@ impl KmsProxy {
         let vault_url = std::env::var("VAULT_URL").unwrap_or_default();
         let vault_token = std::env::var("VAULT_TOKEN").unwrap_or_default();
         let vault_client = if !vault_token.is_empty() && valid_vault_endpoint(&vault_url) {
-            match Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-            {
+            match build_vault_client(&vault_url, std::env::var_os("VAULT_CA_CERT_PATH").as_deref()) {
                 Ok(client) => Some(client),
                 Err(_) => {
                     warn!("Vault HTTP client initialization failed");
@@ -222,6 +217,36 @@ impl KmsProxy {
 
 }
 
+// HTTPS signing accepts only an explicitly provisioned trust anchor. The
+// system trust store and proxy environment do not select the Vault identity.
+fn build_vault_client(url: &str, ca_path: Option<&std::ffi::OsStr>) -> Result<Client> {
+    use std::io::Read;
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(10));
+    if reqwest::Url::parse(url)?.scheme() == "https" {
+        let path = ca_path.ok_or_else(|| anyhow::anyhow!("Vault CA required for HTTPS"))?;
+        let file = std::fs::File::open(std::path::Path::new(path))?;
+        const MAX_CA_BYTES: u64 = 64 * 1024;
+        if !file.metadata()?.is_file() {
+            anyhow::bail!("Vault CA must be a regular file");
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_CA_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_CA_BYTES {
+            anyhow::bail!("Vault CA exceeds supported size or is empty");
+        }
+        let cert = reqwest::Certificate::from_der(&bytes)?;
+        builder = builder.https_only(true)
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(cert);
+    } else if ca_path.is_some() {
+        anyhow::bail!("Vault CA configuration requires HTTPS");
+    }
+    Ok(builder.build()?)
+}
+
 // Restrict identifiers interpolated into the transit URL to a single safe segment.
 fn valid_key_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128
@@ -339,7 +364,12 @@ fn app(proxy: Arc<KmsProxy>) -> Router {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8082));
+    let port = match std::env::var("KMS_LISTEN_PORT") {
+        Ok(value) => value.parse::<u16>()?,
+        Err(std::env::VarError::NotPresent) => 8082,
+        Err(err) => return Err(err.into()),
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("KMS Proxy listening on {}", listener.local_addr()?);
     axum::serve(listener, app(Arc::new(KmsProxy::new()))).await?;
