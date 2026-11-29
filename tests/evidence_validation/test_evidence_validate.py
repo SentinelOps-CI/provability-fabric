@@ -239,6 +239,48 @@ def test_independent_execution_attestation_signature(
     trust["expected_trace_digest"] = digest
     verify(True)
 
+    # The signed trace is also checked by static replay, not just validate.
+    def replay(expected: bool, *flags: str, reason: str = "") -> None:
+        result = run_pf(pf_bin, "evidence", "replay", "--bundle", str(bundle_path),
+                        "--execution-attestation-trust", str(trust_path), "--json", *flags)
+        assert (result.returncode == 0) == expected, result.stdout + result.stderr
+        report = json.loads(result.stdout)
+        assert report["status"] == ("pass" if expected else "fail")
+        if expected:
+            assert report["attestation_status"] == "pass"
+            assert report["static_status"] == "pass"
+            assert report["trace_found"] is True
+            assert not report.get("execute_status")
+        else:
+            assert reason in " ".join(report["errors"]), report
+
+    replay(True)
+    trust["public_key_base64"] = base64.b64encode(other_der[12:]).decode()
+    trust_path.write_text(json.dumps(trust), encoding="utf-8")
+    replay(False, reason="signature verification failed")
+    trust["public_key_base64"] = original_key
+    trust_path.write_text(json.dumps(trust), encoding="utf-8")
+    replay(True)
+    replay(False, "--execute", reason="authenticated static replay cannot be combined")
+    replay(False, "--low-view", reason="authenticated static replay cannot be combined")
+
+    # A trusted signature over raw bytes is not a semantic trace verdict.
+    # Sign a trace with a deliberately inconsistent internal trace_digest.
+    inconsistent = json.loads(original_trace)
+    inconsistent["trace_digest"] = "sha256:" + "0" * 64
+    trace.write_text(json.dumps(inconsistent), encoding="utf-8")
+    ref["digest"] = "sha256:" + hashlib.sha256(trace.read_bytes()).hexdigest()
+    trust["expected_trace_digest"] = ref["digest"]
+    att["signature"] = sign(key)
+    verify(True)
+    replay(False, reason="trace_digest mismatch")
+    trace.write_bytes(original_trace)
+    ref["digest"] = digest
+    trust["expected_trace_digest"] = digest
+    att["signature"] = original_signature
+    verify(True)
+    replay(True)
+
     # The verifier must fail closed if its separately selected policy is invalid.
     trust["unexpected"] = True
     verify(False, "unexpected execution trust policy field")

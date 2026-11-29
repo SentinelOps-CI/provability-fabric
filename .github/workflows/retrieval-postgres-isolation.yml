@@ -105,7 +105,10 @@ jobs:
           python3 scripts/retrieval_observation_evidence.py "$RUNNER_TEMP/retrieval-observation" "$RUNNER_TEMP/pf-observation" \
             --trust-dir "$RUNNER_TEMP/retrieval-observation/verifier"
           cd "$RUNNER_TEMP/retrieval-observation"
-          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sums="$(mktemp "$RUNNER_TEMP/retrieval-sums.XXXXXX")"
+          trap 'rm -f "$sums"' EXIT
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "$sums"
+          mv "$sums" SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Retain public observation evidence
