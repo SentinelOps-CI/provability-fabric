@@ -110,6 +110,35 @@ def ready(process, url, path, expected):
     raise RuntimeError("fixture readiness timed out")
 
 
+def start_proxy(binary, env, log):
+    # Port 0 makes the kernel allocate a fresh loopback listener. Read the
+    # actual bound address from the child, never probe a guessed port.
+    env = dict(env, KMS_LISTEN_PORT="0", RUST_LOG="info", NO_COLOR="1")
+    offset = log.tell()
+    process = subprocess.Popen([str(binary)], env=env, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError("proxy exited before readiness")
+            with open(log.name, "rb") as reader:
+                reader.seek(offset)
+                for line in reader:
+                    marker = b"KMS Proxy listening on 127.0.0.1:"
+                    if marker in line:
+                        port = int(line.split(marker, 1)[1].strip())
+                        if not 1 <= port <= 65535:
+                            raise RuntimeError("invalid bound port")
+                        url = f"http://127.0.0.1:{port}"
+                        ready(process, url, "/kms/sign", (404,))
+                        return process, url
+            time.sleep(0.1)
+        raise RuntimeError("proxy listener address not reported")
+    except BaseException:
+        stop(process)
+        raise
+
+
 def stop(process):
     if process is None or process.poll() is not None:
         return
@@ -126,9 +155,6 @@ def main():
         raise RuntimeError("this fixture is restricted to the isolated Linux CI runner")
     vault_bin = Path(os.environ["PF_TEST_VAULT_BIN"]).resolve(strict=True)
     proxy_bin = Path("target/debug/kms-proxy").resolve(strict=True)
-    # Fail rather than accidentally interact with an existing local service.
-    with socket.socket() as check:
-        check.bind(("127.0.0.1", 8082))
     with tempfile.TemporaryDirectory(prefix="pf-vault-test-") as tmp:
         root = Path(tmp)
         issuer = root / "issuer.pem"
@@ -143,7 +169,7 @@ def main():
         vault_url = f"{scheme}://{vault_address}"
         cert_dir = root / "vault-tls"
         cert_dir.mkdir()
-        proxy_url = "http://127.0.0.1:8082"
+        proxy_url = None
         # No production credentials or ambient Vault configuration are inherited.
         env = {k: os.environ[k] for k in ("PATH", "LANG") if k in os.environ}
         env["HOME"] = str(root)
@@ -213,10 +239,8 @@ def main():
                         test_env = dict(proxy_env)
                         if path is not None:
                             test_env["VAULT_CA_CERT_PATH"] = str(path)
-                        proxy = subprocess.Popen([str(proxy_bin)], env=test_env,
-                                                 stdout=proxy_log, stderr=subprocess.STDOUT)
+                        proxy, proxy_url = start_proxy(proxy_bin, test_env, proxy_log)
                         try:
-                            ready(proxy, proxy_url, "/kms/sign", (404,))
                             denied = require(proxy_url, "/kms/sign", signed_request(root, issuer), expected=(502,))
                             if denied.get("success") is not False or denied.get("result") is not None:
                                 raise RuntimeError("invalid trust configuration returned signature")
@@ -225,9 +249,7 @@ def main():
                             stop(proxy)
                             proxy = None
                     proxy_env["VAULT_CA_CERT_PATH"] = str(ca_der)
-                proxy = subprocess.Popen([str(proxy_bin)], env=proxy_env,
-                                         stdout=proxy_log, stderr=subprocess.STDOUT)
-                ready(proxy, proxy_url, "/kms/sign", (404,))
+                proxy, proxy_url = start_proxy(proxy_bin, proxy_env, proxy_log)
                 request = signed_request(root, issuer)
                 response = require(proxy_url, "/kms/sign", request)
                 if response["success"] is not True:

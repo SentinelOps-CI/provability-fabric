@@ -364,7 +364,12 @@ fn app(proxy: Arc<KmsProxy>) -> Router {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8082));
+    let port = match std::env::var("KMS_LISTEN_PORT") {
+        Ok(value) => value.parse::<u16>()?,
+        Err(std::env::VarError::NotPresent) => 8082,
+        Err(err) => return Err(err.into()),
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("KMS Proxy listening on {}", listener.local_addr()?);
     axum::serve(listener, app(Arc::new(KmsProxy::new()))).await?;
