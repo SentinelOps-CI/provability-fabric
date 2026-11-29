@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
+import WebSocket from "ws";
 
 const ownerUrl = new URL(process.env.DATABASE_URL ?? "");
 assert.equal(process.env.PF_LEDGER_RLS_FIXTURE, "1", "explicit disposable fixture opt-in required");
@@ -63,6 +64,37 @@ async function request(port, query, token, variables = {}) {
   const text = await response.text();
   let body; try { body = JSON.parse(text); } catch { body = undefined; }
   return { status: response.status, body };
+}
+async function connectWs(port, token, expected = 101, path = "/mcp/ws") {
+  const ws = new WebSocket("ws://127.0.0.1:" + port + path, {
+    headers: token === undefined ? {} : { authorization: "Bearer " + token },
+    handshakeTimeout: 10000,
+  });
+  // Preserve listener after admission so a later transport error cannot crash
+  // the fixture. The individual waiters still reject on errors.
+  ws.on("error", () => {});
+  try {
+    const status = await new Promise((resolve, reject) => {
+      ws.once("open", () => resolve(101));
+      ws.once("unexpected-response", (_req, response) => {
+        response.resume();
+        resolve(response.statusCode);
+        ws.terminate();
+      });
+      ws.once("error", reject);
+    });
+    assert.equal(status, expected, "WebSocket upgrade status");
+    return ws;
+  } catch (error) { ws.terminate(); throw error; }
+}
+async function wsMessage(ws, message) {
+  const reply = once(ws, "message", { signal: AbortSignal.timeout(6000) });
+  ws.send(JSON.stringify(message));
+  const [raw] = await reply;
+  return JSON.parse(raw.toString());
+}
+function wsRpc(ws, method, params, id = "ws-rpc") {
+  return wsMessage(ws, { type: "mcp_request", mcpRequest: { jsonrpc: "2.0", id, method, params } });
 }
 function positive(result) {
   assert.equal(result.status, 200, "positive HTTP status");
@@ -326,17 +358,8 @@ try {
     await check("unconfigured production MCP and WebSocket fail closed", async () => {
       assert.equal((await rest("/api/mcp/servers", jwt())).status, 503);
       assert.equal((await rest("/api/mcp/servers")).status, 401);
-      const { default: WebSocket } = await import("ws");
-      const ws = new WebSocket("ws://127.0.0.1:" + port + "/mcp/ws");
-      await new Promise((resolve, reject) => {
-        ws.once("open", () => { ws.terminate(); reject(new Error("unqualified WebSocket admitted")); });
-        ws.once("unexpected-response", (_req, response) => {
-          response.resume();
-          if (response.statusCode === 503) { ws.terminate(); resolve(); }
-          else { ws.terminate(); reject(new Error("unexpected upgrade response " + response.statusCode)); }
-        });
-        ws.on("error", () => {});
-      });
+      await connectWs(port, undefined, 401);
+      await connectWs(port, jwt(), 503);
     });
     await check("production JWKS actually contacted", async () => assert(jwksRequests > 0));
   }));
@@ -448,10 +471,103 @@ try {
           assert.deepEqual(JSON.parse(results[i].body.result.content[0].text).capsules.map(row => row.tenantId), ["native-" + suffixes[i]]);
         }
       });
+      await check("WebSocket handshake authenticates identity and discovery grant", async () => {
+        await connectWs(port, undefined, 401);
+        await connectWs(port, jwt({}, untrusted), 401);
+        await connectWs(port, jwt({ exp: 1 }), 401);
+        await connectWs(port, jwt({ tid: "missing" }), 403);
+        await connectWs(port, jwt(), 403);
+        await connectWs(port, tokenFor("a"), 404, "/mcp/ws?token=forbidden");
+        await connectWs(port, tokenFor("a"), 404, "/other");
+      });
+      await check("WebSocket both tenant identities execute scoped reads and reject injected selectors", async () => {
+        const sockets = [];
+        try {
+          for (const suffix of ["a", "b"]) sockets.push(await connectWs(port, tokenFor(suffix)));
+          for (let i = 0; i < sockets.length; i++) {
+            const ws = sockets[i], suffix = ["a", "b"][i];
+            const result = await wsRpc(ws, "tools/call", query, suffix);
+            assert.equal(result.status, 200);
+            assert.equal(result.response.id, suffix);
+            assert.deepEqual(JSON.parse(result.response.result.content[0].text).capsules.map(row => row.tenantId), ["native-" + suffix]);
+            const foreign = await wsMessage(ws, { type: "mcp_request", tenantId: "native-" + (suffix === "a" ? "b" : "a"), mcpRequest: { jsonrpc: "2.0", id: 1, method: "tools/call", params: query } });
+            assert.equal(foreign.status, 400);
+            assert(foreign.response.error && !foreign.response.result);
+            const injected = await wsRpc(ws, "tools/call", { name: "query_capsules", arguments: { tenantId: "native-b" } });
+            assert.equal(injected.status, 400);
+            const subscribe = await wsMessage(ws, { type: "subscribe", eventTypes: ["capsules"] });
+            assert.equal(subscribe.status, 400);
+            assert(subscribe.response.error && !subscribe.response.result);
+          }
+        } finally { for (const ws of sockets) ws.terminate(); }
+      });
+      await check("WebSocket discovery grant does not authorize a read", async () => {
+        const ws = await connectWs(port, jwt({ sub: "discover-only" }));
+        try {
+          const result = await wsRpc(ws, "tools/call", query);
+          assert.equal(result.status, 403);
+          assert(result.response.error && !result.response.result);
+        } finally { ws.terminate(); }
+      });
+      await check("HTTP and WebSocket share the original per-tenant method limit", async () => {
+        const ws = await connectWs(port, tokenFor("b"));
+        try {
+          // No earlier tools/list calls for tenant B.
+          for (let i = 0; i < 5; i++) {
+            assert.equal((await rpc("tools/list", {}, tokenFor("b"))).status, 200);
+            assert.equal((await wsRpc(ws, "tools/list", {})).status, 200);
+          }
+          assert.equal((await wsRpc(ws, "tools/list", {})).status, 429);
+          assert.equal((await rpc("tools/list", {}, tokenFor("b"))).status, 429);
+        } finally { ws.terminate(); }
+      });
+      await check("WebSocket connection cannot follow external tenant remapping", async () => {
+        const ws = await connectWs(port, tokenFor("a"));
+        try {
+          await db.$transaction([
+            db.tenant.update({ where: { id: "native-a" }, data: { auth0Id: "temporary-a" } }),
+            db.tenant.update({ where: { id: "native-b" }, data: { auth0Id: "external-a" } }),
+          ]);
+          const result = await wsRpc(ws, "tools/call", query);
+          assert.equal(result.status, 403);
+          assert(result.response.error && !result.response.result);
+        } finally {
+          ws.terminate();
+          await db.$transaction([
+            db.tenant.update({ where: { id: "native-b" }, data: { auth0Id: "external-b" } }),
+            db.tenant.update({ where: { id: "native-a" }, data: { auth0Id: "external-a" } }),
+          ]);
+        }
+      });
+      await check("WebSocket terminates at JWT expiry", async () => {
+        const ws = await connectWs(port, jwt({ sub: "fixture-user-a", exp: Math.floor(Date.now() / 1000) + 5 }));
+        try {
+          const closed = once(ws, "close", { signal: AbortSignal.timeout(8000) });
+          assert.equal((await wsRpc(ws, "tools/call", query)).status, 200);
+          assert.equal((await closed)[0], 1008);
+        } finally { ws.terminate(); }
+      });
+      await check("WebSocket rejects binary and oversized messages", async () => {
+        for (const [payload, code] of [[Buffer.from("binary"), 1003], ["x".repeat(17 * 1024), 1009]]) {
+          const ws = await connectWs(port, tokenFor("b"));
+          try {
+            const closed = once(ws, "close", { signal: AbortSignal.timeout(5000) });
+            ws.send(payload);
+            assert.equal((await closed)[0], code);
+          } finally { ws.terminate(); }
+        }
+      });
       await check("MCP actual sidecar outage fails closed and ledger remains live", async () => {
-        await stopSidecar();
-        assert.equal((await rpc("tools/call", query, tokenFor("a"))).status, 503);
-        assert.equal((await fetch("http://127.0.0.1:" + port + "/health")).status, 200);
+        const ws = await connectWs(port, tokenFor("a"));
+        try {
+          await stopSidecar();
+          assert.equal((await rpc("tools/call", query, tokenFor("a"))).status, 503);
+          const result = await wsRpc(ws, "tools/call", query);
+          assert.equal(result.status, 503);
+          assert(result.response.error && !result.response.result);
+          await connectWs(port, tokenFor("a"), 503);
+          assert.equal((await fetch("http://127.0.0.1:" + port + "/health")).status, 200);
+        } finally { ws.terminate(); }
       });
     }, { SIDECAR_URL: sidecarUrl, PF_MCP_POLICY_TOKEN: policyToken }));
   } finally { await stopSidecar(); }
@@ -505,4 +621,4 @@ try {
   }
 }
 console.log(JSON.stringify({ checks, jwksRequests, productionTransport: process.env.PF_LEDGER_CONTAINER_IMAGE ? "image-default-command" : "native" }));
-assert(checks.length === 43 && checks.every(c => c.pass), "native entrypoint qualification failed");
+assert(checks.length === 50 && checks.every(c => c.pass), "native entrypoint qualification failed");

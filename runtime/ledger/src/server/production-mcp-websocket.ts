@@ -52,7 +52,7 @@ export function attachProductionMcpWebSocket(server: Server, dispatch: DispatchM
     const lifetime = Math.min(MAX_SESSION_MS, Math.max(0, identity.expiresAt * 1000 - Date.now()))
     const timer = setTimeout(() => close(1008, 'Session expired'), lifetime)
     timer.unref()
-    ws.on('error', () => ws.terminate())
+    ws.on('error', () => { setTimeout(() => ws.terminate(), 1000).unref() })
     ws.once('close', () => clearTimeout(timer))
     const send = (value: unknown) => {
       if (Date.now() >= identity.expiresAt * 1000) { close(1008, 'Session expired'); return }
