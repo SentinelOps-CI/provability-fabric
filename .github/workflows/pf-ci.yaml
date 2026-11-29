@@ -261,8 +261,8 @@ jobs:
           # which must never use the migration owner's connection.
           app_password="$(openssl rand -hex 32)"
           echo "::add-mask::$app_password"
-          owner_url="postgresql://postgres:testpass@postgres-postgresql:5432/provability_fabric?schema=public"
-          app_url="postgresql://pf_ledger_kind:$app_password@postgres-postgresql:5432/provability_fabric?schema=public"
+          owner_url="postgresql://postgres:testpass@postgres-postgresql.default.svc.cluster.local:5432/provability_fabric?schema=public&connect_timeout=5"
+          app_url="postgresql://pf_ledger_kind:$app_password@postgres-postgresql.default.svc.cluster.local:5432/provability_fabric?schema=public&connect_timeout=5"
           echo "::add-mask::$owner_url"
           echo "::add-mask::$app_url"
           kubectl create secret generic ledger-migration --from-literal=DATABASE_URL="$owner_url"
@@ -282,7 +282,22 @@ jobs:
                 - name: migrate
                   image: provability-fabric/ledger:test
                   imagePullPolicy: Never
-                  command: ["npx", "prisma", "migrate", "deploy"]
+                  command: ["/bin/sh", "-ec"]
+                  args:
+                  - |
+                    # Pod readiness does not establish authenticated connectivity
+                    # from this Job. Probe the exact Prisma client and database URL.
+                    ready=0
+                    for attempt in $(seq 1 20); do
+                      if timeout 8s node --input-type=module -e 'import { PrismaClient } from "@prisma/client"; const db = new PrismaClient(); try { await db.$queryRaw`SELECT 1`; } catch (e) { console.error("Database readiness failed:", e.code || e.name); process.exitCode = 1; } finally { await db.$disconnect(); }'; then
+                        ready=1
+                        break
+                      fi
+                      sleep 2
+                    done
+                    test "$ready" = 1
+                    echo "PASS: authenticated migration database connectivity"
+                    exec npx prisma migrate deploy
                   env:
                   - name: DATABASE_URL
                     valueFrom:
@@ -290,10 +305,27 @@ jobs:
                         name: ledger-migration
                         key: DATABASE_URL
           EOF
-          if ! kubectl wait --for=condition=complete job/ledger-migrate --timeout=330s; then
+          completed=0
+          for attempt in $(seq 1 110); do
+            state="$(kubectl get job ledger-migrate -o jsonpath='{.status.conditions[?(@.status=="True")].type}')"
+            if [[ "$state" == "Complete" ]]; then
+              completed=1
+              break
+            fi
+            if [[ "$state" == *Failed* ]]; then break; fi
+            sleep 3
+          done
+          if [[ "$completed" != 1 ]]; then
+            # ci-honesty: diagnostic commands may fail after a failed Job;
+            # the migration gate itself remains a hard failure.
+            kubectl get pods -l job-name=ledger-migrate -o wide || true
+            kubectl get service postgres-postgresql -o wide || true
+            kubectl get endpointslices -l kubernetes.io/service-name=postgres-postgresql -o wide || true
+            kubectl get pods -n kube-system -l k8s-app=kube-dns -o wide || true
             kubectl logs job/ledger-migrate --tail=100 || true
             exit 1
           fi
+          kubectl logs job/ledger-migrate --tail=100
           kubectl delete job ledger-migrate --wait=true
           kubectl delete secret ledger-migration
 
