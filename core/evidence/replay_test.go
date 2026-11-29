@@ -675,3 +675,29 @@ func TestResolveReplayPathsRejectsEscapingFixtureEnvSymlink(t *testing.T) {
 		t.Fatal("expected fixture env symlink escape to fail")
 	}
 }
+
+func TestReplayRejectsPreexistingCertificatePaths(t *testing.T) {
+	root := repoRoot(t)
+	bundlePath := filepath.Join(root, "specs", "evidence", "v0.2", "examples", "valid", "deep-replay-bundle.json")
+	for _, name := range []string{"replay.cert.json", "replay2.cert.json"} {
+		t.Run(name, func(t *testing.T) {
+			out := t.TempDir()
+			if err := os.WriteFile(filepath.Join(out, name), []byte(validTraceReplayCert), 0600); err != nil {
+				t.Fatal(err)
+			}
+			runner := &fixtureKITRunner{omitFirst: true, omitSecond: true}
+			report, err := ReplayBundle(ReplayOptions{BundlePath: bundlePath, RepoRoot: root, Execute: true, OutDir: out, Runner: runner})
+			if err == nil || !strings.Contains(err.Error(), "output already exists") || report.Status != "fail" || runner.runCount != 0 {
+				t.Fatalf("stale output must be rejected before execution: report=%+v err=%v runs=%d", report, err, runner.runCount)
+			}
+		})
+	}
+}
+
+func TestAuthenticatedReplayRefusesUnboundExecute(t *testing.T) {
+	runner := &fixtureKITRunner{}
+	report, err := ReplayBundle(ReplayOptions{BundlePath: "unused", ExecutionAttestationTrustPath: "independent.json", Execute: true, Runner: runner})
+	if err == nil || report.Status != "fail" || report.AttestationStatus != "fail" || runner.runCount != 0 {
+		t.Fatalf("unbound execute must be rejected: report=%+v err=%v runs=%d", report, err, runner.runCount)
+	}
+}

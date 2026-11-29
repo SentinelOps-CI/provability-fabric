@@ -26,6 +26,8 @@ type ReplayReport struct {
 	ReplayCertSchema     string   `json:"replay_cert_schema,omitempty"`
 	ReplayArtifacts      []string `json:"replay_artifacts,omitempty"`
 	TraceFound           bool     `json:"trace_found"`
+	AttestationStatus    string   `json:"attestation_status,omitempty"`
+	ReplaySemantics      string   `json:"replay_semantics,omitempty"`
 	Errors               []string `json:"errors"`
 	Warnings             []string `json:"warnings"`
 	ReplayedAt           string   `json:"replayed_at"`
@@ -43,6 +45,9 @@ type ReplayOptions struct {
 	OutDir         string
 	LowViewCompare bool
 	Runner         KITRunner
+	// ExecutionAttestationTrustPath opts into authenticated static replay.
+	// This profile cannot be composed with execute until replay inputs are independently bound.
+	ExecutionAttestationTrustPath string
 }
 
 // ReplayBundle validates a bundle and optionally executes KIT replay.
@@ -65,11 +70,23 @@ func ReplayBundle(opts ReplayOptions) (*ReplayReport, error) {
 		ReplayedAt:   time.Now().UTC().Format(time.RFC3339),
 	}
 
+	if opts.ExecutionAttestationTrustPath != "" {
+		report.AttestationStatus = "fail"
+		if opts.Execute || opts.LowViewCompare {
+			err := fmt.Errorf("authenticated static replay cannot be combined with execute or low-view")
+			report.Status = "fail"
+			report.StaticStatus = "fail"
+			report.Errors = append(report.Errors, err.Error())
+			return report, err
+		}
+	}
+
 	valReport, err := ValidateBundle(ValidateOptions{
-		BundlePath: opts.BundlePath,
-		Strict:     true,
-		RepoRoot:   opts.RepoRoot,
-		BaseDir:    opts.BaseDir,
+		BundlePath:                    opts.BundlePath,
+		Strict:                        true,
+		RepoRoot:                      opts.RepoRoot,
+		BaseDir:                       opts.BaseDir,
+		ExecutionAttestationTrustPath: opts.ExecutionAttestationTrustPath,
 	})
 	if err != nil {
 		report.Status = "fail"
@@ -81,6 +98,9 @@ func ReplayBundle(opts ReplayOptions) (*ReplayReport, error) {
 		return report, err
 	}
 	report.Warnings = append(report.Warnings, valReport.Warnings...)
+	if opts.ExecutionAttestationTrustPath != "" {
+		report.AttestationStatus = "pass"
+	}
 
 	data, err := os.ReadFile(opts.BundlePath)
 	if err != nil {
@@ -146,6 +166,8 @@ func ReplayBundle(opts ReplayOptions) (*ReplayReport, error) {
 	}
 
 	if opts.Execute {
+		report.ReplaySemantics = "event-dispatch-simulation"
+		report.Warnings = append(report.Warnings, "KIT overlay simulates recognized event dispatch; external effects and function results are not replayed")
 		if err := runExecuteReplay(&opts, &bundle, report); err != nil {
 			report.Status = "fail"
 			report.Errors = append(report.Errors, err.Error())
@@ -205,6 +227,19 @@ func runExecuteReplay(opts *ReplayOptions, bundle *EvidenceBundle, report *Repla
 		return fmt.Errorf("requested replay trace has no events")
 	}
 
+	// The verifier must own a stable output directory. Refuse pre-existing
+	// certificate paths (including symlinks) instead of accepting stale output
+	// from a runner that exits successfully without producing a certificate.
+	for _, name := range []string{"replay.cert.json", "replay2.cert.json"} {
+		if _, err := os.Lstat(filepath.Join(outDir, name)); err == nil {
+			report.ExecuteStatus = "fail"
+			return fmt.Errorf("replay output already exists: %s; choose a fresh output directory", name)
+		} else if !os.IsNotExist(err) {
+			report.ExecuteStatus = "fail"
+			return fmt.Errorf("inspect replay output %s: %w", name, err)
+		}
+	}
+
 	certOut := filepath.Join(outDir, "replay.cert.json")
 	code, err := runner.Run(tracePath, fixturesPath, certOut)
 	report.KitExitCode = &code
@@ -232,6 +267,12 @@ func runExecuteReplay(opts *ReplayOptions, bundle *EvidenceBundle, report *Repla
 	}
 	if lowView {
 		certOut2 := filepath.Join(outDir, "replay2.cert.json")
+		if _, err := os.Lstat(certOut2); !os.IsNotExist(err) {
+			report.ExecuteStatus = "fail"
+			report.LowViewResult = "fail"
+			report.ReplayCertValidation = "fail"
+			return fmt.Errorf("second replay certificate path is not fresh")
+		}
 		code2, err2 := runner.Run(tracePath, fixturesPath, certOut2)
 		report.KitSecondExitCode = &code2
 		if err2 != nil {
@@ -276,6 +317,10 @@ func validateTraceReplayCert(repoRoot, certPath, tracePath, fixturesPath string)
 			return fmt.Errorf("resolve repository root for trace replay certificate validation: %w", err)
 		}
 		repoRoot = root
+	}
+	info, err := os.Lstat(certPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("replay certificate %s is missing or not a regular file", filepath.Base(certPath))
 	}
 	body, err := os.ReadFile(certPath)
 	if err != nil {

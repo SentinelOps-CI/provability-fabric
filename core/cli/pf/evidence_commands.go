@@ -162,7 +162,7 @@ func evidenceValidateCmd() *cobra.Command {
 }
 
 func evidenceReplayCmd() *cobra.Command {
-	var bundlePath, outPath, fixturesDir, outDir, baseDir string
+	var bundlePath, outPath, fixturesDir, outDir, baseDir, executionAttestationTrust string
 	var jsonOut, execute, lowView bool
 
 	cmd := &cobra.Command{
@@ -172,14 +172,18 @@ func evidenceReplayCmd() *cobra.Command {
 			if bundlePath == "" {
 				return fmt.Errorf("--bundle is required")
 			}
+			if cmd.Flags().Changed("execution-attestation-trust") && executionAttestationTrust == "" {
+				return fmt.Errorf("--execution-attestation-trust must identify a trust policy file")
+			}
 			report, err := evidence.ReplayBundle(evidence.ReplayOptions{
-				BundlePath:     bundlePath,
-				OutPath:        outPath,
-				BaseDir:        baseDir,
-				Execute:        execute,
-				FixturesDir:    fixturesDir,
-				OutDir:         outDir,
-				LowViewCompare: lowView,
+				BundlePath:                    bundlePath,
+				OutPath:                       outPath,
+				BaseDir:                       baseDir,
+				Execute:                       execute,
+				FixturesDir:                   fixturesDir,
+				OutDir:                        outDir,
+				LowViewCompare:                lowView,
+				ExecutionAttestationTrustPath: executionAttestationTrust,
 			})
 			if jsonOut {
 				enc := json.NewEncoder(os.Stdout)
@@ -187,6 +191,12 @@ func evidenceReplayCmd() *cobra.Command {
 				_ = enc.Encode(report)
 			} else {
 				fmt.Printf("status: %s static=%s trace_found=%v\n", report.Status, report.StaticStatus, report.TraceFound)
+				if report.AttestationStatus != "" {
+					fmt.Printf("attestation: %s\n", report.AttestationStatus)
+				}
+				if report.ReplaySemantics != "" {
+					fmt.Printf("replay_semantics: %s\n", report.ReplaySemantics)
+				}
 				if report.ExecuteStatus != "" {
 					fmt.Printf("execute: %s\n", report.ExecuteStatus)
 				}
@@ -206,7 +216,8 @@ func evidenceReplayCmd() *cobra.Command {
 	cmd.Flags().StringVar(&baseDir, "base-dir", "", "Directory containing bundle artifacts")
 	cmd.Flags().StringVar(&fixturesDir, "fixtures", "", "Fixtures directory for --execute")
 	cmd.Flags().StringVar(&outDir, "out-dir", "", "Output directory for KIT replay artifacts")
-	cmd.Flags().BoolVar(&execute, "execute", false, "Run TRACE-REPLAY-KIT after static checks")
+	cmd.Flags().StringVar(&executionAttestationTrust, "execution-attestation-trust", "", "Verify execution attestation with independent trust policy (static replay only)")
+	cmd.Flags().BoolVar(&execute, "execute", false, "Run the KIT event-dispatch simulation after static checks")
 	cmd.Flags().BoolVar(&lowView, "low-view", false, "Compare low-view outputs after execute")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit replay report JSON to stdout")
 	return cmd
