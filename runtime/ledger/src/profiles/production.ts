@@ -14,6 +14,7 @@ import { registerProductionRestRoutes } from '../server/production-rest.js'
 import { createReadPolicyClient, createMcpDispatcher, registerProductionMcp } from '../server/production-mcp.js'
 import { attachProductionMcpWebSocket } from '../server/production-mcp-websocket.js'
 import { assertRestrictedServingRole } from '../server/serving-role.js'
+import { assertReceiptServingRole, loadReceiptSigners, registerProductionReceipts } from '../server/production-receipts.js'
 import { withVerifiedTenantTransaction } from '../server/tenant-transaction.js'
 
 export async function startProductionProfile(): Promise<void> {
@@ -23,11 +24,14 @@ export async function startProductionProfile(): Promise<void> {
   const prisma = new PrismaClient()
   try {
     await assertRestrictedServingRole(prisma)
+    const receiptSigners = loadReceiptSigners(process.env.PF_RETRIEVAL_RECEIPT_KEYS_JSON)
+    if (receiptSigners.size) await assertReceiptServingRole(prisma)
     const app = express()
     const port = process.env.PORT || 4000
     app.use(cors())
     app.use(bodyParser.json())
     registerProductionRestRoutes(app, prisma)
+    registerProductionReceipts(app, prisma, receiptSigners)
     const dispatchMcp = createMcpDispatcher(prisma, createReadPolicyClient(
       process.env.SIDECAR_URL || 'http://localhost:8006',
       'https://' + process.env.AUTH0_DOMAIN + '/',
