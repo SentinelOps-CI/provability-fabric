@@ -49,21 +49,26 @@ export function attachProductionMcpWebSocket(server: Server, dispatch: DispatchM
       ws.close(code, reason)
       setTimeout(() => ws.terminate(), 1000).unref()
     }
+    const sessionDeadline = performance.now() + MAX_SESSION_MS
+    const expired = () => Date.now() >= identity.expiresAt * 1000 || performance.now() >= sessionDeadline
     const lifetime = Math.min(MAX_SESSION_MS, Math.max(0, identity.expiresAt * 1000 - Date.now()))
     const timer = setTimeout(() => close(1008, 'Session expired'), lifetime)
     timer.unref()
     ws.on('error', () => { setTimeout(() => ws.terminate(), 1000).unref() })
     ws.once('close', () => clearTimeout(timer))
     const send = (value: unknown) => {
-      if (Date.now() >= identity.expiresAt * 1000) { close(1008, 'Session expired'); return }
+      if (expired()) { close(1008, 'Session expired'); return }
       if (ws.readyState === WebSocket.OPEN) {
-        if (ws.bufferedAmount > 1024 * 1024) { close(1008, 'Backpressure limit'); return }
-        ws.send(JSON.stringify(value), error => { if (error) ws.terminate() })
+        const encoded = JSON.stringify(value)
+        if (Buffer.byteLength(encoded) + ws.bufferedAmount > 1024 * 1024) {
+          close(1008, 'Response or backpressure limit'); return
+        }
+        ws.send(encoded, error => { if (error) ws.terminate() })
       }
     }
     ws.on('message', async (data: RawData, isBinary: boolean) => {
       if (busy) { close(1008, 'One outstanding request allowed'); return }
-      if (Date.now() >= identity.expiresAt * 1000) { close(1008, 'Session expired'); return }
+      if (expired()) { close(1008, 'Session expired'); return }
       if (isBinary) { close(1003, 'Text messages required'); return }
       busy = true
       let rpc: unknown

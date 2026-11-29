@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:https";
 import { createServer as createHttpServer } from "node:http";
+import { createConnection } from "node:net";
 import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { once } from "node:events";
@@ -95,6 +96,17 @@ async function wsMessage(ws, message) {
 }
 function wsRpc(ws, method, params, id = "ws-rpc") {
   return wsMessage(ws, { type: "mcp_request", mcpRequest: { jsonrpc: "2.0", id, method, params } });
+}
+// A successful TCP connection would violate the startup guard even if no
+// HTTP response is returned. Poll independently of application diagnostics.
+function isListening(port) {
+  return new Promise(resolve => {
+    const socket = createConnection({ host: "127.0.0.1", port });
+    const finish = value => { socket.destroy(); resolve(value); };
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+    socket.setTimeout(250, () => finish(false));
+  });
 }
 function positive(result) {
   assert.equal(result.status, 200, "positive HTTP status");
@@ -233,12 +245,32 @@ try {
     });
     let logs = "";
     for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { logs = (logs + data).slice(-12000); });
-    const done = once(child, "exit");
+    // Use close, not exit, to collect the complete bounded diagnostics.
+    const done = once(child, "close");
+    let completed = false;
+    done.then(() => { completed = true; }, () => { completed = true; });
+    // Docker creation and teardown are outside the application startup
+    // contract. Keep the native deadline; allow bounded container overhead.
+    const deadline = performance.now() + (process.env.PF_LEDGER_CONTAINER_IMAGE ? 30000 : 8000);
+    let listening = false;
     try {
-      const result = await Promise.race([done, delay(8000, undefined, { ref: false }).then(() => { throw new Error("privileged startup did not fail"); })]);
+      while (!completed && performance.now() < deadline) {
+        listening ||= await isListening(18405);
+        assert(!listening, "privileged service opened a TCP listener");
+        if (!completed) await delay(100);
+      }
+      assert(completed, "privileged startup refusal did not complete before the fixture deadline");
+      const result = await done;
       assert.equal(result[0], 1);
       assert.match(logs, /Ledger serving role must be a restricted non-owner login/);
       assert(!logs.includes("Ledger service ready"));
+      assert.equal(await isListening(18405), false, "privileged listener remains reachable");
+    } catch (error) {
+      // No fixture credential material should enter diagnostics.
+      const redacted = logs.replaceAll(ownerUrl.toString(), "[fixture database URL]")
+        .replaceAll(ownerUrl.password, "[redacted]").replaceAll(password, "[redacted]");
+      console.error("Bounded privileged startup diagnostics:", redacted);
+      throw error;
     } finally {
       if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await done; }
       cleanup();
