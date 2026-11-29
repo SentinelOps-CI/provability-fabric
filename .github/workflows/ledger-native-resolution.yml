@@ -17,6 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Replay the historical pre-migration source, never the evolving PR merge ref.
+          ref: b4bf42ace9b9e6087acab90e61162939af117255
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -24,6 +26,7 @@ jobs:
       - name: Resolve native candidate and execute regression gates
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = b4bf42ace9b9e6087acab90e61162939af117255
           bash scripts/resolve_ledger_dependency_candidate.sh "$RUNNER_TEMP/ledger-resolution"
       - name: Preserve native candidate and audit records
         if: always()

@@ -44,7 +44,7 @@ jobs:
           }
           audit before-all
           audit before-production --omit=dev
-          npm update --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund browserslist @babel/core @humanfs/node
+          npm update --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund browserslist @babel/core @humanfs/node picomatch
           cmp package.json "$out/package.json"
           cp package-lock.json "$out/package-lock.json"
           sha256sum "$out/"*package*.json > "$out/hashes.sha256"
@@ -53,7 +53,7 @@ jobs:
           python3 - "$out" <<'PY'
           import json, pathlib, re, sys
           out = pathlib.Path(sys.argv[1])
-          expected = {'browserslist': (4, 29, 6), '@babel/core': (7, 29, 13), '@humanfs/node': (0, 16, 8)}
+          expected = {'browserslist': (4, 29, 6), '@babel/core': (7, 29, 13), '@humanfs/node': (0, 16, 8), 'picomatch': (2, 3, 2)}
           packages = json.loads((out/'package-lock.json').read_text())['packages']
           for name, minimum in expected.items():
               versions = [p['version'] for path, p in packages.items()
@@ -65,6 +65,7 @@ jobs:
               print(name, versions)
           for name in ('after-all', 'after-production'):
               report = json.loads((out/(name+'.json')).read_text())
+              print(name, report.get('metadata', {}).get('vulnerabilities'), sorted(report.get('vulnerabilities', {})))
               assert (out/(name+'.exit')).read_text().strip() == '0', name
               assert not report.get('error'), name
               counts = report['metadata']['vulnerabilities']
