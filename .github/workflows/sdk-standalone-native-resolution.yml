@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+name: SDK standalone native resolution
+on:
+  pull_request:
+    branches: [security/ledger-dependency-qualification-20261129]
+    paths: ['.github/workflows/sdk-standalone-native-resolution.yml']
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      npm_config_engine_strict: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4fc3427504edd44c8f9f8b8d48f91cdcccf8e453
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Resolve and qualify an isolated standalone SDK graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sdk-standalone-resolution"
+          scratch=$(mktemp -d "$RUNNER_TEMP/sdk-standalone.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir -p "$out" "$scratch/sdk"
+          test "$(git rev-parse HEAD)" = 4fc3427504edd44c8f9f8b8d48f91cdcccf8e453
+          test ! -e core/sdk/typescript/node_modules
+          cp -a core/sdk/typescript/. "$scratch/sdk/"
+          cd "$scratch/sdk"
+          cp package.json "$out/package.json"
+          cp package-lock.json "$out/original-package-lock.json"
+          printf '%s\n' "$(node --version)" "$(npm --version)" > "$out/toolchain.txt"
+          audit() {
+            local name=$1; shift
+            local code=0
+            npm audit --workspaces=false --json "$@" > "$out/$name.json" || code=$?
+            printf '%s\n' "$code" > "$out/$name.exit"
+            test "$code" -le 1
+          }
+          audit before-all
+          audit before-production --omit=dev
+          npm update --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund browserslist @babel/core @humanfs/node
+          cmp package.json "$out/package.json"
+          cp package-lock.json "$out/package-lock.json"
+          sha256sum "$out/"*package*.json > "$out/hashes.sha256"
+          audit after-all
+          audit after-production --omit=dev
+          python3 - "$out" <<'PY'
+          import json, pathlib, re, sys
+          out = pathlib.Path(sys.argv[1])
+          expected = {'browserslist': (4, 29, 6), '@babel/core': (7, 29, 13), '@humanfs/node': (0, 16, 8)}
+          packages = json.loads((out/'package-lock.json').read_text())['packages']
+          for name, minimum in expected.items():
+              versions = [p['version'] for path, p in packages.items()
+                          if path == 'node_modules/' + name or path.endswith('/node_modules/' + name)]
+              assert versions, name
+              for version in versions:
+                  assert re.fullmatch(r'\d+\.\d+\.\d+', version), (name, version)
+                  assert tuple(map(int, version.split('.'))) >= minimum, (name, version, minimum)
+              print(name, versions)
+          for name in ('after-all', 'after-production'):
+              report = json.loads((out/(name+'.json')).read_text())
+              assert (out/(name+'.exit')).read_text().strip() == '0', name
+              assert not report.get('error'), name
+              counts = report['metadata']['vulnerabilities']
+              assert all(type(counts[k]) is int and counts[k] == 0 for k in ('info','low','moderate','high','critical','total')), counts
+          PY
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run build --workspaces=false
+          npm test --workspaces=false -- --runInBand
+          cmp package.json "$out/package.json"
+          cmp package-lock.json "$out/package-lock.json"
+          echo 'PASS: native standalone SDK graph, target versions, audit, build and tests'
+      - name: Preserve exact SDK graph and audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-standalone-resolution-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-standalone-resolution
+          if-no-files-found: error
