@@ -46,23 +46,30 @@ Plain strict validation and the reference-only profile do **not**:
 
 The execution-attestation profile described below is a separate opt-in signature verification feature with explicit algorithm and key-trust policy.
 
-## Delegated verification (recommended acceptance wording)
+## Verification profiles and claim boundaries
 
-> Evidence bundles **package** attestation artifacts and bind them to claim digests. **Signature verification is delegated** to CERT-V1 tooling and organization-specific verifier policies. Demo placeholders in repository fixtures are illustrative only.
+| Profile | Structural and digest integrity | Exact attestation reference | Signature verification |
+|---|---|---|---|
+| `--strict` | Yes | No | No |
+| `--strict --require-attestation-references` | Yes | Yes | No |
+| `--strict --execution-attestation-trust PATH` | Yes | Yes | Ed25519 over the externally selected execution-trace reference |
+
+A successful result applies only to the selected profile. All other signature formats and proof/claim semantics need their own verification policy. Demo placeholders are illustrative only.
 
 ### External verifiers
 
 | Artifact type | Verify with |
 |---------------|-------------|
 | CERT-V1 JSON (`application/vnd.cert-v1+json`) | CERT-V1 schema + DSSE verifier (submodule `external/CERT-V1`) |
-| Attestation `signature` over proof/claim | Organization attestor policy; not enforced by `pf evidence validate` |
+| Attestation `signature` over proof/claim other than the execution-trace profile | Organization attestor policy; outside the built-in signature profile |
 | PCS signed science-claim bundles | PCS `pf verify` / admission adapters (separate lane) |
 
 ## Operational guidance
 
 1. Treat `pf evidence validate --strict` as **structural and digest integrity** for attestations. Use `--require-attestation-references` for explicit nested reference binding. Neither result establishes cryptographic provenance.
 2. Run CERT-V1 verification on any packaged cert artifacts before trusting enforcement claims.
-3. Replace fixture placeholders with real signatures only in deployment-specific bundles; do not commit production keys to the public repository.
+3. For execution-trace signatures, select the trust policy separately and invoke `pf evidence validate bundle.json --strict --execution-attestation-trust /verifier/trust.json --json`. Treat a pass as signature and reference verification within that profile, never as an execution or proof verdict.
+4. Use disposable keys for public tests; keep production private keys outside the repository and build artifacts.
 
 ## Related
 
@@ -103,3 +110,18 @@ check internal trace semantics, attest other artifacts, certify replay,
 or implement freshness, key distribution or revocation. The verifier must
 control the trust policy, key selection, expected run identity and stable
 bundle snapshot. The CLI never derives trust roots from bundle contents.
+
+## Reproduce the independent signature controls
+
+From a clean checkout with Go, Python, pytest and OpenSSL (Ed25519 support):
+
+```bash
+python3 -m pytest tests/evidence_validation/test_evidence_validate.py -q
+```
+
+The test builds the CLI from the checkout and generates independent temporary
+OpenSSL keys and signatures. It checks positive verification before and after
+mutations, including a repackaged changed trace, wrong issuer/key/run,
+unsupported signature, missing or malformed trust policy, and an additional
+invalid attestation. Temporary fixture traces are illustrative; the campaign
+does not establish that a real runtime produced their contents.

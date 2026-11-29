@@ -12,21 +12,22 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-PF = REPO / "core" / "cli" / "pf" / "pf"
 VALID = REPO / "specs" / "evidence" / "v0.1" / "examples" / "valid" / "basic-evidence-bundle.json"
 INVALID = REPO / "specs" / "evidence" / "v0.1" / "examples" / "invalid"
 SCHEMAS = REPO / "specs" / "evidence" / "v0.1" / "schemas"
 
 
 @pytest.fixture(scope="module")
-def pf_bin() -> Path:
-    if not PF.exists():
-        subprocess.run(["go", "build", "-o", "pf", "."], cwd=REPO / "core" / "cli" / "pf", check=True)
-    return PF
+def pf_bin(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    # Never reuse a binary from another revision or a developer checkout.
+    binary = tmp_path_factory.mktemp("evidence-cli") / "pf"
+    subprocess.run(["go", "build", "-o", str(binary), "."], cwd=REPO / "core" / "cli" / "pf",
+                   check=True, timeout=600)
+    return binary
 
 
 def run_pf(pf_bin: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(pf_bin), *args], cwd=REPO, text=True, capture_output=True)
+    return subprocess.run([str(pf_bin), *args], cwd=REPO, text=True, capture_output=True, timeout=60)
 
 
 def test_validate_valid_bundle_strict(pf_bin: Path) -> None:
@@ -135,7 +136,9 @@ def test_attestation_reference_profile(pf_bin: Path, tmp_path: Path) -> None:
     assert "signed_claim_ref" in rejected.stderr + rejected.stdout
 
 
-def test_independent_execution_attestation_signature(pf_bin: Path, tmp_path: Path) -> None:
+def test_independent_execution_attestation_signature(
+    pf_bin: Path, tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
     """OpenSSL creates the signature independently; repack every adversarial mutation."""
     import base64
     import hashlib
@@ -145,7 +148,8 @@ def test_independent_execution_attestation_signature(pf_bin: Path, tmp_path: Pat
     artifacts.mkdir()
     trace = artifacts / "trace.json"
     shutil.copy(VALID.parent / "artifacts" / "execution-trace.json", trace)
-    key, other, public = (tmp_path / n for n in ("key.pem", "other.pem", "pub.der"))
+    verifier_dir = tmp_path_factory.mktemp("independent-verifier")
+    key, other, public = (verifier_dir / n for n in ("key.pem", "other.pem", "pub.der"))
 
     def openssl(*args: str) -> bytes:
         return subprocess.run(["openssl", *args], capture_output=True, check=True, timeout=15).stdout
@@ -161,7 +165,8 @@ def test_independent_execution_attestation_signature(pf_bin: Path, tmp_path: Pat
     att = {"schema_version":"0.1", "attestation_id":"independent-1",
            "attestor":"test-issuer", "signed_claim_ref":ref}
     att_path = artifacts / "attestation.json"
-    manifest_path, bundle_path, trust_path = (tmp_path / n for n in ("manifest.json", "bundle.json", "trust.json"))
+    manifest_path, bundle_path = (tmp_path / n for n in ("manifest.json", "bundle.json"))
+    trust_path = verifier_dir / "trust.json"
     manifest = {"schema_version":"0.1", "bundle_id":"independent-run", "producer":"fixture",
                 "created_at":"2025-01-01T00:00:00Z", "artifacts":[
                 {"role":ref["role"],"path":ref["path"],"media_type":ref["media_type"]},
@@ -176,7 +181,7 @@ def test_independent_execution_attestation_signature(pf_bin: Path, tmp_path: Pat
                   ref["media_type"], ref["digest"], ""]
         message = b"provability-fabric/execution-attestation/v1" + bytes([0]) + b"".join(
             struct.pack(">Q", len(field.encode())) + field.encode() for field in fields)
-        msg = tmp_path / "message"
+        msg = verifier_dir / "message"
         msg.write_bytes(message)
         return "ed25519-execution-v1:" + base64.b64encode(
             openssl("pkeyutl", "-sign", "-inkey", str(private), "-rawin", "-in", str(msg))).decode()
@@ -232,4 +237,31 @@ def test_independent_execution_attestation_signature(pf_bin: Path, tmp_path: Pat
     trace.write_bytes(original_trace)
     ref["digest"] = digest
     trust["expected_trace_digest"] = digest
+    verify(True)
+
+    # The verifier must fail closed if its separately selected policy is invalid.
+    trust["unexpected"] = True
+    verify(False, "unexpected execution trust policy field")
+    del trust["unexpected"]
+    original_profile = trust.pop("profile")
+    verify(False, "missing trust policy field")
+    trust["profile"] = original_profile
+    verify(True)
+    for policy_path, reason in [
+        (str(verifier_dir / "missing.json"), "read execution attestation trust policy"),
+        ("", "must identify a trust policy file"),
+    ]:
+        result = run_pf(pf_bin, "evidence", "validate", str(bundle_path), "--strict",
+                        "--execution-attestation-trust", policy_path, "--json")
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert reason in result.stdout + result.stderr
+
+    # A second attestation with a correct reference but invalid signature
+    # must invalidate the profile even after the first attestation passes.
+    extra_path = artifacts / "additional-attestation.json"
+    extra = dict(att, attestation_id="additional-id")
+    extra_path.write_text(json.dumps(extra), encoding="utf-8")
+    manifest["artifacts"].append({"role": "attestation", "path": "artifacts/additional-attestation.json"})
+    verify(False, "signature verification failed")
+    manifest["artifacts"].pop()
     verify(True)
