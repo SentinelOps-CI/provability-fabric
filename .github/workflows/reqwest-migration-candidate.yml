@@ -139,8 +139,9 @@ jobs:
           assert "1.0.12" in versions.get("webpki-roots", set())
           new_h2 = [tuple(map(int, v.split("."))) for v in versions.get("h2", set()) if v.startswith("0.4.")]
           assert new_h2 and all(v >= (0, 4, 16) for v in new_h2), new_h2
-          assert versions.get("kube") == {"0.98.0"}, versions.get("kube")
-          assert versions.get("k8s-openapi") == {"0.24.0"}, versions.get("k8s-openapi")
+          assert versions.get("kube") == {"4.2.1"}, versions.get("kube")
+          assert versions.get("kube-client") == {"4.2.1"}, versions.get("kube-client")
+          assert versions.get("k8s-openapi") == {"0.28.0"}, versions.get("k8s-openapi")
           assert all(v.startswith("0.23.") for v in versions.get("rustls", set()))
           assert "0.21.12" not in versions.get("rustls", set())
           assert "0.101.7" not in versions.get("rustls-webpki", set())
@@ -184,7 +185,14 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         run: |
           set -euo pipefail
-          cargo test --locked -p jwks-manager -p kms-proxy -p telemetry-service --bins test_loopback_dispatch_and_body_limit -- --nocapture
+          for package in jwks-manager telemetry-service; do
+            cargo test --locked -p "$package" --bins test_loopback_dispatch_and_body_limit -- --nocapture | tee "$RUNNER_TEMP/$package-loopback.txt"
+            grep -F "1 passed; 0 failed" "$RUNNER_TEMP/$package-loopback.txt"
+          done
+          for test in real_axum_listener_enforces_authorization_and_routes streaming_bound_checks_accumulated_length; do
+            cargo test --locked -p kms-proxy --bin kms-proxy "request_tests::$test" -- --exact --nocapture | tee "$RUNNER_TEMP/kms-$test.txt"
+            grep -F "1 passed; 0 failed" "$RUNNER_TEMP/kms-$test.txt"
+          done
           cargo test --locked -p sidecar-watcher --bin sidecar-watcher test_metrics_http_loopback -- --nocapture
       - name: Run full native functional suites
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
