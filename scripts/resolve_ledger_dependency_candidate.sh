@@ -160,9 +160,9 @@ for (const file of ["package-lock.json", "runtime/ledger/package-lock.json"]) {
   }
 }
 JS
+(cd runtime/ledger && node --input-type=module < ../../scripts/qualify_ledger_graphql_http.mjs)
 npm ci -w @provability-fabric/core-sdk-typescript --include-workspace-root=false --no-audit --no-fund
 npm test -w @provability-fabric/core-sdk-typescript -- --runInBand
-node scripts/qualify_ledger_graphql_http.mjs
 docker build -t pf-ledger:apollo5-candidate runtime/ledger
 docker run --rm --entrypoint node pf-ledger:apollo5-candidate --version
 node scripts/ledger_dependency_audit.mjs "$out/reports" --gate
