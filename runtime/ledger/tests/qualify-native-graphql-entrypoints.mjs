@@ -110,6 +110,38 @@ try {
     await db.tenant.create({ data: { id: "native-" + suffix, name: "Native " + suffix, auth0Id: "external-" + suffix } });
     await db.capsule.create({ data: { hash: "native-hash-" + suffix, specSig: "fixture", riskScore: 0.1, tenantId: "native-" + suffix } });
   }
+  // Independent database controls: execute against migrated PostgreSQL before
+  // starting the HTTP service. A middleware denial cannot satisfy these checks.
+  for (const suffix of ["a", "b"]) {
+    await check("database admits same-tenant quote " + suffix, async () => {
+      const quote = await db.premiumQuote.create({
+        data: { id: "native-quote-" + suffix, capsuleHash: "native-hash-" + suffix,
+          tenantId: "native-" + suffix, riskScore: 0.1, annualUsd: 100 },
+      });
+      assert.equal(quote.tenantId, "native-" + suffix);
+      assert.equal(quote.capsuleHash, "native-hash-" + suffix);
+    });
+  }
+  await check("database rejects cross-tenant quote insert", async () => {
+    await assert.rejects(
+      db.premiumQuote.create({
+        data: { id: "native-cross-quote", capsuleHash: "native-hash-b",
+          tenantId: "native-a", riskScore: 0.1, annualUsd: 100 },
+      }),
+      error => error?.code === "P2003",
+    );
+    assert.equal(await db.premiumQuote.count({ where: { id: "native-cross-quote" } }), 0);
+  });
+  await check("database rejects cross-tenant quote update and preserves row", async () => {
+    await assert.rejects(
+      db.premiumQuote.update({ where: { id: "native-quote-a" },
+        data: { capsuleHash: "native-hash-b" } }),
+      error => error?.code === "P2003",
+    );
+    const persisted = await db.premiumQuote.findUniqueOrThrow({ where: { id: "native-quote-a" } });
+    assert.equal(persisted.capsuleHash, "native-hash-a");
+    assert.equal(persisted.tenantId, "native-a");
+  });
   const functions = await db.$queryRaw`SELECT to_regprocedure('set_tenant_context(text)')::text AS tenant_context`;
   console.log("Active migration tenant-context function:", functions[0].tenant_context ?? "absent");
   await check("simple actual entrypoint query and mutation", () => runProfile("simple", "dist/simple-server.js", 18401, async port => {
@@ -151,4 +183,4 @@ try {
   if (jwks.listening) await new Promise(resolve => jwks.close(resolve));
 }
 console.log(JSON.stringify({ checks, jwksRequests }));
-assert(checks.length >= 15 && checks.every(c => c.pass), "native entrypoint qualification failed");
+assert(checks.length >= 19 && checks.every(c => c.pass), "native entrypoint qualification failed");

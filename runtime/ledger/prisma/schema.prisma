@@ -33,6 +33,8 @@ model Capsule {
   updatedAt   DateTime @updatedAt
   tenant      Tenant   @relation(fields: [tenantId], references: [id])
   premiumQuotes PremiumQuote[]
+
+  @@unique([hash, tenantId])
 }
 
 model PremiumQuote {
@@ -42,7 +44,7 @@ model PremiumQuote {
   annualUsd   Float
   tenantId    String
   createdAt   DateTime @default(now())
-  capsule     Capsule @relation(fields: [capsuleHash], references: [hash])
+  capsule     Capsule @relation(fields: [capsuleHash, tenantId], references: [hash, tenantId], onDelete: Restrict, onUpdate: Restrict)
   tenant      Tenant  @relation(fields: [tenantId], references: [id])
 }
 
