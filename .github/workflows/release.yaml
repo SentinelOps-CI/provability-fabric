@@ -12,6 +12,9 @@ on:
       - ".github/workflows/release.yaml"
       - "tools/ci/release_preflight.py"
       - "tests/test_release_preflight.py"
+      - "tools/ci/release_evidence_model.py"
+      - "tests/test_release_evidence_model.py"
+      - "core/lean-libs/Runtime/ReleaseEvidence.lean"
       - "docs/security/release-evidence-contract.md"
   workflow_dispatch:
     inputs:
@@ -44,6 +47,8 @@ jobs:
           persist-credentials: false
       - name: Exercise executable rejection and provenance contract
         run: python3 -m unittest discover -s tests -p test_release_preflight.py -v
+      - name: Test abstract evidence decision model (synthetic only)
+        run: python3 -m unittest discover -s tests -p test_release_evidence_model.py -v
 
   production-release:
     name: Production release blocked pending trusted evidence integration

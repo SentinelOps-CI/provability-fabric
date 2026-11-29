@@ -34,3 +34,25 @@ boundary, release approval semantics and protected publication controls.
 Formalize the abstract decision contract and independently test the
 implementation against it. Do not introduce a positive approval path until
 these obligations have been implemented and qualified.
+
+## Abstract decision model (separate from production containment)
+
+`Runtime/ReleaseEvidence.lean` specifies a fixed nine-obligation policy
+and eight independently established Boolean predicates for each obligation.
+It proves soundness and completeness of conjunction relative to those
+abstract predicates and exact coverage. Coverage is a trusted input to
+the Lean model, not a proof of parser correctness. The separate Python
+reference model derives exact coverage from its rows, rejects unknown,
+missing and duplicate obligations, malformed field sets and non-Boolean
+values, and exhaustively tests the Boolean obligation and per-row domains.
+The two implementations share a documented policy; no refinement theorem
+for Python parsing or cryptographic verification is claimed.
+
+The predicates represent results of future trusted verifiers:
+authenticated producer; source/release/artifact binding; policy binding;
+run identity binding; freshness; observed (non-simulated) result; pass
+under the original metric threshold; and independent verification. The
+model does not authenticate claims, calculate metrics, retrieve artifacts
+or check external services. Its positive verdict is a synthetic contract
+result only. It is not called by the production containment executable.
+There is no publication or deployment path. Full #485 remains open.

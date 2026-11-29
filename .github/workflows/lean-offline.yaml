@@ -99,6 +99,18 @@ jobs:
           fi
           grep -Fq 'PF.Runtime.ResponseBound.collect_sound' /tmp/pf-response-bound-axioms.txt
 
+      - name: Check abstract release evidence decision
+        working-directory: core/lean-libs
+        run: |
+          set -euo pipefail
+          lean -DwarningAsError=true Runtime/ReleaseEvidence.lean | tee /tmp/pf-release-evidence-axioms.txt
+          if grep -Fq sorryAx /tmp/pf-release-evidence-axioms.txt; then
+            echo "Unproved release evidence obligation"
+            exit 1
+          fi
+          grep -Fq 'PF.Runtime.ReleaseEvidence.approval_sound' /tmp/pf-release-evidence-axioms.txt
+          grep -Fq 'PF.Runtime.ReleaseEvidence.approval_complete' /tmp/pf-release-evidence-axioms.txt
+
       - name: Scoped sorry scan (enforced + Runtime)
         run: |
           set -euo pipefail
