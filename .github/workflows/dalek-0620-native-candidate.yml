@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Dalek 0620 native migration experiment
+
+on:
+  pull_request:
+    branches: [security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - '.github/workflows/dalek-0620-native-candidate.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-resolution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libhyperscan-dev libclang-dev pkg-config protobuf-compiler libprotobuf-dev
+          rustc --version --verbose
+          cargo --version
+      - name: Construct isolated candidate and resolve with Cargo
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dalek-evidence"
+          git rev-parse HEAD > "$RUNNER_TEMP/dalek-evidence/checkout.txt"
+          sha256sum Cargo.lock > "$RUNNER_TEMP/dalek-evidence/baseline-lock.sha256"
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+
+          expected = {
+              "core/crypto/dsse-rs/Cargo.toml": 'ed25519-dalek = { version = "2.0", features = ["pkcs8"] }',
+              "runtime/kms-proxy/Cargo.toml": 'ed25519-dalek = "=2.2.0"',
+              "runtime/retrieval-gateway/Cargo.toml": 'ed25519-dalek = { version = "2.0", features = ["pkcs8", "rand_core"] }',
+              "runtime/sidecar-watcher/Cargo.toml": 'ed25519-dalek = { version = "2.0", features = ["rand_core"] }',
+              "bench/Cargo.toml": 'ed25519-dalek = { version = "2.0", features = ["rand_core"] }',
+          }
+          for filename, old in expected.items():
+              path = Path(filename)
+              text = path.read_text()
+              assert text.splitlines().count(old) == 1, filename
+              new = old.replace('"2.0"', '"=3.0.0"').replace('"=2.2.0"', '"=3.0.0"')
+              updated = text.replace(old, new)
+              tomllib.loads(updated)
+              path.write_text(updated)
+          PY
+          cargo update -p ed25519-dalek --precise 3.0.0
+          cargo update -p curve25519-dalek --precise 5.1.0
+          cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/dalek-evidence/metadata.json"
+          cp Cargo.lock "$RUNNER_TEMP/dalek-evidence/Cargo.lock"
+          git diff -- Cargo.lock '**/Cargo.toml' > "$RUNNER_TEMP/dalek-evidence/candidate.patch"
+          python3 - <<'PY'
+          from pathlib import Path
+          import tomllib
+
+          graph = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          for name, version in {"ed25519-dalek": "3.0.0", "curve25519-dalek": "5.1.0"}.items():
+              assert {p["version"] for p in graph if p["name"] == name} == {version}, name
+          assert "ignore" not in tomllib.loads(Path("deny.toml").read_text())["advisories"]
+          PY
+          git diff --exit-code -- deny.toml
+          sha256sum Cargo.lock > "$RUNNER_TEMP/dalek-evidence/candidate-lock.sha256"
+      - name: Compile full graph, including every target and optional feature
+        run: |
+          set -euo pipefail
+          cargo check --locked --workspace --all-features --all-targets 2>&1 | tee "$RUNNER_TEMP/dalek-evidence/compile.log"
+      - name: Execute affected signing and verification tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p pf-dsse -p kms-proxy -p retrieval-gateway -p sidecar-watcher -p tool-broker --all-features --lib --bins --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/dalek-evidence/tests.log"
+          cmp Cargo.lock "$RUNNER_TEMP/dalek-evidence/Cargo.lock"
+      - name: Apply unchanged full advisory and dependency policy
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+          arguments: --all-features
+          rust-version: stable
+      - name: Preserve experiment evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dalek-0620-native-experiment
+          path: ${{ runner.temp }}/dalek-evidence/
+          if-no-files-found: warn
