@@ -1,0 +1,76 @@
+name: Ledger exact artifact handoff
+on:
+  pull_request:
+    branches: [security/ledger-dependency-qualification-20261129]
+    paths: ['.github/workflows/ledger-exact-artifact-handoff.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  handoff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [root, ledger, sdk, small]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e0e59547f9fc2eb783c45798aa4014b5762af033
+          persist-credentials: false
+      - name: Verify artifact and reproduce exact changed blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d "$RUNNER_TEMP/ledger-handoff.XXXXXX")
+          trap 'rm -rf "$temp"' EXIT
+          gh api repos/SentinelOps-CI/provability-fabric/actions/artifacts/15305751046/zip > "$temp/artifact.zip"
+          printf '%s  %s\n' a6f4a9116b0b0e873a51c2fe29be292e35afb5a9d1011b682dd24dd4b13056b3 "$temp/artifact.zip" | sha256sum -c -
+          unzip -p "$temp/artifact.zip" candidate.patch > "$temp/candidate.patch"
+          git apply --index --check "$temp/candidate.patch"
+          git apply --index "$temp/candidate.patch"
+          python3 - "$temp/artifact.zip" "$PART" <<'PY'
+          import base64, hashlib, pathlib, subprocess, sys, zipfile
+          archive, part = sys.argv[1:]
+          expected = {
+              '.github/workflows/ledger-dependency-qualification.yml': 'ce10abc',
+              '.github/workflows/reusable-ci-go-node.yml': '27ebe83',
+              'core/sdk/typescript/package-lock.json': '0c7f9f74203f2f3d313e77ae180ca61c5b23e560',
+              'core/sdk/typescript/package.json': '7b85f508cc8700b80cbef1caa0adb3f1db53967c',
+              'package-lock.json': '5331260352ec73701434c041b2b975a28accb8e0',
+              'package.json': '01df6304656be928f44543d4dbc3632a11528819',
+              'runtime/ledger/Dockerfile': '8b935de',
+              'runtime/ledger/package-lock.json': 'edc681b0a0eaa71fa243e6284310f144d3919f1e',
+              'runtime/ledger/package.json': '4576468b6624f71d3ccd5b3012c79eb89b514dca',
+              'runtime/ledger/src/profiles/dev.ts': '3075620',
+              'runtime/ledger/src/profiles/production.ts': 'f2837e9',
+              'runtime/ledger/src/simple-server.ts': '5b20413',
+          }
+          copies = {
+              'package-lock.json': 'root-package-lock.json', 'package.json': 'root-package.json',
+              'runtime/ledger/package-lock.json': 'ledger-package-lock.json', 'runtime/ledger/package.json': 'ledger-package.json',
+              'core/sdk/typescript/package-lock.json': 'sdk-package-lock.json', 'core/sdk/typescript/package.json': 'sdk-package.json',
+          }
+          actual = set(subprocess.check_output(['git','diff','--cached','--name-only'], text=True).splitlines())
+          assert actual == set(expected), (actual, set(expected))
+          with zipfile.ZipFile(archive) as z:
+              assert set(z.read('changed-files.txt').decode().splitlines()) == actual
+              for path, copy in copies.items():
+                  assert pathlib.Path(path).read_bytes() == z.read('locks/' + copy), path
+          large = {'root': 'package-lock.json', 'ledger': 'runtime/ledger/package-lock.json', 'sdk': 'core/sdk/typescript/package-lock.json'}
+          for path, prefix in expected.items():
+              data = pathlib.Path(path).read_bytes()
+              sha = subprocess.check_output(['git','hash-object',path], text=True).strip()
+              assert sha.startswith(prefix), (path, sha, prefix)
+              assert sha == hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+              if (part == 'small' and path not in large.values()) or large.get(part) == path:
+                  encoded = base64.b64encode(data).decode('ascii')
+                  print(f'PF_BLOB_BEGIN {path} {sha} {len(data)}')
+                  for i in range(0, len(encoded), 2048):
+                      print(f'PF_BLOB_CHUNK {i // 2048} {encoded[i:i+2048]}')
+                  print(f'PF_BLOB_END {path} {sha}')
+          print('PASS: pinned artifact, patch preimages, changed paths and lock copies verified')
+          PY
