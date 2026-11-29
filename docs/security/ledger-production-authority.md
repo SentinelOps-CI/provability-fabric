@@ -39,8 +39,20 @@ records, aggregate statistics, or WebSocket subscriptions. These remain
 release blockers. The legacy unsupported filter fields are rejected. The
 capsule resource URI is historical; results represent stored records,
 not evidence of runtime activity. Quota/rate checks remain single-instance.
-Production HTTP restoration is a bounded candidate, pending native
-interoperability and transport qualification.
+The bounded HTTP implementation passed native and default-image qualification
+at cb465709a319019e04cf269bcc7aaf6e0a57d1d3. WebSocket RPC reuses the same
+dispatcher and limiter. Upgrade requires an Authorization bearer header and
+an explicit discover grant. Each text message has the exact envelope
+{"type":"mcp_request","mcpRequest":<JSON-RPC request>}; no tenant selectors,
+query-string tokens or binary messages. Every RPC rechecks expiry, tenant
+mapping against the immutable connection identity, quota and actual policy.
+Sessions expire at the earlier of JWT expiration and 15 minutes. One
+outstanding RPC per connection; bounded payload, admission and connections.
+No subscriptions or broadcasts are acknowledged because no real authorized
+event source is integrated. Browser clients needing native WebSocket APIs
+cannot set arbitrary Authorization headers; an authenticated intermediary
+or separately designed browser-safe handshake is needed. This is not
+full MCP transport compatibility. New WebSocket qualification is pending.
 
 The Docker image defaults to serving only. Run migrations separately
 using the same immutable image reference, with the owner connection supplied

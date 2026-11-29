@@ -4,8 +4,12 @@ import type { Request, Response, NextFunction } from 'express'
 import type { UserContext } from './types.js'
 import { UnknownTenantError, withVerifiedTenantTransaction } from './tenant-transaction.js'
 
+export interface VerifiedIdentity extends UserContext {
+  readonly expiresAt: number
+}
+
 /** Invoke only after express-jwt; never decode unverified bearer tokens here. */
-export function verifiedUser(req: Request): UserContext | undefined {
+export function verifiedUser(req: Request): VerifiedIdentity | undefined {
   const value = (req as Request & { user?: unknown }).user
   if (!value || typeof value !== 'object') return undefined
   const claims = value as Record<string, unknown>
@@ -13,7 +17,7 @@ export function verifiedUser(req: Request): UserContext | undefined {
       typeof claims.sub !== 'string' || !claims.sub.trim() ||
       typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) ||
       claims.exp <= Date.now() / 1000) return undefined
-  return { tid: claims.tid, sub: claims.sub, email: typeof claims.email === 'string' ? claims.email : '' }
+  return { tid: claims.tid, sub: claims.sub, email: typeof claims.email === 'string' ? claims.email : '', expiresAt: claims.exp }
 }
 
 /** Preserve HTTP 401/403 distinction; re-resolve inside every protected operation. */

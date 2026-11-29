@@ -11,7 +11,8 @@ import { typeDefs } from '../server/schema.js'
 import { createResolvers } from '../server/resolvers.js'
 import { requireVerifiedTenant, verifiedUser } from '../server/production-authority.js'
 import { registerProductionRestRoutes } from '../server/production-rest.js'
-import { createReadPolicyClient, registerProductionMcp } from '../server/production-mcp.js'
+import { createReadPolicyClient, createMcpDispatcher, registerProductionMcp } from '../server/production-mcp.js'
+import { attachProductionMcpWebSocket } from '../server/production-mcp-websocket.js'
 import { assertRestrictedServingRole } from '../server/serving-role.js'
 import { withVerifiedTenantTransaction } from '../server/tenant-transaction.js'
 
@@ -27,11 +28,12 @@ export async function startProductionProfile(): Promise<void> {
     app.use(cors())
     app.use(bodyParser.json())
     registerProductionRestRoutes(app, prisma)
-    registerProductionMcp(app, prisma, createReadPolicyClient(
+    const dispatchMcp = createMcpDispatcher(prisma, createReadPolicyClient(
       process.env.SIDECAR_URL || 'http://localhost:8006',
       'https://' + process.env.AUTH0_DOMAIN + '/',
       process.env.PF_MCP_POLICY_TOKEN,
     ))
+    registerProductionMcp(app, dispatchMcp)
     const apolloServer = new ApolloServer({
       typeDefs,
       resolvers: createResolvers({ prisma }, (user, operation) =>
@@ -50,12 +52,11 @@ export async function startProductionProfile(): Promise<void> {
     )
     const httpServer = app.listen(port, () => {
       console.log(`Ledger service ready at http://localhost:${port}`)
-      console.log('Production MCP read-only HTTP configured; WebSocket unavailable')
+      console.log('Production MCP read-only HTTP and WebSocket RPC configured')
     })
-    httpServer.on('upgrade', (_req, socket) => {
-      socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
-    })
+    const stopMcpWebSocket = attachProductionMcpWebSocket(httpServer, dispatchMcp)
     const shutdown = async () => {
+      stopMcpWebSocket()
       httpServer.close()
       try { await apolloServer.stop(); await prisma.$disconnect() }
       finally { process.exit(0) }
