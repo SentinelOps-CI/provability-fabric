@@ -239,6 +239,31 @@ def test_independent_execution_attestation_signature(
     trust["expected_trace_digest"] = digest
     verify(True)
 
+    # The signed trace is also checked by static replay, not just validate.
+    def replay(expected: bool, *flags: str, reason: str = "") -> None:
+        result = run_pf(pf_bin, "evidence", "replay", "--bundle", str(bundle_path),
+                        "--execution-attestation-trust", str(trust_path), "--json", *flags)
+        assert (result.returncode == 0) == expected, result.stdout + result.stderr
+        report = json.loads(result.stdout)
+        assert report["status"] == ("pass" if expected else "fail")
+        if expected:
+            assert report["attestation_status"] == "pass"
+            assert report["static_status"] == "pass"
+            assert report["trace_found"] is True
+            assert not report.get("execute_status")
+        else:
+            assert reason in " ".join(report["errors"]), report
+
+    replay(True)
+    trust["public_key_base64"] = base64.b64encode(other_der[12:]).decode()
+    trust_path.write_text(json.dumps(trust), encoding="utf-8")
+    replay(False, reason="signature verification failed")
+    trust["public_key_base64"] = original_key
+    trust_path.write_text(json.dumps(trust), encoding="utf-8")
+    replay(True)
+    replay(False, "--execute", reason="authenticated static replay cannot be combined")
+    replay(False, "--low-view", reason="authenticated static replay cannot be combined")
+
     # The verifier must fail closed if its separately selected policy is invalid.
     trust["unexpected"] = True
     verify(False, "unexpected execution trust policy field")
