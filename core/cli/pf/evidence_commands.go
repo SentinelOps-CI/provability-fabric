@@ -102,7 +102,8 @@ func evidenceBundleCmd() *cobra.Command {
 }
 
 func evidenceValidateCmd() *cobra.Command {
-	var strict bool
+	var strict, requireAttestationReferences bool
+	var executionAttestationTrust string
 	var reportOut string
 	var jsonOut bool
 	var baseDir string
@@ -112,10 +113,15 @@ func evidenceValidateCmd() *cobra.Command {
 		Short: "Validate an Evidence v0.1 or v0.2 bundle",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("execution-attestation-trust") && executionAttestationTrust == "" {
+				return fmt.Errorf("--execution-attestation-trust must identify a trust policy file")
+			}
 			report, err := evidence.ValidateBundle(evidence.ValidateOptions{
-				BundlePath: args[0],
-				Strict:     strict,
-				BaseDir:    baseDir,
+				BundlePath:                   args[0],
+				Strict:                       strict,
+				BaseDir:                      baseDir,
+				RequireAttestationReferences: requireAttestationReferences,
+				ExecutionAttestationTrustPath: executionAttestationTrust,
 			})
 			if report == nil {
 				return err
@@ -136,6 +142,9 @@ func evidenceValidateCmd() *cobra.Command {
 				}
 			} else {
 				fmt.Printf("Validation passed: %s\n", args[0])
+				for _, warning := range report.Warnings {
+					fmt.Printf("warning: %s\n", warning)
+				}
 			}
 			if err != nil {
 				return err
@@ -143,7 +152,9 @@ func evidenceValidateCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&strict, "strict", false, "Fail closed on schema, digest, and cross-ref errors")
+	cmd.Flags().BoolVar(&strict, "strict", false, "Fail closed on schema and artifact digest errors")
+	cmd.Flags().BoolVar(&requireAttestationReferences, "require-attestation-references", false, "Require exact, nonempty attestation references (with --strict; signatures are not verified)")
+	cmd.Flags().StringVar(&executionAttestationTrust, "execution-attestation-trust", "", "Verifier-owned execution trace trust policy JSON (requires --strict)")
 	cmd.Flags().StringVar(&baseDir, "base-dir", "", "Directory containing artifact paths (default: bundle directory)")
 	cmd.Flags().StringVar(&reportOut, "report-out", "", "Write validation report JSON")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit validation report JSON to stdout")
@@ -151,7 +162,7 @@ func evidenceValidateCmd() *cobra.Command {
 }
 
 func evidenceReplayCmd() *cobra.Command {
-	var bundlePath, outPath, fixturesDir, outDir, baseDir string
+	var bundlePath, outPath, fixturesDir, outDir, baseDir, executionAttestationTrust string
 	var jsonOut, execute, lowView bool
 
 	cmd := &cobra.Command{
@@ -161,14 +172,18 @@ func evidenceReplayCmd() *cobra.Command {
 			if bundlePath == "" {
 				return fmt.Errorf("--bundle is required")
 			}
+			if cmd.Flags().Changed("execution-attestation-trust") && executionAttestationTrust == "" {
+				return fmt.Errorf("--execution-attestation-trust must identify a trust policy file")
+			}
 			report, err := evidence.ReplayBundle(evidence.ReplayOptions{
-				BundlePath:     bundlePath,
-				OutPath:        outPath,
-				BaseDir:        baseDir,
-				Execute:        execute,
-				FixturesDir:    fixturesDir,
-				OutDir:         outDir,
-				LowViewCompare: lowView,
+				BundlePath:                    bundlePath,
+				OutPath:                       outPath,
+				BaseDir:                       baseDir,
+				Execute:                       execute,
+				FixturesDir:                   fixturesDir,
+				OutDir:                        outDir,
+				LowViewCompare:                lowView,
+				ExecutionAttestationTrustPath: executionAttestationTrust,
 			})
 			if jsonOut {
 				enc := json.NewEncoder(os.Stdout)
@@ -176,6 +191,12 @@ func evidenceReplayCmd() *cobra.Command {
 				_ = enc.Encode(report)
 			} else {
 				fmt.Printf("status: %s static=%s trace_found=%v\n", report.Status, report.StaticStatus, report.TraceFound)
+				if report.AttestationStatus != "" {
+					fmt.Printf("attestation: %s\n", report.AttestationStatus)
+				}
+				if report.ReplaySemantics != "" {
+					fmt.Printf("replay_semantics: %s\n", report.ReplaySemantics)
+				}
 				if report.ExecuteStatus != "" {
 					fmt.Printf("execute: %s\n", report.ExecuteStatus)
 				}
@@ -195,7 +216,8 @@ func evidenceReplayCmd() *cobra.Command {
 	cmd.Flags().StringVar(&baseDir, "base-dir", "", "Directory containing bundle artifacts")
 	cmd.Flags().StringVar(&fixturesDir, "fixtures", "", "Fixtures directory for --execute")
 	cmd.Flags().StringVar(&outDir, "out-dir", "", "Output directory for KIT replay artifacts")
-	cmd.Flags().BoolVar(&execute, "execute", false, "Run TRACE-REPLAY-KIT after static checks")
+	cmd.Flags().StringVar(&executionAttestationTrust, "execution-attestation-trust", "", "Verify execution attestation with independent trust policy (static replay only)")
+	cmd.Flags().BoolVar(&execute, "execute", false, "Run the KIT event-dispatch simulation after static checks")
 	cmd.Flags().BoolVar(&lowView, "low-view", false, "Compare low-view outputs after execute")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Emit replay report JSON to stdout")
 	return cmd
