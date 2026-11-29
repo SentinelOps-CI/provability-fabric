@@ -57,6 +57,8 @@ jobs:
         run: node tests/qualify-tenant-rls.mjs
       - name: Exercise actual simple, development and production entrypoints
         working-directory: runtime/ledger
+        env:
+          PF_LEDGER_RLS_FIXTURE: '1'
         run: |
           set -euo pipefail
           umask 077

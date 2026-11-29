@@ -4,13 +4,25 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:https";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
 
+const ownerUrl = new URL(process.env.DATABASE_URL ?? "");
+assert.equal(process.env.PF_LEDGER_RLS_FIXTURE, "1", "explicit disposable fixture opt-in required");
+assert.equal(ownerUrl.hostname, "127.0.0.1");
+assert.equal(ownerUrl.pathname, "/pf_ledger_fixture");
 const db = new PrismaClient();
+const role = "pf_http_" + randomBytes(8).toString("hex");
+const password = randomBytes(24).toString("hex");
+const servingUrl = new URL(ownerUrl);
+servingUrl.username = role;
+servingUrl.password = password;
+// Reuse the same serving connection across alternating tenant requests.
+servingUrl.searchParams.set("connection_limit", "1");
+let roleCreated = false;
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const untrusted = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
 const kid = "fixture-rsa";
@@ -62,7 +74,8 @@ async function runProfile(profile, entry, port, exercise, extraEnv = {}) {
     env: { ...process.env, PROFILE: profile, PF_PROFILE: profile, NODE_ENV: "production",
       PORT: String(port), AUTH0_DOMAIN: "fixture.invalid", AUTH0_AUDIENCE: audience,
       JWKS_URI: "https://127.0.0.1:" + jwks.address().port + "/.well-known/jwks.json",
-      NODE_EXTRA_CA_CERTS: tlsDir + "/cert.pem", CERTIFICATE_PINS: "", ...extraEnv,
+      NODE_EXTRA_CA_CERTS: tlsDir + "/cert.pem", CERTIFICATE_PINS: "",
+      ...(profile === "production" ? { DATABASE_URL: servingUrl.toString() } : {}), ...extraEnv,
     }, stdio: ["ignore", "pipe", "pipe"],
   });
   child.on("exit", () => { exited = true; });
@@ -104,6 +117,12 @@ async function runProfile(profile, entry, port, exercise, extraEnv = {}) {
   }
 }
 try {
+  // The serving login is independently provisioned by the fixture owner.
+  await db.$executeRawUnsafe(`CREATE ROLE "${role}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD '${password}'`);
+  roleCreated = true;
+  await db.$executeRawUnsafe(`GRANT USAGE ON SCHEMA public TO "${role}"`);
+  await db.$executeRawUnsafe(`GRANT SELECT ON TABLE "Tenant" TO "${role}"`);
+  await db.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "Capsule", "PremiumQuote", "UsageEvent", "TenantInvoice" TO "${role}"`);
   jwks.listen(0, "127.0.0.1");
   await once(jwks, "listening");
   for (const suffix of ["a", "b"]) {
@@ -152,12 +171,31 @@ try {
     const token = "e30." + Buffer.from(JSON.stringify({ tid: "native-a" })).toString("base64url") + ".";
     assert.deepEqual(positive(await request(port, "{ capsules { hash tenantId } }", token)), { capsules: [{ hash: "native-hash-a", tenantId: "native-a" }] });
   }));
+  await check("production refuses migration owner before serving", async () => {
+    const child = spawn(process.execPath, ["dist/index.js"], {
+      env: { ...process.env, PROFILE: "production", PF_PROFILE: "production", NODE_ENV: "production",
+        DATABASE_URL: ownerUrl.toString(), PORT: "18405", AUTH0_DOMAIN: "fixture.invalid", AUTH0_AUDIENCE: audience },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let logs = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { logs = (logs + data).slice(-12000); });
+    const done = once(child, "exit");
+    try {
+      const result = await Promise.race([done, delay(8000, undefined, { ref: false }).then(() => { throw new Error("privileged startup did not fail"); })]);
+      assert.equal(result[0], 1);
+      assert.match(logs, /Ledger serving role must be a restricted non-owner login/);
+      assert(!logs.includes("Ledger service ready"));
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await done; }
+    }
+  });
   await check("production actual entrypoint", () => runProfile("production", "dist/index.js", 18403, async port => {
     const query = "{ capsules { hash tenantId } }";
     for (const [name, token] of [
       ["missing", undefined], ["malformed", "invalid"], ["wrong signature", jwt({}, untrusted)],
       ["wrong audience", jwt({ aud: "other" })], ["wrong issuer", jwt({ iss: "https://other.invalid/" })],
-      ["expired", jwt({ exp: 1 })],
+      ["expired", jwt({ exp: 1 })], ["missing expiration", jwt({ exp: undefined })],
+      ["missing subject", jwt({ sub: undefined })], ["missing tenant", jwt({ tid: undefined })],
     ]) await check("production denies " + name, async () => assert.equal((await request(port, query, token)).status, 401));
     await check("production rejects unknown signed tenant", async () => assert.equal((await request(port, query, jwt({ tid: "unknown" }))).status, 403));
     for (const suffix of ["a", "b"]) await check("production admits signed tenant " + suffix, async () => {
@@ -167,6 +205,115 @@ try {
     await check("production rejects cross-tenant read", async () => {
       const result = positive(await request(port, '{ capsule(hash:"native-hash-b") { hash } }', jwt()));
       assert.deepEqual(result, { capsule: null });
+    });
+    await check("production nested quote and tenant read", async () => {
+      const result = positive(await request(port, '{ capsules { hash tenant { id } premiumQuotes { tenantId capsuleHash } } }', jwt()));
+      assert.deepEqual(result, { capsules: [{ hash: "native-hash-a", tenant: { id: "native-a" },
+        premiumQuotes: [{ tenantId: "native-a", capsuleHash: "native-hash-a" }] }] });
+    });
+    await check("production admits own-tenant mutation for both identities", async () => {
+      for (const suffix of ["a", "b"]) {
+        const result = positive(await request(port,
+          'mutation($hash:String!){ updateCapsule(hash:$hash,riskScore:0.25){hash tenantId riskScore} }',
+          jwt({ tid: "external-" + suffix }), { hash: "native-hash-" + suffix }));
+        assert.deepEqual(result.updateCapsule, { hash: "native-hash-" + suffix, tenantId: "native-" + suffix, riskScore: 0.25 });
+        assert.equal((await db.capsule.findUniqueOrThrow({ where: { hash: "native-hash-" + suffix } })).riskScore, 0.25);
+      }
+    });
+    await check("production rejects cross-tenant mutation and preserves target", async () => {
+      const result = await request(port, 'mutation { updateCapsule(hash:"native-hash-b",riskScore:0.9){hash} }', jwt());
+      assert.equal(result.status, 200);
+      assert(result.body?.errors?.length);
+      assert.equal(result.body.data, null);
+      assert.equal((await db.capsule.findUniqueOrThrow({ where: { hash: "native-hash-b" } })).riskScore, 0.25);
+    });
+    await check("production admits own-tenant quote and rejects cross-tenant quote", async () => {
+      const query = 'mutation($hash:String!){ createPremiumQuote(capsuleHash:$hash,riskScore:0.25,annualUsd:250){id tenantId capsuleHash} }';
+      const own = positive(await request(port, query, jwt(), { hash: "native-hash-a" })).createPremiumQuote;
+      assert.equal(own.tenantId, "native-a");
+      assert.equal(own.capsuleHash, "native-hash-a");
+      assert.equal((await db.premiumQuote.findUniqueOrThrow({ where: { id: own.id } })).tenantId, "native-a");
+      const denied = await request(port, query, jwt(), { hash: "native-hash-b" });
+      assert.equal(denied.status, 200);
+      assert(denied.body?.errors?.length);
+      assert.equal(denied.body.data, null);
+      assert.equal(await db.premiumQuote.count({ where: { tenantId: "native-a", capsuleHash: "native-hash-b" } }), 0);
+    });
+    await check("production alternating concurrent tenant requests through one-connection pool", async () => {
+      const suffixes = Array.from({ length: 12 }, (_, i) => i % 2 ? "b" : "a");
+      const results = await Promise.all(suffixes.map(suffix => request(port, query, jwt({ tid: "external-" + suffix }))));
+      for (let i = 0; i < results.length; i++) {
+        const suffix = suffixes[i];
+        assert.deepEqual(positive(results[i]), { capsules: [{ hash: "native-hash-" + suffix, tenantId: "native-" + suffix }] });
+      }
+    });
+    const rest = (path, token, body) => fetch("http://127.0.0.1:" + port + path, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { ...(token === undefined ? {} : { authorization: "Bearer " + token }), "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(5000),
+    });
+    await check("production REST capsule read binds path to identity", async () => {
+      for (const suffix of ["a", "b"]) {
+        const response = await rest("/tenant/native-" + suffix + "/capsules", jwt({ tid: "external-" + suffix }));
+        assert.equal(response.status, 200);
+        assert.deepEqual((await response.json()).map(row => row.tenantId), ["native-" + suffix]);
+      }
+      assert.equal((await rest("/tenant/native-b/capsules", jwt())).status, 403);
+      assert.equal((await rest("/tenant/native-a/capsules")).status, 401);
+    });
+    await check("production REST quote rejects foreign target and admits own", async () => {
+      const before = await db.premiumQuote.count({ where: { tenantId: "native-b" } });
+      assert.equal((await rest("/tenant/native-b/quote/native-hash-b", jwt())).status, 403);
+      assert.equal((await rest("/tenant/native-a/quote/native-hash-b", jwt())).status, 404);
+      assert.equal(await db.premiumQuote.count({ where: { tenantId: "native-b" } }), before);
+      const own = await rest("/tenant/native-a/quote/native-hash-a", jwt());
+      assert.equal(own.status, 200);
+      const quote = await own.json();
+      assert.equal((await db.premiumQuote.findUniqueOrThrow({ where: { id: quote.quote_id } })).tenantId, "native-a");
+    });
+    await check("production usage binds body to verified tenant and validates counters", async () => {
+      const before = await db.usageEvent.count({ where: { tenantId: "native-b" } });
+      assert.equal((await rest("/usage", jwt(), { tenantId: "native-b", cpuMs: 10, netBytes: 20 })).status, 403);
+      assert.equal((await rest("/usage", jwt(), { tenantId: "native-a", cpuMs: -1, netBytes: 20 })).status, 400);
+      assert.equal(await db.usageEvent.count({ where: { tenantId: "native-b" } }), before);
+      for (const suffix of ["a", "b"]) {
+        const response = await rest("/usage", jwt({ tid: "external-" + suffix }), { tenantId: "native-" + suffix, cpuMs: 10, netBytes: 20, ts: "2026-01-02T00:00:00Z" });
+        assert.equal(response.status, 201);
+        assert.equal(await db.usageEvent.count({ where: { tenantId: "native-" + suffix } }), 1);
+      }
+    });
+    await check("production invoice CSV and PDF scoped to authenticated tenant", async () => {
+      for (const suffix of ["a", "b"]) {
+        const token = jwt({ tid: "external-" + suffix });
+        for (const format of ["csv", "pdf"]) {
+          const response = await rest("/tenant/native-" + suffix + "/invoice/" + format + "?period=2026-01", token);
+          assert.equal(response.status, 200);
+          if (format === "csv") {
+            assert.match(response.headers.get("content-type"), /^text\/csv/);
+            assert((await response.text()).includes("Native " + suffix + ",2026-01"));
+          } else {
+            assert.match(response.headers.get("content-type"), /^application\/pdf/);
+            assert.equal(Buffer.from(await response.arrayBuffer()).subarray(0, 5).toString(), "%PDF-");
+          }
+          assert.equal((await rest("/tenant/native-" + (suffix === "a" ? "b" : "a") + "/invoice/" + format + "?period=2026-01", token)).status, 403);
+        }
+        assert.equal(await db.tenantInvoice.count({ where: { tenantId: "native-" + suffix } }), 1);
+      }
+    });
+    await check("unqualified production MCP explicitly contained", async () => {
+      assert.equal((await rest("/api/mcp/servers", jwt())).status, 503);
+      assert.equal((await rest("/api/mcp/servers")).status, 503);
+      const { default: WebSocket } = await import("ws");
+      const ws = new WebSocket("ws://127.0.0.1:" + port + "/mcp/ws");
+      await new Promise((resolve, reject) => {
+        ws.once("open", () => { ws.terminate(); reject(new Error("unqualified WebSocket admitted")); });
+        ws.once("unexpected-response", (_req, response) => {
+          response.resume();
+          if (response.statusCode === 503) { ws.terminate(); resolve(); }
+          else { ws.terminate(); reject(new Error("unexpected upgrade response " + response.statusCode)); }
+        });
+        ws.on("error", () => {});
+      });
     });
     await check("production JWKS actually contacted", async () => assert(jwksRequests > 0));
   }));
@@ -179,8 +326,15 @@ try {
     assert.equal(jwksRequests, before, "bad pin allowed JWKS HTTP request");
   }, { CERTIFICATE_PINS: "sha256/" + Buffer.alloc(32).toString("base64") }));
 } finally {
-  await db.$disconnect();
-  if (jwks.listening) await new Promise(resolve => jwks.close(resolve));
+  try {
+    if (roleCreated) {
+      await db.$executeRawUnsafe(`DROP OWNED BY "${role}"`);
+      await db.$executeRawUnsafe(`DROP ROLE "${role}"`);
+    }
+  } finally {
+    await db.$disconnect();
+    if (jwks.listening) await new Promise(resolve => jwks.close(resolve));
+  }
 }
 console.log(JSON.stringify({ checks, jwksRequests }));
-assert(checks.length >= 19 && checks.every(c => c.pass), "native entrypoint qualification failed");
+assert(checks.length === 33 && checks.every(c => c.pass), "native entrypoint qualification failed");
