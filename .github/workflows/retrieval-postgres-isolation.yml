@@ -5,6 +5,12 @@ on:
   pull_request:
     paths:
       - "runtime/retrieval-gateway/**"
+      - "scripts/test_retrieval_postgres_http.py"
+      - "scripts/retrieval_observation_evidence.py"
+      - "scripts/retrieval_observation_contract.py"
+      - "core/evidence/**"
+      - "core/cli/pf/evidence_commands.go"
+      - "scripts/retrieval_auth_smoke.py"
       - ".github/workflows/retrieval-postgres-isolation.yml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -12,6 +18,12 @@ on:
     branches: [main]
     paths:
       - "runtime/retrieval-gateway/**"
+      - "scripts/test_retrieval_postgres_http.py"
+      - "scripts/retrieval_observation_evidence.py"
+      - "scripts/retrieval_observation_contract.py"
+      - "core/evidence/**"
+      - "core/cli/pf/evidence_commands.go"
+      - "scripts/retrieval_auth_smoke.py"
       - ".github/workflows/retrieval-postgres-isolation.yml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -66,3 +78,45 @@ jobs:
           set -euo pipefail
           cargo test -p retrieval-gateway --locked \
             postgres_rls_tenant_and_label_isolation -- --ignored --nocapture
+
+      - name: Build serving binary with locked dependencies
+        run: cargo build --locked -p retrieval-gateway
+
+      - name: Provision Go for public evidence verifier
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/cli/pf/go.mod
+          cache-dependency-path: core/cli/pf/go.sum
+
+      - name: Build verifier from this checkout
+        working-directory: core/cli/pf
+        run: go build -o "$RUNNER_TEMP/pf-observation" .
+
+      - name: Exercise live HTTP authorization against independently seeded PostgreSQL
+        env:
+          PF_RETRIEVAL_EVIDENCE_OUT: ${{ runner.temp }}/retrieval-observation
+          PF_EVIDENCE_CLI: ${{ runner.temp }}/pf-observation
+        run: |
+          set -euo pipefail
+          command -v psql
+          python3 scripts/test_retrieval_postgres_http.py
+
+      - name: Independently recheck retained observations and archive checksums
+        run: |
+          set -euo pipefail
+          python3 scripts/retrieval_observation_evidence.py "$RUNNER_TEMP/retrieval-observation" "$RUNNER_TEMP/pf-observation" \
+            --trust-dir "$RUNNER_TEMP/retrieval-observation/verifier"
+          cd "$RUNNER_TEMP/retrieval-observation"
+          sums="$(mktemp "$RUNNER_TEMP/retrieval-sums.XXXXXX")"
+          trap 'rm -f "$sums"' EXIT
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "$sums"
+          mv "$sums" SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Retain public observation evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: retrieval-observation-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retrieval-observation
+          if-no-files-found: error
+          retention-days: 90

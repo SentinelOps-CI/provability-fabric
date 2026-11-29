@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Retrieval observation contract
+on:
+  pull_request:
+    paths:
+      - 'core/lean-libs/Runtime/RetrievalObservation.lean'
+      - 'scripts/retrieval_observation_contract.py'
+      - 'scripts/check_retrieval_observation_contract.py'
+      - 'scripts/retrieval_observation_evidence.py'
+      - '.github/workflows/retrieval-observation-contract.yml'
+      - 'lean-toolchain'
+  push:
+    branches: [main]
+    paths:
+      - 'core/lean-libs/Runtime/RetrievalObservation.lean'
+      - 'scripts/retrieval_observation_contract.py'
+      - 'scripts/check_retrieval_observation_contract.py'
+      - 'scripts/retrieval_observation_evidence.py'
+      - '.github/workflows/retrieval-observation-contract.yml'
+      - 'lean-toolchain'
+permissions:
+  contents: read
+jobs:
+  correspondence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install repository Lean toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(tr -d '\r\n' < lean-toolchain)"
+      - name: Check theorems and generate reference rows
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/observation-contract"
+          lean -DwarningAsError=true --run core/lean-libs/Runtime/RetrievalObservation.lean | tee "$RUNNER_TEMP/observation-contract/reference.txt"
+          if grep -Fq sorryAx "$RUNNER_TEMP/observation-contract/reference.txt"; then
+            exit 1
+          fi
+          for theorem in tenant_a_exact tenant_b_exact forbidden_empty repeat_exact accepted_repeat_same_documents; do
+            grep -Fq "PF.Runtime.RetrievalObservation.$theorem" "$RUNNER_TEMP/observation-contract/reference.txt"
+          done
+          python3 scripts/check_retrieval_observation_contract.py "$RUNNER_TEMP/observation-contract/reference.txt"
+          git rev-parse HEAD > "$RUNNER_TEMP/observation-contract/revision.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retrieval-observation-contract-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/observation-contract
+          if-no-files-found: error
