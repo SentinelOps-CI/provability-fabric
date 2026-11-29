@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Evidence authenticated CLI migration
+on:
+  pull_request:
+    branches: [main, security/evidence-tenant-access-20261125]
+    paths:
+      - 'core/cli/pf/evidence_http_client*'
+      - 'core/cli/pf/platform_commands.go'
+      - '.github/workflows/evidence-authenticated-cli.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: core/cli/pf
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/cli/pf/go.mod
+          cache-dependency-path: core/cli/pf/go.sum
+      - name: Execute native client controls
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run '^TestEvidence(Search|CredentialFile)' . | tee "$RUNNER_TEMP/evidence-client.txt"
+          grep -F -- '--- PASS: TestEvidenceSearchAuthenticatedHTTP' "$RUNNER_TEMP/evidence-client.txt"
+          grep -F -- '--- PASS: TestEvidenceSearchRejectsRedirectAndErrors' "$RUNNER_TEMP/evidence-client.txt"
+          go build -o "$RUNNER_TEMP/pf-evidence-client" .
+      - name: Verify explicit client options
+        run: |
+          "$RUNNER_TEMP/pf-evidence-client" cert search --help
