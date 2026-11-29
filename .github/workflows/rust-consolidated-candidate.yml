@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check exact locked workspace graph and residual Chrono edge
+      - name: Check exact locked workspace graph and removed dependency edges
         run: |
           set -euo pipefail
           cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/consolidated-metadata.json"
@@ -39,11 +39,11 @@ jobs:
                       "time": "0.3.47"}
           for name, version in expected.items():
               assert {p["version"] for p in locked if p["name"] == name} == {version}, name
-          chrono = {i for i, p in packages.items() if p["name"] == "chrono"}
-          assert len(chrono) == 1, chrono
-          direct = {packages[i]["name"] for i, n in nodes.items() if any(d["pkg"] in chrono for d in n["deps"])}
-          assert direct == {"kms-proxy"}, direct
-          for name in ["attestor", "tool-broker", "mpc-fintech", "sidecar-watcher", "kube-client"]:
+          removed = {"chrono", "humantime", "serde_cbor"}
+          assert not removed & {p["name"] for p in locked}
+          assert not removed & {p["name"] for p in packages.values()}
+          assert "[[advisories.ignore]]" not in Path("deny.toml").read_text()
+          for name in ["attestor", "tool-broker", "mpc-fintech", "sidecar-watcher", "kube-client", "kms-proxy"]:
               roots = [i for i, p in packages.items() if p["name"] == name]
               assert len(roots) == 1, (name, roots)
               todo, seen = roots, set()
@@ -53,8 +53,8 @@ jobs:
                       continue
                   seen.add(i)
                   todo.extend(d["pkg"] for d in nodes[i]["deps"])
-              assert not seen & chrono, name
-          print("Four migrated workspace closures and Kubernetes are Chrono-free; KMS remains separate")
+              assert not removed & {packages[i]["name"] for i in seen}, name
+          print("All six inspected closures and the complete resolved graph exclude the removed dependencies")
           PY
           git diff --exit-code -- Cargo.lock
           sha256sum Cargo.lock
