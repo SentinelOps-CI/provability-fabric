@@ -28,6 +28,8 @@ jobs:
   locked-install:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      npm_config_engine_strict: 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +40,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
       - name: Check direct dependency parity
         run: |
           node --version
@@ -67,16 +69,50 @@ jobs:
             *) exit 1 ;;
           esac
           # Isolate the installation to prevent npm finding the root workspace.
-          isolated="$(mktemp -d)"
+          isolated="$(mktemp -d "$RUNNER_TEMP/npm-parity.XXXXXX")"
+          trap 'rm -rf "$isolated"' EXIT
           git archive HEAD "$path" | tar -x -C "$isolated"
           cd "$isolated/$path"
           cp package-lock.json "$isolated/expected-lock.json"
           cp package.json "$isolated/expected-manifest.json"
-          npm ci --no-audit --no-fund
+          if [[ "$MODE" == sdk ]]; then
+            out="$RUNNER_TEMP/sdk-standalone-audit"
+            mkdir -p "$out"
+            sha256sum package-lock.json > "$out/lock.sha256"
+            for scope in all production; do
+              args=()
+              if [[ "$scope" == production ]]; then args+=(--omit=dev); fi
+              code=0
+              npm audit --workspaces=false --json "${args[@]}" > "$out/$scope.json" || code=$?
+              printf '%s\n' "$code" > "$out/$scope.exit"
+            done
+            python3 - "$out" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          for name in ("all", "production"):
+              report = json.loads((root / (name + ".json")).read_text())
+              counts = report["metadata"]["vulnerabilities"]
+              print(name, counts)
+              assert (root / (name + ".exit")).read_text().strip() == "0", name
+              assert not report.get("error"), name
+              assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                         ("info", "low", "moderate", "high", "critical", "total")), counts
+          PY
+          fi
+          npm ci --workspaces=false --no-audit --no-fund
           if [[ "$MODE" == ledger ]]; then
             npm run prisma:generate
             npm run typecheck:server
+          else
+            npm run build --workspaces=false
           fi
           npm test -- --runInBand
           cmp package-lock.json "$isolated/expected-lock.json"
           cmp package.json "$isolated/expected-manifest.json"
+      - name: Preserve standalone SDK audit reports
+        if: ${{ always() && matrix.mode == 'sdk' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-standalone-audit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-standalone-audit
+          if-no-files-found: error
