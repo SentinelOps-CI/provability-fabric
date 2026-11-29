@@ -56,19 +56,20 @@ function positive(result) {
   assert(result.body && !result.body.errors, "positive GraphQL execution");
   return result.body.data;
 }
-async function runProfile(profile, entry, port, exercise) {
+async function runProfile(profile, entry, port, exercise, extraEnv = {}) {
   let exited = false;
   const child = spawn(process.execPath, [entry], {
     env: { ...process.env, PROFILE: profile, PF_PROFILE: profile, NODE_ENV: "production",
       PORT: String(port), AUTH0_DOMAIN: "fixture.invalid", AUTH0_AUDIENCE: audience,
       JWKS_URI: "https://127.0.0.1:" + jwks.address().port + "/.well-known/jwks.json",
-      NODE_EXTRA_CA_CERTS: tlsDir + "/cert.pem", CERTIFICATE_PINS: "",
+      NODE_EXTRA_CA_CERTS: tlsDir + "/cert.pem", CERTIFICATE_PINS: "", ...extraEnv,
     }, stdio: ["ignore", "pipe", "pipe"],
   });
   child.on("exit", () => { exited = true; });
   // Preserve bounded process diagnostics, never send credentials to the logger.
   let logs = "";
   for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { logs = (logs + data).slice(-12000); });
+  let failed = false;
   try {
     let ready = false;
     for (let i = 0; i < 100 && !exited; i++) {
@@ -88,6 +89,10 @@ async function runProfile(profile, entry, port, exercise) {
       await delay(100);
     }
     await exercise(port);
+    assert(!exited, profile + " exited during probes");
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     if (!exited) {
       const done = once(child, "exit");
@@ -95,7 +100,7 @@ async function runProfile(profile, entry, port, exercise) {
       await Promise.race([done, delay(3000)]);
       if (!exited) { child.kill("SIGKILL"); await done; }
     }
-    if (checks.some(c => !c.pass)) console.error("Bounded entrypoint diagnostics:", logs);
+    if (failed || checks.some(c => !c.pass)) console.error("Bounded entrypoint diagnostics:", logs);
   }
 }
 try {
@@ -133,9 +138,17 @@ try {
     });
     await check("production JWKS actually contacted", async () => assert(jwksRequests > 0));
   }));
+  await check("production rejects incorrect pin without exiting", () => runProfile("production", "dist/index.js", 18404, async port => {
+    const before = jwksRequests;
+    const denied = await request(port, "{ capsules { hash } }", jwt());
+    assert(denied.status >= 400 && denied.status < 600, "bad pin admitted");
+    const health = await fetch("http://127.0.0.1:" + port + "/health", { signal: AbortSignal.timeout(5000) });
+    assert.equal(health.status, 200, "bad pin terminated server");
+    assert.equal(jwksRequests, before, "bad pin allowed JWKS HTTP request");
+  }, { CERTIFICATE_PINS: "sha256/" + Buffer.alloc(32).toString("base64") }));
 } finally {
   await db.$disconnect();
   if (jwks.listening) await new Promise(resolve => jwks.close(resolve));
 }
 console.log(JSON.stringify({ checks, jwksRequests }));
-assert(checks.length >= 14 && checks.every(c => c.pass), "native entrypoint qualification failed");
+assert(checks.length >= 15 && checks.every(c => c.pass), "native entrypoint qualification failed");
