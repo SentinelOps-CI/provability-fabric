@@ -3,7 +3,7 @@ import type { Express, Request, Response } from 'express'
 import type { Prisma, PrismaClient } from '@prisma/client'
 import { randomUUID } from 'node:crypto'
 import { authMiddleware } from '../auth.js'
-import { SlidingWindowRateLimiter } from '../mcp/sliding-window-rate-limiter.js'
+import { ProductionMcpAdmission } from './production-mcp-admission.js'
 import { verifiedUser, type VerifiedIdentity } from './production-authority.js'
 import { UnknownTenantError, withVerifiedTenantTransaction } from './tenant-transaction.js'
 
@@ -163,11 +163,16 @@ function expired(user: VerifiedIdentity): boolean {
 
 /** One execution path, one limiter, and one policy boundary for all transports. */
 export function createMcpDispatcher(prisma: PrismaClient, policy: ReadPolicyClient): DispatchMcp {
-  const limiter = new SlidingWindowRateLimiter()
+  const admission = new ProductionMcpAdmission()
   return async (user, parsed, expectedTenant) => {
     const error = (status: 401 | 403 | 429 | 500 | 503, code: number, message: string): McpOutcome =>
       ({ status, error: { code, message } })
     if (expired(user)) return error(401, -32000, 'Expired identity')
+    // The retired proxy interpreted this signed constraint. It is unsupported
+    // by the new read-only contract; ignoring it would silently widen authority.
+    if (user.legacyRlsClaimPresent) return error(403, -32000, 'Unsupported legacy RLS claim')
+    const release = admission.enter()
+    if (!release) return error(503, -32000, 'MCP admission capacity exhausted')
     try {
       const mapped = await withVerifiedTenantTransaction(prisma, user.tid, async (tx, id) => ({
         id, count: await tx.capsule.count({ where: { tenantId: id } }),
@@ -177,9 +182,10 @@ export function createMcpDispatcher(prisma: PrismaClient, policy: ReadPolicyClie
       }
       const limit = parsed.operation === 'list_tools' ? 10 :
         parsed.operation === 'read_capsules' ? 50 : parsed.operation === 'query_capsules' ? 100 : 20
-      if (mapped.count >= 100 || !limiter.tryAcquire(JSON.stringify([mapped.id, parsed.operation]), { requests: limit, windowMs: 60000 })) {
-        return error(429, -32000, 'Tenant quota or rate limit exceeded')
-      }
+      if (mapped.count >= 100) return error(429, -32000, 'Tenant quota or rate limit exceeded')
+      const rate = admission.charge(JSON.stringify([mapped.id, parsed.operation]), limit)
+      if (rate === 'capacity') return error(503, -32000, 'MCP admission capacity exhausted')
+      if (rate === 'rate') return error(429, -32000, 'Tenant quota or rate limit exceeded')
       // No transaction is held across the external decision.
       const decision = await policy.decide(mapped.id, user.sub, parsed.operation)
       if (decision !== 'allow') {
@@ -201,7 +207,7 @@ export function createMcpDispatcher(prisma: PrismaClient, policy: ReadPolicyClie
       if (cause instanceof RpcError) return error(429, cause.code, cause.message)
       console.error('Production MCP operation failed')
       return error(500, -32603, 'Internal error')
-    }
+    } finally { release() }
   }
 }
 

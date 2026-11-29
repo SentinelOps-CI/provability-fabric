@@ -12,6 +12,7 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
 import WebSocket from "ws";
+import { ProductionMcpAdmission } from "../dist/server/production-mcp-admission.js";
 
 const ownerUrl = new URL(process.env.DATABASE_URL ?? "");
 assert.equal(process.env.PF_LEDGER_RLS_FIXTURE, "1", "explicit disposable fixture opt-in required");
@@ -205,6 +206,29 @@ async function runProfile(profile, entry, port, exercise, extraEnv = {}) {
   }
 }
 try {
+  await check("MCP bounded admission state expires without evicting live budgets", async () => {
+    let now = 0;
+    const admission = new ProductionMcpAdmission(() => now, 2, 2);
+    assert.equal(admission.charge("a", 1), "allow");
+    assert.equal(admission.charge("a", 1), "rate");
+    now = 1;
+    assert.equal(admission.charge("b", 1), "allow");
+    assert.equal(admission.charge("c", 1), "capacity");
+    assert.equal(admission.charge("a", 1), "rate");
+    now = 60000;
+    assert.equal(admission.charge("c", 1), "allow");
+    assert.equal(admission.charge("b", 1), "rate");
+    assert.equal(admission.charge("x".repeat(4097), 1), "capacity");
+    const first = admission.enter(), second = admission.enter();
+    assert(first && second);
+    assert.equal(admission.enter(), undefined);
+    first(); first();
+    const third = admission.enter();
+    assert(third);
+    assert.equal(admission.enter(), undefined);
+    second(); third();
+    assert(admission.enter());
+  });
   // The serving login is independently provisioned by the fixture owner.
   await db.$executeRawUnsafe(`CREATE ROLE "${role}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD '${password}'`);
   roleCreated = true;
@@ -526,6 +550,18 @@ try {
         assert.equal((await rpc("tools/call", query, jwt({}, untrusted))).status, 401);
         assert.equal((await rpc("tools/call", query, jwt({ tid: "missing" }))).status, 403);
       });
+      await check("MCP denies unsupported signed legacy RLS claim across HTTP and WebSocket", async () => {
+        for (const claim of ["a".repeat(64), "", null, 0]) {
+          const token = jwt({ sub: "fixture-user-a", rls_token_hash: claim });
+          const result = await rpc("tools/call", query, token);
+          assert.equal(result.status, 403);
+          assert(result.body?.error && !result.body.result);
+          assert.equal((await fetch("http://127.0.0.1:" + port + "/api/mcp/servers", {
+            headers: { authorization: "Bearer " + token }, signal: AbortSignal.timeout(5000),
+          })).status, 403);
+          await connectWs(port, token, 403);
+        }
+      });
       await check("MCP actual policy denies signed subject lacking grant", async () => {
         const denied = await rpc("tools/call", query, jwt({ sub: "discover-only" }));
         assert.equal(denied.status, 403);
@@ -736,4 +772,4 @@ try {
   }
 }
 console.log(JSON.stringify({ checks, jwksRequests, productionTransport: process.env.PF_LEDGER_CONTAINER_IMAGE ? "image-default-command" : "native" }));
-assert(checks.length === 58 && checks.every(c => c.pass), "native entrypoint qualification failed");
+assert(checks.length === 60 && checks.every(c => c.pass), "native entrypoint qualification failed");

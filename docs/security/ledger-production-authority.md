@@ -123,3 +123,26 @@ HTTPS ingress; this is signed producer authentication, not user JWT auth.
 Rotation, retention, durable retry/outbox and deployed producer trust
 provisioning are separate obligations. The new native/image fixture is
 pending execution.
+
+## Bounded MCP admission and legacy signed constraints
+
+The production MCP subset rejects any verified JWT carrying the legacy
+rls_token_hash claim, including empty or malformed values, before mapping
+tenant authority or invoking the sidecar. This intentionally breaks
+compatibility with that token variant until a trusted claim registry and
+verified interpretation are designed. The old certificate manager and
+tool-signature simulation are not reactivated. HTTP discovery, RPC and
+WebSocket upgrade share the same rejection path.
+
+The production dispatcher now admits at most 64 concurrent operations
+and retains at most 4096 rate-window keys, each bounded to 4096 UTF-8 bytes
+and at most 100 timestamps in a monotonic 60-second window. A full live
+state denies new admissions with 503; it never evicts live quota entries.
+Expired keys are reclaimed under capacity pressure. Per-key rate and
+tenant quota denial stays 429. A concurrency permit is released on every
+dispatch exit, and a rejected concurrency admission charges no budget.
+These are process-local limits after JWT verification; they do not bound
+all incoming HTTP connections, issuer verification or replica-wide rates.
+The exact-head native and image campaigns now expect 60 control groups,
+including bounded-state transition checks and real signed legacy-token
+rejection across both transports. Fresh qualification is pending.

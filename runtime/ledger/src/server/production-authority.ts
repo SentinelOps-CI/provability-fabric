@@ -6,6 +6,7 @@ import { UnknownTenantError, withVerifiedTenantTransaction } from './tenant-tran
 
 export interface VerifiedIdentity extends UserContext {
   readonly expiresAt: number
+  readonly legacyRlsClaimPresent: boolean
 }
 
 /** Invoke only after express-jwt; never decode unverified bearer tokens here. */
@@ -17,7 +18,8 @@ export function verifiedUser(req: Request): VerifiedIdentity | undefined {
       typeof claims.sub !== 'string' || !claims.sub.trim() ||
       typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) ||
       claims.exp <= Date.now() / 1000) return undefined
-  return { tid: claims.tid, sub: claims.sub, email: typeof claims.email === 'string' ? claims.email : '', expiresAt: claims.exp }
+  return { tid: claims.tid, sub: claims.sub, email: typeof claims.email === 'string' ? claims.email : '',
+    expiresAt: claims.exp, legacyRlsClaimPresent: Object.prototype.hasOwnProperty.call(claims, 'rls_token_hash') }
 }
 
 /** Preserve HTTP 401/403 distinction; re-resolve inside every protected operation. */
