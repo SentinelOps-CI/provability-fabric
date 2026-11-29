@@ -106,22 +106,40 @@ pub fn validate_limits(policy: &AbacPolicy) -> anyhow::Result<()> {
 
 /// Scope identity is exact, with subject budgets nested under the tenant.
 /// This avoids cross-tenant budget interference for equal subject strings.
+enum RateScope {
+    Tenant,
+    Subject,
+    SubjectLabel(String),
+}
+
 pub struct Admission {
     state: Mutex<RateState>,
     slots: Arc<Semaphore>,
+    limits: Vec<(RateScope, usize)>,
 }
 
 impl Admission {
     pub fn new(policy: &AbacPolicy) -> anyhow::Result<Self> {
         validate_limits(policy)?;
+        let limits = policy.query_context.rate_limits.iter().map(|limit| {
+            let scope = match limit.scope.as_str() {
+                "tenant" => RateScope::Tenant,
+                "subject" => RateScope::Subject,
+                scope => RateScope::SubjectLabel(
+                    scope.strip_prefix("subject+label:").expect("validated scope").into()
+                ),
+            };
+            (scope, limit.requests_per_minute as usize)
+        }).collect();
         Ok(Self {
             state: Mutex::new(RateState::default()),
             slots: Arc::new(Semaphore::new(policy.query_context.complexity_limits.max_concurrent_queries)),
+            limits,
         })
     }
 
     pub fn try_admit(
-        &self, policy: &AbacPolicy, context: &QueryContext,
+        &self, context: &QueryContext,
     ) -> Result<OwnedSemaphorePermit, AdmissionError> {
         let valid = |s: &str| !s.trim().is_empty()
             && s.len() <= MAX_IDENTITY_BYTES
@@ -133,20 +151,18 @@ impl Admission {
         let permit = Arc::clone(&self.slots).try_acquire_owned()
             .map_err(|_| AdmissionError::ConcurrentLimit)?;
         let mut budgets = Vec::new();
-        for limit in &policy.query_context.rate_limits {
-            let key = match limit.scope.as_str() {
-                "tenant" => ScopeKey::Tenant(context.tenant.clone()),
-                "subject" => ScopeKey::Subject(context.tenant.clone(), context.subject_id.clone()),
-                scope => {
-                    let label = scope.strip_prefix("subject+label:")
-                        .ok_or(AdmissionError::Capacity)?;
+        for (scope, limit) in &self.limits {
+            let key = match scope {
+                RateScope::Tenant => ScopeKey::Tenant(context.tenant.clone()),
+                RateScope::Subject => ScopeKey::Subject(context.tenant.clone(), context.subject_id.clone()),
+                RateScope::SubjectLabel(label) => {
                     if !context.labels_filter.iter().any(|selected| selected == label) {
                         continue;
                     }
-                    ScopeKey::SubjectLabel(context.tenant.clone(), context.subject_id.clone(), label.into())
+                    ScopeKey::SubjectLabel(context.tenant.clone(), context.subject_id.clone(), label.clone())
                 }
             };
-            budgets.push((key, limit.requests_per_minute as usize));
+            budgets.push((key, *limit));
         }
         let mut state = self.state.lock().map_err(|_| AdmissionError::Capacity)?;
         state.charge(Instant::now(), budgets, MAX_CHARGES)?;
@@ -207,13 +223,13 @@ mod tests {
     fn concurrent_rejection_does_not_charge_and_equal_subjects_are_tenant_scoped() {
         let p = policy();
         let a = Admission::new(&p).unwrap();
-        let first = a.try_admit(&p, &context("a", "alice")).unwrap();
-        assert!(matches!(a.try_admit(&p, &context("b", "alice")), Err(AdmissionError::ConcurrentLimit)));
+        let first = a.try_admit(&context("a", "alice")).unwrap();
+        assert!(matches!(a.try_admit(&context("b", "alice")), Err(AdmissionError::ConcurrentLimit)));
         drop(first);
-        assert!(matches!(a.try_admit(&p, &context("a", "alice")), Err(AdmissionError::RateLimit)));
-        drop(a.try_admit(&p, &context("b", "alice")).unwrap());
-        drop(a.try_admit(&p, &context("a", "bob")).unwrap());
-        assert!(matches!(a.try_admit(&p, &context("a", "carol")), Err(AdmissionError::RateLimit)));
+        assert!(matches!(a.try_admit(&context("a", "alice")), Err(AdmissionError::RateLimit)));
+        drop(a.try_admit(&context("b", "alice")).unwrap());
+        drop(a.try_admit(&context("a", "bob")).unwrap());
+        assert!(matches!(a.try_admit(&context("a", "carol")), Err(AdmissionError::RateLimit)));
     }
     #[test]
     fn label_budget_applies_once_and_all_budgets_commit_together() {
@@ -223,11 +239,35 @@ mod tests {
         let a = Admission::new(&p).unwrap();
         let mut c = context("a", "alice");
         c.labels_filter.push("public".into());
-        drop(a.try_admit(&p, &c).unwrap());
-        assert!(matches!(a.try_admit(&p, &c), Err(AdmissionError::RateLimit)));
+        drop(a.try_admit(&c).unwrap());
+        assert!(matches!(a.try_admit(&c), Err(AdmissionError::RateLimit)));
         c.labels_filter = vec!["private".into()];
-        for _ in 0..3 { drop(a.try_admit(&p, &c).unwrap()); }
-        assert!(matches!(a.try_admit(&p, &c), Err(AdmissionError::RateLimit)));
+        for _ in 0..3 { drop(a.try_admit(&c).unwrap()); }
+        assert!(matches!(a.try_admit(&c), Err(AdmissionError::RateLimit)));
+    }
+    #[test]
+    fn simultaneous_requests_never_overspend_shared_budget() {
+        let mut p = policy();
+        p.query_context.complexity_limits.max_concurrent_queries = 32;
+        p.query_context.rate_limits[0].requests_per_minute = 3;
+        p.query_context.rate_limits[1].requests_per_minute = 32;
+        p.query_context.rate_limits[2].requests_per_minute = 32;
+        let a = Admission::new(&p).unwrap();
+        let barrier = std::sync::Barrier::new(32);
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..32).map(|i| {
+                let (a, barrier) = (&a, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    a.try_admit(&context("a", &format!("subject-{i}")))
+                        .map(|permit| drop(permit))
+                })
+            }).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 3);
+        assert_eq!(results.iter().filter(|r| **r == Err(AdmissionError::RateLimit)).count(), 29);
+        assert_eq!(a.state.lock().unwrap().charges, 9);
     }
     #[test]
     fn invalid_configuration_fails_before_serving() {

@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Lock, Thread
 from urllib.request import urlopen
 
 from retrieval_auth_smoke import claims_for, sign_token, verifier_key_map, request_gateway, ISSUER
@@ -57,6 +59,133 @@ def verify_receipt(reply: dict, request: dict, public: Path, directory: Path) ->
         sig.write_bytes(base64.b64decode(receipt["sig"], validate=True))
         openssl("pkeyutl", "-verify", "-pubin", "-inkey", str(public),
                 "-rawin", "-in", str(message), "-sigfile", str(sig))
+
+
+def qualify_admission(binary: Path, env: dict, directory: Path,
+                      issuer: Path, public: Path) -> None:
+    """Real serving binary and seeded database; receipt sink is a scheduling
+    fixture only, not a trusted ledger or persistence attestation."""
+    policy = (ROOT / "runtime/retrieval-gateway/abac.yaml").read_text()
+    edits = {
+        "requests_per_minute: 1000": "requests_per_minute: 3",
+        "requests_per_minute: 100": "requests_per_minute: 2",
+        "scope: \"subject+label:pii\"": "scope: \"subject+label:public\"",
+        "requests_per_minute: 10": "requests_per_minute: 1",
+        "max_concurrent_queries: 10": "max_concurrent_queries: 1",
+    }
+    # Match complete lines to avoid replacing a shorter numeric prefix.
+    lines = policy.splitlines(keepends=True)
+    for old, new in edits.items():
+        indices = [i for i, line in enumerate(lines) if line.strip() == old]
+        assert len(indices) == 1, old
+        i = indices[0]
+        lines[i] = lines[i].replace(old, new)
+    cwd = directory / "admission-policy"
+    cwd.mkdir()
+    (cwd / "abac.yaml").write_text("".join(lines))
+
+    entered, release = Event(), Event()
+    counter_lock = Lock()
+    receipts = []
+    class Sink(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/receipts":
+                self.send_error(404)
+                return
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with counter_lock:
+                receipts.append((body["tenant"], body["subject_id"]))
+                first = len(receipts) == 1
+            if first:
+                entered.set()
+                if not release.wait(8):
+                    self.send_error(503)
+                    return
+            self.send_response(204)
+            self.end_headers()
+        def log_message(self, *_args):
+            pass
+
+    sink = ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+    sink_thread = Thread(target=sink.serve_forever, daemon=True)
+    sink_thread.start()
+    server = None
+    endpoint = "http://127.0.0.1:18081"
+    run_env = {**env, "RETRIEVAL_LISTEN_ADDR": "127.0.0.1:18081",
+               "LEDGER_ENDPOINT": f"http://127.0.0.1:{sink.server_port}"}
+
+    def payload(tenant, subject, label="public"):
+        claims = claims_for(tenant, subject, int(time.time()))
+        claims["allowed_labels"] = [label]
+        claims["capabilities"] = ["private_access"] if label == "private" else []
+        return {"query": "integration-query", "tenant": tenant, "subject_id": subject,
+                "capability_token": sign_token(issuer, claims),
+                "labels_filter": [label], "limit": 10}
+
+    def request(data):
+        return request_gateway(endpoint + "/query", data)
+
+    def verify(name, data, expected, ids=None):
+        status, body = request(data)
+        assert status == expected, (name, status, expected)
+        if status == 200:
+            assert {r["document_id"] for r in body["results"]} == set(ids)
+            verify_receipt(body, data, public, directory)
+        else:
+            assert not body, (name, "unexpected protected output")
+        print("PASS admission", name, status)
+
+    with (directory / "admission.log").open("w+") as log:
+        try:
+            server = subprocess.Popen([binary], cwd=cwd, env=run_env, stdout=log, stderr=log)
+            for _ in range(100):
+                assert server.poll() is None, "admission gateway exited"
+                try:
+                    with urlopen(endpoint + "/health", timeout=1) as response:
+                        if response.status == 200:
+                            break
+                except OSError:
+                    time.sleep(0.2)
+            else:
+                raise RuntimeError("admission startup deadline")
+            a = payload("tenant-a", "alice")
+            b = payload("tenant-b", "alice")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                first = pool.submit(request, a)
+                try:
+                    assert entered.wait(5), "first real query did not reach receipt sink"
+                    verify("concurrency rejects independent tenant", b, 429)
+                finally:
+                    release.set()
+                status, body = first.result(timeout=10)
+                assert status == 200
+                assert {r["document_id"] for r in body["results"]} == {"a-public"}
+                verify_receipt(body, a, public, directory)
+            verify("concurrency rejection did not charge tenant B", b, 200, {"b-public"})
+            verify("public label quota", payload("tenant-a", "alice"), 429)
+            verify("different label still authorized", payload("tenant-a", "alice", "private"), 200, {"a-private"})
+            verify("subject quota", payload("tenant-a", "alice", "private"), 429)
+            verify("second subject within tenant budget", payload("tenant-a", "bob"), 200, {"a-public"})
+            verify("tenant quota", payload("tenant-a", "carol"), 429)
+            with counter_lock:
+                assert receipts == [("tenant-a", "alice"), ("tenant-b", "alice"),
+                                    ("tenant-a", "alice"), ("tenant-a", "bob")]
+            print("PASS: actual PostgreSQL HTTP quota/concurrency controls and exactly four downstream receipt attempts")
+        finally:
+            release.set()
+            if server is not None:
+                server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+            sink.shutdown()
+            sink.server_close()
+            sink_thread.join(timeout=5)
+            if sys.exc_info()[0] is not None:
+                log.seek(0)
+                print(log.read(), file=sys.stderr)
 
 
 def main() -> None:
@@ -176,6 +305,7 @@ def main() -> None:
                 if sys.exc_info()[0] is not None:
                     log.seek(0)
                     print(log.read(), file=sys.stderr)
+        qualify_admission(binary, env, directory, issuer, public)
 
 
 if __name__ == "__main__":

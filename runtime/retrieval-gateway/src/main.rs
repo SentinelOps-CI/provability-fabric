@@ -211,7 +211,7 @@ async fn handle_query(
     // The verified tenant and subject are already bound to the signed claims.
     // Keep this permit through cache, storage, signing and receipt submission.
     // Rate budgets are charged once per admitted operation, including failures.
-    let _admitted = state.admission.try_admit(&state.abac_policy, &context)
+    let _admitted = state.admission.try_admit(&context)
         .map_err(|error| match error {
             AdmissionError::InvalidIdentity => StatusCode::BAD_REQUEST,
             AdmissionError::RateLimit | AdmissionError::ConcurrentLimit => StatusCode::TOO_MANY_REQUESTS,

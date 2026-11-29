@@ -283,21 +283,7 @@ impl AbacPolicy {
         })
     }
 
-    /// Get rate limits for context
-    pub fn get_rate_limits(&self, context: &QueryContext) -> Vec<&RateLimit> {
-        self.query_context.rate_limits.iter().filter(|limit| {
-            let _ = limit.requests_per_minute;
-            match limit.scope.as_str() {
-                "tenant" => true,
-                "subject" => true,
-                scope if scope.starts_with("subject+label:") => {
-                    let label = &scope[14..];
-                    context.labels_filter.contains(&label.to_string())
-                }
-                _ => false,
-            }
-        }).collect()
-    }
+
 }
 
 #[cfg(test)]
