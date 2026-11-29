@@ -50,6 +50,11 @@ jobs:
           npm run build -w provability-fabric-ledger
           cd runtime/ledger
           npm exec --workspace=provability-fabric-ledger -- prisma migrate deploy
+      - name: Qualify transaction-scoped tenant policies under separate PostgreSQL login
+        working-directory: runtime/ledger
+        env:
+          PF_LEDGER_RLS_FIXTURE: '1'
+        run: node tests/qualify-tenant-rls.mjs
       - name: Exercise actual simple, development and production entrypoints
         working-directory: runtime/ledger
         run: |
