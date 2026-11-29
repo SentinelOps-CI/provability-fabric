@@ -37,6 +37,27 @@ jobs:
           set -euo pipefail
           cargo test --release --locked -p sidecar-watcher --lib test_performance_benchmark -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/fifo-history/release.txt"
           grep -F '5 passed; 0 failed' "$RUNNER_TEMP/fifo-history/release.txt"
+      - name: Measure exact-binary factorial diagnostics even after rejection
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p sidecar-watcher --lib concurrency::tests::test_fifo_release_factorial_diagnostics -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/fifo-history/factorial.txt"
+          python3 - <<'PY'
+          import csv, itertools, os, re
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "fifo-history"
+          text = (root / "factorial.txt").read_text()
+          rows = re.findall(r"PF_FIFO_FACTOR,([^\r\n]+)", text)
+          parsed = list(csv.reader(rows))
+          expected = set(itertools.product(("mutex", "candidate"), ("i32", "usize"), ("arc", "stack"), ("opaque", "direct"), map(str, range(15))))
+          assert len(parsed) == 240 and {tuple(r[:5]) for r in parsed} == expected
+          assert all(len(r) == 7 and int(r[5]) > 0 and int(r[6]) > 0 for r in parsed)
+          with (root / "factorial.csv").open("w", newline="") as f:
+              out = csv.writer(f)
+              out.writerow(("backend", "value_type", "wrapper", "reference", "round", "push_ns", "pop_ns"))
+              out.writerows(parsed)
+          print("PASS: 240 factorial timing pairs, all FIFO outputs verified")
+          PY
       - name: Collect paired diagnostics even after failed release gate
         if: ${{ !cancelled() }}
         run: |

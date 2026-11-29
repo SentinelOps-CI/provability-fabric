@@ -816,6 +816,106 @@ mod tests {
         ingress.shutdown().unwrap();
     }
 
+    // Diagnostic only. Keep the original release test and its threshold intact.
+    // Factor value width, allocation wrapper, and per-call reference opacity in
+    // the SAME optimized test binary; compare the historical mutex backend.
+    #[test]
+    #[ignore = "explicit release-only diagnostic; run via FIFO qualification"]
+    fn test_fifo_release_factorial_diagnostics() {
+        assert!(!cfg!(debug_assertions), "release build required");
+        const N: usize = 100_000;
+        const ROUNDS: usize = 15;
+        struct MutexReference<T> {
+            inner: parking_lot::Mutex<std::collections::VecDeque<T>>,
+            limit: usize,
+        }
+        impl<T> MutexReference<T> {
+            fn new(n: usize) -> Self {
+                let slots = n.next_power_of_two();
+                Self { inner: parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(slots)),
+                    limit: slots - 1 }
+            }
+            #[inline(always)]
+            fn push(&self, value: T) -> Result<(), T> {
+                let mut q = self.inner.lock();
+                if q.len() >= self.limit { Err(value) } else { q.push_back(value); Ok(()) }
+            }
+            #[inline(always)]
+            fn pop(&self) -> Option<T> { self.inner.lock().pop_front() }
+            #[inline(always)]
+            fn is_empty(&self) -> bool { self.inner.lock().is_empty() }
+        }
+        macro_rules! run {
+            ($queue:expr, $ty:ty, $opaque:expr) => {{
+                let queue = $queue;
+                let start = Instant::now();
+                for i in 0..N {
+                    let value = std::hint::black_box(i as $ty);
+                    let result = if $opaque {
+                        std::hint::black_box(&queue).push(value)
+                    } else { queue.push(value) };
+                    assert!(result.is_ok());
+                }
+                let push = start.elapsed().as_nanos();
+                let start = Instant::now();
+                for i in 0..N {
+                    let result = if $opaque {
+                        std::hint::black_box(&queue).pop()
+                    } else { queue.pop() };
+                    assert_eq!(std::hint::black_box(result), Some(i as $ty));
+                }
+                let pop = start.elapsed().as_nanos();
+                assert!(queue.is_empty());
+                (push, pop)
+            }};
+        }
+        macro_rules! case {
+            ($backend:ident, $ty:ty, $arc:expr, $opaque:expr) => {
+                if $arc {
+                    run!(Arc::new($backend::<$ty>::new(N)), $ty, $opaque)
+                } else {
+                    run!($backend::<$ty>::new(N), $ty, $opaque)
+                }
+            };
+        }
+        // Rotate all 16 cells per round to reduce ordering bias. No warm-up,
+        // no sample deletion, no threshold adjudication from these diagnostics.
+        for round in 0..ROUNDS {
+            for offset in 0..16 {
+                let cell = (round + offset) % 16;
+                let mutex = cell & 8 != 0;
+                let wide = cell & 4 != 0;
+                let arc = cell & 2 != 0;
+                let opaque = cell & 1 != 0;
+                let (push, pop) = match cell {
+                    0 => case!(LockFreeRingBuffer, i32, false, false),
+                    1 => case!(LockFreeRingBuffer, i32, false, true),
+                    2 => case!(LockFreeRingBuffer, i32, true, false),
+                    3 => case!(LockFreeRingBuffer, i32, true, true),
+                    4 => case!(LockFreeRingBuffer, usize, false, false),
+                    5 => case!(LockFreeRingBuffer, usize, false, true),
+                    6 => case!(LockFreeRingBuffer, usize, true, false),
+                    7 => case!(LockFreeRingBuffer, usize, true, true),
+                    8 => case!(MutexReference, i32, false, false),
+                    9 => case!(MutexReference, i32, false, true),
+                    10 => case!(MutexReference, i32, true, false),
+                    11 => case!(MutexReference, i32, true, true),
+                    12 => case!(MutexReference, usize, false, false),
+                    13 => case!(MutexReference, usize, false, true),
+                    14 => case!(MutexReference, usize, true, false),
+                    15 => case!(MutexReference, usize, true, true),
+                    _ => unreachable!(),
+                };
+                println!("PF_FIFO_FACTOR,{},{},{},{},{},{},{}",
+                    if mutex { "mutex" } else { "candidate" },
+                    if wide { "usize" } else { "i32" },
+                    if arc { "arc" } else { "stack" },
+                    if opaque { "opaque" } else { "direct" },
+                    round, push, pop);
+            }
+        }
+    }
+
     #[test]
     fn test_performance_benchmark() {
         // Capacity must exceed push count: single-threaded push cannot drain while filling.
