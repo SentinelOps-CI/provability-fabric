@@ -19,13 +19,16 @@ To verify the retained archive from the corresponding checkout:
 
 ```bash
 (cd core/cli/pf && go build -o /tmp/pf-observation .)
-python3 scripts/retrieval_observation_evidence.py /path/to/archive /tmp/pf-observation
+python3 scripts/retrieval_observation_evidence.py /path/to/archive /tmp/pf-observation \
+  --trust-dir /independently/selected/verifier
 (cd /path/to/archive && sha256sum -c SHA256SUMS)
 ```
 
 Trust the observer key, expected run/digest and receipt public key only if
 obtained through an independently authenticated channel. Merely downloading the
-archive is not independent trust provisioning. The test observer is trusted to
+archive is not independent trust provisioning. The CLI requires explicit
+selection of a trust directory; the archived verifier directory is a copy of
+the disposable campaign inputs, not a public trust anchor. The test observer is trusted to
 capture truthful HTTP observations; denied status is an observer assertion,
 not a gateway-signed denial. Credential hashes do not prove issuance or token
 validity to an offline verifier. The test uses synthetic data only; it does

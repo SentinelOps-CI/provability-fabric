@@ -75,6 +75,7 @@ def verify_observations(observations: list[dict], public: Path) -> None:
             response = obs["response"]
             if status == 200:
                 assert isinstance(response, dict)
+                assert set(response) == {"results", "receipt", "total_count", "query_time_ms"}
                 results = response["results"]
                 assert len(results) == len(ids) and {r["document_id"] for r in results} == ids
                 assert all(r["labels"] == labels for r in results)
@@ -87,22 +88,35 @@ def verify_observations(observations: list[dict], public: Path) -> None:
                 == observations[3]["response"]["receipt"]["result_hash"])
 
 
-def verify(root: Path, pf: Path) -> None:
+def verify(root: Path, pf: Path, trust_dir: Path) -> None:
+    if not __debug__:
+        raise RuntimeError("qualification requires Python assertions enabled")
     bundle = root / "bundle" / "bundle.json"
-    trust = root / "verifier" / "trust.json"
+    trust = trust_dir / "trust.json"
     trace_path = root / "bundle" / "trace.json"
     report = run_pf(pf, "evidence", "validate", str(bundle), "--strict",
                     "--execution-attestation-trust", str(trust), "--json")
     assert report["status"] == "pass"
     replay = run_pf(pf, "evidence", "replay", "--bundle", str(bundle), "--json")
     assert replay["status"] == "pass" and replay["trace_found"] is True
-    trace = json.loads(trace_path.read_bytes())
+    # Bind the semantic parser to the exact independently authenticated bytes.
+    # A different unlisted file named trace.json must never substitute for
+    # the manifest entry checked by the public validator.
+    policy = json.loads(trust.read_bytes())
+    manifest = json.loads(bundle.read_bytes())
+    raw_trace = trace_path.read_bytes()
+    refs = [ref for ref in manifest["artifacts"] if ref["role"] == "execution-trace"]
+    assert refs == [{"role": "execution-trace", "path": "trace.json",
+                     "media_type": TRACE_MEDIA, "digest": digest(raw_trace)}]
+    assert refs[0]["digest"] == policy["expected_trace_digest"]
+    trace = json.loads(raw_trace)
     assert trace["schema_version"] == "0.1"
+    assert trace["trace_id"] == manifest["bundle_id"] == policy["expected_bundle_id"]
     assert [e["seq"] for e in trace["events"]] == list(range(len(CASES)))
     assert all(e["kind"] == "retrieval_http_observation" for e in trace["events"])
     observations = [json.loads(base64.b64decode(e["observation_base64"], validate=True))
                     for e in trace["events"]]
-    verify_observations(observations, root / "verifier" / "receipt-public.pem")
+    verify_observations(observations, trust_dir / "receipt-public.pem")
     print("PASS independent signature, static consistency, receipt and four HTTP observation checks")
 
 
@@ -151,7 +165,7 @@ def publish(observations: list[dict], receipt_public: Path, private_dir: Path,
         run_pf(pf, "evidence", "bundle", "pack", "--manifest", str(directory / "manifest.json"),
                "--out", str(directory / "bundle.json"))
     pack(bundle)
-    verify(root, pf)
+    verify(root, pf, verifier)
     # Mutations are isolated from the retained positive bundle.
     with tempfile.TemporaryDirectory(prefix="pf-observation-mutation-") as tmp:
         corrupt = Path(tmp) / "bundle"
@@ -182,5 +196,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("pf", type=Path)
+    parser.add_argument("--trust-dir", type=Path, required=True,
+                        help="Independently selected directory containing trust.json and receipt-public.pem")
     args = parser.parse_args()
-    verify(args.archive.resolve(), args.pf.resolve())
+    verify(args.archive.resolve(), args.pf.resolve(), args.trust_dir.resolve())
