@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+name: SDK exact artifact handoff
+on:
+  pull_request:
+    branches: [security/ledger-dependency-qualification-20261129]
+    paths: ['.github/workflows/sdk-exact-artifact-handoff.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4fc3427504edd44c8f9f8b8d48f91cdcccf8e453
+          persist-credentials: false
+      - name: Verify native SDK artifact and emit only its qualified lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d "$RUNNER_TEMP/sdk-handoff.XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          gh api repos/SentinelOps-CI/provability-fabric/actions/artifacts/15307898558/zip > "$tmp/artifact.zip"
+          printf '%s  %s\n' 45a1a8ef90e01834b1b136ad0ca0ed56cef0025b91ea4716255d1ee729035e55 "$tmp/artifact.zip" | sha256sum -c -
+          python3 - "$tmp/artifact.zip" <<'PY'
+          import base64, hashlib, json, pathlib, sys, zipfile
+          def blob_sha(data):
+              return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+          path = pathlib.Path('core/sdk/typescript/package-lock.json')
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              original = z.read('original-package-lock.json')
+              manifest = z.read('package.json')
+              data = z.read('package-lock.json')
+              assert original == path.read_bytes()
+              assert manifest == path.with_name('package.json').read_bytes()
+              assert blob_sha(original) == '0c7f9f74203f2f3d313e77ae180ca61c5b23e560'
+              assert blob_sha(manifest) == '7b85f508cc8700b80cbef1caa0adb3f1db53967c'
+              assert hashlib.sha256(data).hexdigest() == 'e6cf65d99df7cb714e1a5fc07f9e7c355f9a8a6a8956feb3f0071eb29f8dd22c'
+              sha = blob_sha(data)
+              assert sha == 'ff949410c1d945c5fa8ac0de2c1643ff48dafb73' and len(data) == 176460
+              for name in ('after-all', 'after-production'):
+                  assert z.read(name + '.exit').strip() == b'0'
+                  report = json.loads(z.read(name + '.json'))
+                  assert not report.get('error')
+                  counts = report['metadata']['vulnerabilities']
+                  assert all(type(counts[k]) is int and counts[k] == 0 for k in ('info','low','moderate','high','critical','total'))
+          encoded = base64.b64encode(data).decode('ascii')
+          print(f'PF_BLOB_BEGIN {path} {sha} {len(data)}')
+          for i in range(0, len(encoded), 2048):
+              print(f'PF_BLOB_CHUNK {i // 2048} {encoded[i:i+2048]}')
+          print(f'PF_BLOB_END {path} {sha}')
+          print('PASS: verified artifact, original lockfile, manifest, both zero-finding reports and exact qualified blob')
+          PY
