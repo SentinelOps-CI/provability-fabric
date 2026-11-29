@@ -321,9 +321,9 @@ try {
         assert.equal(await db.tenantInvoice.count({ where: { tenantId: "native-" + suffix } }), 1);
       }
     });
-    await check("unqualified production MCP explicitly contained", async () => {
+    await check("unconfigured production MCP and WebSocket fail closed", async () => {
       assert.equal((await rest("/api/mcp/servers", jwt())).status, 503);
-      assert.equal((await rest("/api/mcp/servers")).status, 503);
+      assert.equal((await rest("/api/mcp/servers")).status, 401);
       const { default: WebSocket } = await import("ws");
       const ws = new WebSocket("ws://127.0.0.1:" + port + "/mcp/ws");
       await new Promise((resolve, reject) => {

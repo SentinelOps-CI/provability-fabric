@@ -11,6 +11,7 @@ import { typeDefs } from '../server/schema.js'
 import { createResolvers } from '../server/resolvers.js'
 import { requireVerifiedTenant, verifiedUser } from '../server/production-authority.js'
 import { registerProductionRestRoutes } from '../server/production-rest.js'
+import { createReadPolicyClient, registerProductionMcp } from '../server/production-mcp.js'
 import { assertRestrictedServingRole } from '../server/serving-role.js'
 import { withVerifiedTenantTransaction } from '../server/tenant-transaction.js'
 
@@ -26,11 +27,11 @@ export async function startProductionProfile(): Promise<void> {
     app.use(cors())
     app.use(bodyParser.json())
     registerProductionRestRoutes(app, prisma)
-    // Draft-only containment: legacy MCP routes and WebSocket upgrades lack
-    // end-to-end authority binding. Restoration is a separate release blocker.
-    app.use('/api/mcp', (_req, res) => {
-      res.status(503).json({ error: 'Production MCP authority integration unavailable' })
-    })
+    registerProductionMcp(app, prisma, createReadPolicyClient(
+      process.env.SIDECAR_URL || 'http://localhost:8006',
+      'https://' + process.env.AUTH0_DOMAIN + '/',
+      process.env.PF_MCP_POLICY_TOKEN,
+    ))
     const apolloServer = new ApolloServer({
       typeDefs,
       resolvers: createResolvers({ prisma }, (user, operation) =>
@@ -49,7 +50,7 @@ export async function startProductionProfile(): Promise<void> {
     )
     const httpServer = app.listen(port, () => {
       console.log(`Ledger service ready at http://localhost:${port}`)
-      console.log('Production MCP HTTP and WebSocket unavailable pending authority qualification')
+      console.log('Production MCP read-only HTTP configured; WebSocket unavailable')
     })
     httpServer.on('upgrade', (_req, socket) => {
       socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')

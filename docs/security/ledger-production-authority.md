@@ -19,11 +19,28 @@ REST operations materialize results before committing and responding. Billing
 uses the same transaction client. Tenant route/body selectors are checked
 against the mapped internal tenant ID.
 
-The legacy MCP HTTP and WebSocket transports are temporarily unavailable
-in this draft candidate because their authority binding is unqualified.
-This is a release blocker and a compatibility impact, not an accepted
-replacement for MCP functionality. Restore authenticated and scoped
-transports with independent positive/negative controls before integration.
+The production MCP HTTP read subset uses the versioned `pf-mcp-read-v1`
+sidecar policy contract, verified JWTs and the restricted tenant transaction
+helper. Discovery, tool/resource listing and capsule reads each need an
+explicit sidecar grant for the exact issuer, mapped internal tenant, subject
+and operation. The sidecar loads `PF_MCP_READ_GRANTS` as a JSON array of
+objects with `issuer`, `tenantId`, `subject`, `operation` fields. Supported
+operations: discover, list_tools, list_resources, query_capsules, read_capsules.
+Both services need a separately provisioned shared random 32-byte token
+encoded as 64 hexadecimal characters in `PF_MCP_POLICY_TOKEN`. No default
+grants or token. The sidecar trusts the ledger to verify the identity and
+bind the actual operation; the caller must never receive this token.
+Use loopback in a shared trust domain or HTTPS with authenticated TLS
+termination and private sidecar ingress. Remote plaintext is rejected by
+the ledger. This explicit allow-list is not the formal permitD policy engine.
+Grants are loaded at sidecar startup; runtime revocation needs a restart.
+The read policy does not authorize tool mutation, fabricated proof or audit
+records, aggregate statistics, or WebSocket subscriptions. These remain
+release blockers. The legacy unsupported filter fields are rejected. The
+capsule resource URI is historical; results represent stored records,
+not evidence of runtime activity. Quota/rate checks remain single-instance.
+Production HTTP restoration is a bounded candidate, pending native
+interoperability and transport qualification.
 
 The Docker image defaults to serving only. Run migrations separately
 using the same immutable image reference, with the owner connection supplied

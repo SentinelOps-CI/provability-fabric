@@ -36,7 +36,7 @@ export function registerProductionRestRoutes(app: Express, prisma: PrismaClient)
       }
     }
   app.get('/health', (_req, res) => {
-    res.json({ status: 'healthy', timestamp: new Date().toISOString(), mcp: 'unavailable' })
+    res.json({ status: 'healthy', timestamp: new Date().toISOString(), mcp: 'read-only-policy-gated' })
   })
   app.get('/tenant/:tid/capsules', authMiddleware, scoped(async (_req, tx, id) => ({
     body: await tx.capsule.findMany({ where: { tenantId: id }, include: { tenant: true, premiumQuotes: true } })
