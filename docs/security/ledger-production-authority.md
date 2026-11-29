@@ -52,7 +52,9 @@ No subscriptions or broadcasts are acknowledged because no real authorized
 event source is integrated. Browser clients needing native WebSocket APIs
 cannot set arbitrary Authorization headers; an authenticated intermediary
 or separately designed browser-safe handshake is needed. This is not
-full MCP transport compatibility. New WebSocket qualification is pending.
+full MCP transport compatibility. The corrected native and default-image
+qualification at ac9783392bfab05f339e19e98f098cd9f4a895d3 passed 50/50
+entrypoint controls per configuration, including WebSocket and owner refusal.
 
 The Docker image defaults to serving only. Run migrations separately
 using the same immutable image reference, with the owner connection supplied
@@ -79,3 +81,16 @@ schema push. Existing external deployment manifests and production role
 provisioning still need operator review.
 The two Prisma models outside the active migration chain remain a separate
 schema and authority obligation.
+
+## Disposable Kind startup fixture
+
+The reusable PF CI workflow runs legacy TRUST-FIRE simulations, not
+production safety experiments. Its Kind ledger previously used schema push
+and the administrator URL with no issuer configuration, and the hardened
+entrypoint correctly refused startup (run 46266088167). The corrected
+fixture migrates through a separate Job, deletes its secret and Job,
+provisions an independent restricted role, and starts the image's default
+production command with the serving secret only. The reserved .invalid
+issuer and audience support startup/health and anonymous GraphQL rejection
+only; no positive JWT, deployed issuer, TLS or real TRUST-FIRE safety
+claim follows from this fixture. Fresh Kind qualification is pending.

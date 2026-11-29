@@ -247,13 +247,72 @@ jobs:
           EOF
 
       - name: Deploy ledger service
+        shell: bash
         run: |
+          set -euo pipefail
           helm install postgres bitnami/postgresql \
             --version 18.12.23 \
             --set auth.postgresPassword=testpass \
             --set auth.database=provability_fabric \
             --wait --timeout 300s
           kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=postgresql --timeout=300s
+
+          # Disposable Kind only. The image defaults to production serving,
+          # which must never use the migration owner's connection.
+          app_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$app_password"
+          owner_url="postgresql://postgres:testpass@postgres-postgresql:5432/provability_fabric?schema=public"
+          app_url="postgresql://pf_ledger_kind:$app_password@postgres-postgresql:5432/provability_fabric?schema=public"
+          echo "::add-mask::$owner_url"
+          echo "::add-mask::$app_url"
+          kubectl create secret generic ledger-migration --from-literal=DATABASE_URL="$owner_url"
+          kubectl apply -f - <<'EOF'
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: ledger-migrate
+          spec:
+            backoffLimit: 0
+            activeDeadlineSeconds: 300
+            template:
+              spec:
+                automountServiceAccountToken: false
+                restartPolicy: Never
+                containers:
+                - name: migrate
+                  image: provability-fabric/ledger:test
+                  imagePullPolicy: Never
+                  command: ["npx", "prisma", "migrate", "deploy"]
+                  env:
+                  - name: DATABASE_URL
+                    valueFrom:
+                      secretKeyRef:
+                        name: ledger-migration
+                        key: DATABASE_URL
+          EOF
+          if ! kubectl wait --for=condition=complete job/ledger-migrate --timeout=330s; then
+            kubectl logs job/ledger-migrate --tail=100 || true
+            exit 1
+          fi
+          kubectl delete job ledger-migrate --wait=true
+          kubectl delete secret ledger-migration
+
+          # Provision a distinct serving role only after migrations succeed.
+          # The administrator is confined to this setup command and migration Job.
+          kubectl exec -i statefulset/postgres-postgresql -- env PGPASSWORD=testpass \
+            psql -X -h 127.0.0.1 -U postgres -d provability_fabric \
+              -v ON_ERROR_STOP=1 -v app_password="$app_password" <<'SQL'
+          BEGIN;
+          CREATE ROLE pf_ledger_kind LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD :'app_password';
+          GRANT CONNECT ON DATABASE provability_fabric TO pf_ledger_kind;
+          GRANT USAGE ON SCHEMA public TO pf_ledger_kind;
+          GRANT SELECT ON TABLE "Tenant" TO pf_ledger_kind;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "Capsule", "PremiumQuote", "UsageEvent", "TenantInvoice" TO pf_ledger_kind;
+          COMMIT;
+          SQL
+          kubectl create secret generic ledger-serving --from-literal=DATABASE_URL="$app_url"
+          unset app_password app_url owner_url
+
           kubectl apply -f - <<'EOF'
           apiVersion: apps/v1
           kind: Deployment
@@ -269,16 +328,27 @@ jobs:
                 labels:
                   app: ledger
               spec:
+                automountServiceAccountToken: false
                 containers:
                 - name: ledger
                   image: provability-fabric/ledger:test
                   imagePullPolicy: Never
-                  command: ["sh", "-c", "npx prisma db push --skip-generate && node dist/index.js"]
                   ports:
                   - containerPort: 4000
                   env:
                   - name: DATABASE_URL
-                    value: "postgresql://postgres:testpass@postgres-postgresql:5432/provability_fabric"
+                    valueFrom:
+                      secretKeyRef:
+                        name: ledger-serving
+                        key: DATABASE_URL
+                  - name: PROFILE
+                    value: "production"
+                  # This simulation needs health only. Reserved nonresolving
+                  # issuer: no positive JWT or issuer-integration claim.
+                  - name: AUTH0_DOMAIN
+                    value: "kind-fixture.invalid"
+                  - name: AUTH0_AUDIENCE
+                    value: "pf-kind-health-fixture"
                   - name: PORT
                     value: "4000"
                   readinessProbe:
@@ -319,9 +389,23 @@ jobs:
 
       - name: Port-forward Redis and ledger for TRUST-FIRE
         run: |
+          set -euo pipefail
           kubectl port-forward service/redis-master 6379:6379 &
           kubectl port-forward service/ledger-service 4000:4000 &
-          sleep 5
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:4000/health > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent --max-time 5 http://127.0.0.1:4000/health > /dev/null
+          # Positive signed JWT tests run in the independent native/image
+          # qualification. This fixture must never admit an anonymous read.
+          status="$(curl --silent --show-error --max-time 5 -o /dev/null -w '%{http_code}' \
+            -H 'Content-Type: application/json' -d '{"query":"{ capsules { hash } }"}' \
+            http://127.0.0.1:4000/graphql)"
+          test "$status" = 401
+          echo "PASS: production Kind health and anonymous GraphQL rejection"
 
       - name: Run TRUST-FIRE Phase 2 (Privacy Burn-Down)
         id: phase_2
