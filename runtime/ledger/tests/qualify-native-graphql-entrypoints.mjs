@@ -6,7 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:https";
 import { createServer as createHttpServer } from "node:http";
 import { createConnection } from "node:net";
-import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
@@ -28,6 +28,24 @@ servingUrl.searchParams.set("connection_limit", "1");
 let roleCreated = false;
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const untrusted = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+const receiptA = generateKeyPairSync("ed25519");
+const receiptB = generateKeyPairSync("ed25519");
+const receiptTrust = JSON.stringify([
+  { tenant: "external-a", publicKey: receiptA.publicKey.export({ format: "der", type: "spki" }).toString("base64") },
+  { tenant: "external-b", publicKey: receiptB.publicKey.export({ format: "der", type: "spki" }).toString("base64") },
+  { tenant: "external-unknown", publicKey: receiptA.publicKey.export({ format: "der", type: "spki" }).toString("base64") },
+]);
+function signedReceipt(tenant, key, overrides = {}) {
+  const body = { receipt_id: randomUUID(), tenant, subject_id: "receipt-fixture",
+    query_hash: "a".repeat(64), index_shard: "shard_" + tenant,
+    timestamp: Math.floor(Date.now() / 1000), result_hash: "sha256-v2:" + "b".repeat(64),
+    result_count: 2, query_time_ms: 3, ...overrides };
+  const payload = { ...body, signature: "" };
+  if (payload.result_count === 0) delete payload.result_count;
+  if (payload.query_time_ms === 0) delete payload.query_time_ms;
+  const canonical = JSON.stringify(Object.fromEntries(Object.keys(payload).sort().map(k => [k,payload[k]])));
+  return { ...body, sign_alg: "ed25519", sig: sign(null, Buffer.from(canonical), key).toString("base64") };
+}
 const kid = "fixture-rsa";
 const issuer = "https://fixture.invalid/";
 const audience = "pf-ledger-native-fixture";
@@ -121,6 +139,7 @@ function startProfile(profile, entry, port, extraEnv = {}) {
       JWKS_URI: "https://127.0.0.1:" + jwks.address().port + "/.well-known/jwks.json",
       NODE_EXTRA_CA_CERTS: tlsDir + "/cert.pem", CERTIFICATE_PINS: "",
       SIDECAR_URL: "http://127.0.0.1:8006", PF_MCP_POLICY_TOKEN: "",
+      PF_RETRIEVAL_RECEIPT_KEYS_JSON: "", PF_ENFORCE_DSSE: "0",
       ...(profile === "production" ? { DATABASE_URL: servingUrl.toString() } : {}), ...extraEnv,
   };
   const image = process.env.PF_LEDGER_CONTAINER_IMAGE;
@@ -128,7 +147,8 @@ function startProfile(profile, entry, port, extraEnv = {}) {
     const name = "pf-ledger-native-" + randomBytes(8).toString("hex");
     env.NODE_EXTRA_CA_CERTS = "/run/pf-fixture-ca.pem";
     const keys = ["DATABASE_URL", "PORT", "AUTH0_DOMAIN", "AUTH0_AUDIENCE", "JWKS_URI",
-      "NODE_EXTRA_CA_CERTS", "CERTIFICATE_PINS", "SIDECAR_URL", "PF_MCP_POLICY_TOKEN"];
+      "NODE_EXTRA_CA_CERTS", "CERTIFICATE_PINS", "SIDECAR_URL", "PF_MCP_POLICY_TOKEN",
+      "PF_RETRIEVAL_RECEIPT_KEYS_JSON", "PF_ENFORCE_DSSE"];
     const args = ["run", "--rm", "--network", "host", "--name", name,
       "--mount", "type=bind,src=" + tlsDir + "/cert.pem,dst=/run/pf-fixture-ca.pem,readonly",
       ...keys.flatMap(key => ["-e", key]), image];
@@ -191,6 +211,7 @@ try {
   await db.$executeRawUnsafe(`GRANT USAGE ON SCHEMA public TO "${role}"`);
   await db.$executeRawUnsafe(`GRANT SELECT ON TABLE "Tenant" TO "${role}"`);
   await db.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "Capsule", "PremiumQuote", "UsageEvent", "TenantInvoice" TO "${role}"`);
+  await db.$executeRawUnsafe(`GRANT SELECT, INSERT ON TABLE "RetrievalReceipt" TO "${role}"`);
   jwks.listen(0, "127.0.0.1");
   await once(jwks, "listening");
   for (const suffix of ["a", "b"]) {
@@ -395,6 +416,68 @@ try {
     });
     await check("production JWKS actually contacted", async () => assert(jwksRequests > 0));
   }));
+  const signedA = signedReceipt("external-a", receiptA.privateKey);
+  const signedB = signedReceipt("external-b", receiptB.privateKey, { receipt_id: signedA.receipt_id, result_count: 0, query_time_ms: 0 });
+  const submit = (port, body) => fetch("http://127.0.0.1:" + port + "/receipts", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000),
+  });
+  await check("receipt ingress disabled by default", () => runProfile("production", "dist/index.js", 18409, async port => {
+    assert.equal((await submit(port, signedA)).status, 503);
+  }));
+  await check("receipt ingress strict production persistence", () => runProfile("production", "dist/index.js", 18409, async port => {
+    await check("receipt signature, tenant and shape rejection even with DSSE opt-out", async () => {
+      for (const body of [
+        signedReceipt("external-a", receiptB.privateKey),
+        { ...signedA, subject_id: "changed" },
+        signedReceipt("external-b", receiptA.privateKey),
+        signedReceipt("external-unknown", receiptA.privateKey),
+        signedReceipt("external-a", receiptA.privateKey, { timestamp: 1 }),
+      ]) assert.equal((await submit(port, body)).status, 403);
+      assert.equal((await submit(port, { ...signedA, action: "unsigned" })).status, 400);
+      assert.equal(await db.retrievalReceipt.count(), 0);
+    });
+    await check("receipt simultaneous exact replay persists once", async () => {
+      const replies = await Promise.all(Array.from({ length: 8 }, () => submit(port, signedA)));
+      assert.deepEqual(replies.map(r => r.status).sort(), [200,200,200,200,200,200,200,201]);
+      for (const r of replies) assert.deepEqual(await r.json(), { contract: "pf-retrieval-receipt-v1", receipt_id: signedA.receipt_id, persisted: true });
+      assert.equal(await db.retrievalReceipt.count({ where: { tenantId: "native-a" } }), 1);
+    });
+    await check("receipt conflicting signed replay denied and prior record unchanged", async () => {
+      const changed = signedReceipt("external-a", receiptA.privateKey, { receipt_id: signedA.receipt_id, result_count: 4 });
+      assert.equal((await submit(port, changed)).status, 409);
+      const row = await db.retrievalReceipt.findUniqueOrThrow({ where: { tenantId_receiptId: { tenantId: "native-a", receiptId: signedA.receipt_id } } });
+      assert.equal(row.signature, signedA.sig);
+      assert.equal(JSON.parse(row.payload).result_count, 2);
+    });
+    await check("receipt ID scoped to tenant and zero fields canonicalized", async () => {
+      assert.equal((await submit(port, signedB)).status, 201);
+      assert.equal(await db.retrievalReceipt.count(), 2);
+      const row = await db.retrievalReceipt.findUniqueOrThrow({ where: { tenantId_receiptId: { tenantId: "native-b", receiptId: signedB.receipt_id } } });
+      assert.equal(row.signature, signedB.sig);
+      assert(!Object.hasOwn(JSON.parse(row.payload), "result_count"));
+    });
+    await check("receipt RLS protects direct restricted login and forbids mutation", async () => {
+      const restricted = new PrismaClient({ datasources: { db: { url: servingUrl.toString() } } });
+      try {
+        assert.equal(await restricted.retrievalReceipt.count(), 0);
+        await restricted.$transaction(async tx => {
+          await tx.$queryRaw`SELECT set_config('app.tenant_id', 'native-a', true)`;
+          assert.equal(await tx.retrievalReceipt.count(), 1);
+          assert.equal(await tx.retrievalReceipt.count({ where: { tenantId: "native-b" } }), 0);
+        });
+        await assert.rejects(restricted.retrievalReceipt.deleteMany());
+        await assert.rejects(restricted.retrievalReceipt.create({ data: {
+          tenantId: "native-b", receiptId: randomUUID(), payload: "{}", signature: "fake", signerFingerprint: "fake",
+        } }));
+      } finally { await restricted.$disconnect(); }
+    });
+  }, { PF_RETRIEVAL_RECEIPT_KEYS_JSON: receiptTrust }));
+  await check("receipt persists across production restart", () => runProfile("production", "dist/index.js", 18409, async port => {
+    assert.equal((await submit(port, signedA)).status, 200);
+    assert.equal((await submit(port, signedB)).status, 200);
+    assert.equal(await db.retrievalReceipt.count(), 2);
+  }, { PF_RETRIEVAL_RECEIPT_KEYS_JSON: receiptTrust }));
   // Positive authorization uses the actual compiled Rust sidecar listener.
   const sidecarBinary = process.env.PF_LEDGER_SIDECAR_BIN;
   assert(sidecarBinary, "actual sidecar binary required");
@@ -653,4 +736,4 @@ try {
   }
 }
 console.log(JSON.stringify({ checks, jwksRequests, productionTransport: process.env.PF_LEDGER_CONTAINER_IMAGE ? "image-default-command" : "native" }));
-assert(checks.length === 50 && checks.every(c => c.pass), "native entrypoint qualification failed");
+assert(checks.length === 58 && checks.every(c => c.pass), "native entrypoint qualification failed");

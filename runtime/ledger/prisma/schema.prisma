@@ -20,6 +20,7 @@ model Tenant {
   premiumQuotes PremiumQuote[]
   usageEvents UsageEvent[]
   invoices    TenantInvoice[]
+  retrievalReceipts RetrievalReceipt[]
 }
 
 model Capsule {
@@ -125,4 +126,15 @@ model AccessReceipt {
   
   @@index([tenant, timestamp])
   @@index([subjectId, timestamp])
+}
+model RetrievalReceipt {
+  tenantId          String
+  receiptId         String
+  payload           String
+  signature         String
+  signerFingerprint String
+  createdAt         DateTime @default(now())
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([tenantId, receiptId])
 }

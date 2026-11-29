@@ -94,3 +94,32 @@ production command with the serving secret only. The reserved .invalid
 issuer and audience support startup/health and anonymous GraphQL rejection
 only; no positive JWT, deployed issuer, TLS or real TRUST-FIRE safety
 claim follows from this fixture. Fresh Kind qualification is pending.
+
+## Strict retrieval receipt ingestion (candidate)
+
+A separate RetrievalReceipt migration introduces an append-only, tenant-scoped
+receipt table, with SELECT and INSERT RLS policies. It does not activate the
+legacy AccessReceipt handlers or schema. Enable POST /receipts only via
+PF_RETRIEVAL_RECEIPT_KEYS_JSON, a JSON array of {tenant, publicKey} entries:
+tenant is the exact external tenant identity mapped through Tenant.auth0Id;
+publicKey is canonical standard base64 of the 44-byte Ed25519 SPKI DER.
+Deployers must explicitly provision trusted retrieval public keys per tenant.
+The signer is trusted to assert the retrieval observation; this does not
+independently prove end-user identity, result correctness or authorization.
+Grant SELECT, INSERT on "RetrievalReceipt" only when enabling ingestion.
+The configured startup guard requires RLS, nonownership and those grants,
+and rejects UPDATE, DELETE or TRUNCATE privileges. No receipt read API exists.
+
+The route strictly validates the signed wire format, v2 result commitment,
+canonical Ed25519 signature, tenant key and timestamp (24-hour past/5-minute
+future tolerance); PF_ENFORCE_DSSE has no effect on this boundary. Store
+the exact canonical payload, signature and signer fingerprint after mapping
+the signed external tenant in a transaction. Tenant + receipt UUID is the
+idempotency identity; identical replay returns 200, initial committed insert
+201, conflicting signed reuse 409. Only committed responses include
+{contract:"pf-retrieval-receipt-v1",receipt_id,persisted:true}.
+No trust keys means 503, never implicit signature acceptance. Use private
+HTTPS ingress; this is signed producer authentication, not user JWT auth.
+Rotation, retention, durable retry/outbox and deployed producer trust
+provisioning are separate obligations. The new native/image fixture is
+pending execution.

@@ -152,10 +152,24 @@ limits (32 scopes, 32768 charges per minute per scope, 1024 concurrent
 queries); identity keys are bounded to 512 bytes. The shared accounting
 store holds at most 32768 live scope charges. These are per-instance limits,
 not distributed quotas or pre-authentication DoS controls. Counters reset
-on process restart. Native and live HTTP qualification are pending.
-Receipt submission is still best-effort: a ledger failure is logged and
-the query returns success. A signed local receipt is not proof of ledger
-persistence.
+on process restart. Native and live HTTP admission qualification passed
+at 1ffe0974be1084123548f29157aa2ac80f60f1f3, run 46269173607.
+
+The unused, unbounded in-memory receipt cache and its inactive lookup
+handler have been removed. RETRIEVAL_RECEIPT_DELIVERY defaults to
+best_effort for legacy local clients; a failed delivery never constitutes
+a persistence claim. Set it to required with an explicit LEDGER_ENDPOINT
+(HTTPS origin or literal loopback HTTP) to withhold the query response on
+failure to receive a bounded, exact acknowledgment: HTTP 200 or 201 with
+JSON {contract:"pf-retrieval-receipt-v1",receipt_id:<same UUID>,persisted:true}.
+No redirects, proxy routing, extra fields, oversized acknowledgment or
+mismatched IDs are accepted. The response wire shape is unchanged.
+The configured ledger and transport are trusted; acknowledgment validation
+is not independent database evidence. The candidate's new fixture checks
+rejection of wrong IDs and empty acknowledgments using a scheduling sink,
+not persistence. The separate ledger candidate implements committed receipt
+ingestion. Cross-service signed receipt delivery, external TLS and trust
+provisioning, retention and retry/outbox semantics still need qualification.
 
 
 ## Opt-in PostgreSQL serving mode
