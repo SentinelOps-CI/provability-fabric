@@ -34,3 +34,14 @@ not a gateway-signed denial. Credential hashes do not prove issuance or token
 validity to an offline verifier. The test uses synthetic data only; it does
 not prove complete mediation, absence of unobserved side effects, production
 issuer governance, ledger persistence, or full execution replay.
+
+## Bounded formal correspondence
+
+The semantic checker also invokes the finite status/document-set/receipt
+projection in `scripts/retrieval_observation_contract.py`. The Lean reference
+in `core/lean-libs/Runtime/RetrievalObservation.lean` states exact authorized
+and forbidden observation properties and repeated document-set equality.
+CI enumerates 450 rows (five case indices, five status codes, nine masks,
+two receipt flags) and compares every row with the Python predicate. The
+reference is not a proof of the receipt cryptography, the parser, issuer,
+full runtime, or equivalence beyond that finite correspondence domain.

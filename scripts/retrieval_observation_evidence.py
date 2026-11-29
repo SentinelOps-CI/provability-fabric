@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from retrieval_observation_contract import accepts_projection, document_mask
+
 ROOT = Path(__file__).resolve().parents[1]
 DOMAIN = b"provability-fabric/execution-attestation/v1\x00"
 TRACE_MEDIA = "application/vnd.provability-fabric.evidence.execution-trace+json"
@@ -66,7 +68,9 @@ def verify_observations(observations: list[dict], public: Path) -> None:
         raise RuntimeError("qualification requires Python assertions enabled")
     assert len(observations) == len(CASES)
     with tempfile.TemporaryDirectory(prefix="pf-observation-verify-") as temp:
-        for obs, (name, tenant, labels, status, ids) in zip(observations, CASES, strict=True):
+        for index, (obs, (name, tenant, labels, status, ids)) in enumerate(
+                zip(observations, CASES, strict=True)):
+            mask, receipt_verified = 0, False
             assert set(obs) == {"case", "request", "credential_digest", "status", "response"}
             assert obs["case"] == name and obs["status"] == status
             assert obs["request"] == {"query": "integration-query", "tenant": tenant,
@@ -80,9 +84,12 @@ def verify_observations(observations: list[dict], public: Path) -> None:
                 assert len(results) == len(ids) and {r["document_id"] for r in results} == ids
                 assert all(r["labels"] == labels for r in results)
                 verify_receipt(response, obs["request"], public, Path(temp))
+                mask = document_mask([r["document_id"] for r in results])
+                receipt_verified = True
             else:
                 # Axum's status-only denial yields an empty decoded body.
                 assert response == {}, "unexpected forbidden response body"
+            assert accepts_projection(index, obs["status"], mask, receipt_verified)
         assert observations[0]["credential_digest"] == observations[3]["credential_digest"]
         assert (observations[0]["response"]["receipt"]["result_hash"]
                 == observations[3]["response"]["receipt"]["result_hash"])
@@ -97,8 +104,10 @@ def verify(root: Path, pf: Path, trust_dir: Path) -> None:
     report = run_pf(pf, "evidence", "validate", str(bundle), "--strict",
                     "--execution-attestation-trust", str(trust), "--json")
     assert report["status"] == "pass"
-    replay = run_pf(pf, "evidence", "replay", "--bundle", str(bundle), "--json")
+    replay = run_pf(pf, "evidence", "replay", "--bundle", str(bundle),
+                    "--execution-attestation-trust", str(trust), "--json")
     assert replay["status"] == "pass" and replay["trace_found"] is True
+    assert replay["attestation_status"] == "pass" and replay["static_status"] == "pass"
     # Bind the semantic parser to the exact independently authenticated bytes.
     # A different unlisted file named trace.json must never substitute for
     # the manifest entry checked by the public validator.
