@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Ledger native GraphQL entrypoints
+on:
+  pull_request:
+    paths:
+      - 'runtime/ledger/**'
+      - 'package*.json'
+      - '.github/workflows/ledger-native-graphql-entrypoints.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'runtime/ledger/**'
+      - 'package*.json'
+      - '.github/workflows/ledger-native-graphql-entrypoints.yml'
+permissions:
+  contents: read
+jobs:
+  entrypoints:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: pf_fixture
+          POSTGRES_PASSWORD: disposable
+          POSTGRES_DB: pf_ledger_fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U pf_fixture -d pf_ledger_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgresql://pf_fixture:disposable@127.0.0.1:5432/pf_ledger_fixture?schema=public
+      npm_config_engine_strict: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Locked install, compile and apply actual deployment migrations
+        run: |
+          set -euo pipefail
+          npm ci -w provability-fabric-ledger --include-workspace-root=false --no-audit --no-fund
+          npm run prisma:generate -w provability-fabric-ledger
+          npm run build -w provability-fabric-ledger
+          cd runtime/ledger
+          npm exec --workspace=provability-fabric-ledger -- prisma migrate deploy
+      - name: Exercise actual simple, development and production entrypoints
+        working-directory: runtime/ledger
+        run: |
+          set -euo pipefail
+          umask 077
+          export PF_TEST_TLS_DIR="$(mktemp -d "$RUNNER_TEMP/ledger-tls.XXXXXX")"
+          trap 'rm -rf "$PF_TEST_TLS_DIR"' EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' \
+            -addext 'subjectAltName=IP:127.0.0.1' \
+            -keyout "$PF_TEST_TLS_DIR/key.pem" -out "$PF_TEST_TLS_DIR/cert.pem" >/dev/null 2>&1
+          node tests/qualify-native-graphql-entrypoints.mjs
+      - name: Verify immutable manifests and locks
+        if: always()
+        run: git diff --exit-code -- package.json package-lock.json runtime/ledger/package.json runtime/ledger/package-lock.json core/sdk/typescript/package.json core/sdk/typescript/package-lock.json
