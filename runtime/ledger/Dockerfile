@@ -14,6 +14,15 @@ COPY . .
 RUN npx prisma generate
 RUN rm -rf dist node_modules/.cache/tsbuildinfo && npm run build
 RUN test -f dist/index.js
+# Keep the locked production graph and generated Prisma client only.
+RUN sha256sum package-lock.json > /tmp/ledger-lock.sha256 \
+    && npm prune --omit=dev --ignore-scripts --no-audit --no-fund \
+    && sha256sum -c /tmp/ledger-lock.sha256 \
+    && npm ls --omit=dev --all >/dev/null \
+    && node --input-type=module -e 'import { PrismaClient } from "@prisma/client"; if (typeof PrismaClient !== "function") process.exit(1)' \
+    && test -x node_modules/.bin/prisma \
+    && test ! -e node_modules/.bin/jest \
+    && test ! -e node_modules/.bin/tsc
 
 FROM node:20-bookworm-slim AS runner
 
