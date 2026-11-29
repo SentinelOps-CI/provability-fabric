@@ -162,7 +162,7 @@ pub fn sub_millisecond_benchmarks(c: &mut Criterion) {
         
         let mut pipeline = AsyncSigningPipeline::new(config);
         let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let signing_key = { let mut seed = [0u8; 32]; rand::RngCore::fill_bytes(&mut rng, &mut seed); SigningKey::from_bytes(&seed) };
         
         b.iter(|| {
             let rt = Runtime::new().unwrap();
