@@ -5,7 +5,7 @@ import { Request, Response, NextFunction } from 'express'
 import { expressjwt as jwt } from 'express-jwt'
 import jwksRsa from 'jwks-rsa'
 import { PrismaClient } from '@prisma/client'
-import type { PeerCertificate } from 'tls'
+import { checkServerIdentity, type PeerCertificate } from 'node:tls'
 import https from 'node:https'
 import crypto from 'node:crypto'
 
@@ -32,26 +32,28 @@ export const authMiddleware = jwt({
     // Add certificate chain pinning
     requestAgent: new https.Agent({
       checkServerIdentity: (host: string, cert: PeerCertificate) => {
-        // Certificate chain pinning validation
-        const expectedPins = process.env.CERTIFICATE_PINS?.split(',') || [];
-        const certFingerprint = crypto
-          .createHash('sha256')
-          .update(cert.raw)
-          .digest('base64');
-        
-        const certPin = `sha256/${certFingerprint}`;
-        
-        if (expectedPins.length > 0 && !expectedPins.includes(certPin)) {
-          throw new Error(`Certificate pin validation failed. Expected: ${expectedPins.join(', ')}, Got: ${certPin}`);
+        // A custom callback replaces Node's hostname validation; invoke it
+        // explicitly before applying optional certificate pins. Return an
+        // error to the TLS stack instead of throwing from the callback.
+        const hostnameError = checkServerIdentity(host, cert)
+        if (hostnameError) return hostnameError
+        const configured = process.env.CERTIFICATE_PINS
+        const expectedPins = configured === undefined || configured === '' ? [] : configured.split(',')
+        if (expectedPins.some(pin => !/^sha256\/[A-Za-z0-9+/]{43}=$/.test(pin))) {
+          return new Error('Invalid certificate pin configuration')
         }
-        
-        return undefined; // Use default hostname validation
+        const certPin = 'sha256/' + crypto.createHash('sha256').update(cert.raw).digest('base64')
+        if (expectedPins.length > 0 && !expectedPins.includes(certPin)) {
+          return new Error('Certificate pin validation failed')
+        }
+        return undefined
       }
     })
   }),
   audience: process.env.AUTH0_AUDIENCE,
   issuer: `https://${process.env.AUTH0_DOMAIN}/`,
-  algorithms: ['RS256']
+  algorithms: ['RS256'],
+  requestProperty: 'user'
 })
 
 // Tenant validation middleware
