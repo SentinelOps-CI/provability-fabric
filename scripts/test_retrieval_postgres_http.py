@@ -69,7 +69,7 @@ def qualify_admission(binary: Path, env: dict, directory: Path,
     edits = {
         "requests_per_minute: 1000": "requests_per_minute: 3",
         "requests_per_minute: 100": "requests_per_minute: 2",
-        "scope: \"subject+label:pii\"": "scope: \"subject+label:public\"",
+        "- scope: \"subject+label:pii\"": "- scope: \"subject+label:public\"",
         "requests_per_minute: 10": "requests_per_minute: 1",
         "max_concurrent_queries: 10": "max_concurrent_queries: 1",
     }
