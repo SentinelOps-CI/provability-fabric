@@ -74,14 +74,34 @@ PY
     echo "Standalone audit fix reports remaining findings"
   fi
 )
+# Run 46248322189 resolved the standalone graph to zero findings, but npm
+# retained stale nested workspace nodes despite updated manifest snapshots.
+# Resolve a clean root graph from the independently generated direct pins.
+# All pin changes and the native graph are retained for review.
+cp package-lock.json "$out/original-root-package-lock.json"
+python3 - <<'PY'
+import json
+from pathlib import Path
+for workspace in ("runtime/ledger", "core/sdk/typescript"):
+    path = Path(workspace) / "package.json"
+    lock = json.loads((path.parent / "package-lock.json").read_text())["packages"]
+    manifest = json.loads(path.read_text())
+    for field in ("dependencies", "devDependencies"):
+        for name in manifest.get(field, {}):
+            version = lock["node_modules/" + name]["version"]
+            assert isinstance(version, str) and version
+            manifest[field][name] = version
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+PY
+for workspace in runtime/ledger core/sdk/typescript; do
+  (
+    cd "$workspace"
+    npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+  )
+done
+rm package-lock.json
 npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-if npm audit fix --workspace=provability-fabric-ledger --include-workspace-root=false --package-lock-only --ignore-scripts --no-fund --json > "$out/workspace-fix.json"; then
-  echo "Workspace audit fix exited zero"
-else
-  code=$?
-  test "$code" -eq 1
-  echo "Workspace audit fix reports remaining findings"
-fi
+# Do not mutate a fresh graph with audit fix before measuring it.
 # Keep the generated candidate even when subsequent qualification fails.
 git diff --binary > "$out/candidate.patch"
 git diff --name-only > "$out/changed-files.txt"
