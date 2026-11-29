@@ -16,31 +16,97 @@
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
-use crossbeam_queue::ArrayQueue;
+use parking_lot::lock_api::{GuardNoSend, Mutex as ApiMutex, RawMutex};
+use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bounded concurrent FIFO using the workspace's pinned Crossbeam queue.
+// Experimental raw lock for short, preallocated FIFO critical sections.
+// Keep this private: no user callbacks, blocking work or allocation while held.
+// lock_api owns the data access and RAII guard; only the atomic lock word is
+// implemented here. This is an unfair mutex, not a lock-free algorithm.
+struct ShortSectionMutex(AtomicBool);
+
+impl ShortSectionMutex {
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) {
+        let mut attempts = 0usize;
+        loop {
+            // Test-and-test-and-set avoids repeatedly writing a contended line.
+            if !self.0.load(Ordering::Relaxed) && self.try_lock() {
+                return;
+            }
+            if attempts < 32 {
+                std::hint::spin_loop();
+            } else if attempts < 40 {
+                thread::yield_now();
+            } else {
+                // A preempted holder must not leave waiters spinning forever.
+                // Sleep is a scheduling hint, not a fairness or latency guarantee.
+                thread::sleep(Duration::from_micros(50));
+            }
+            attempts = attempts.saturating_add(1);
+        }
+    }
+}
+
+// SAFETY: The only successful acquisition is an atomic false-to-true CAS.
+// No second acquisition can succeed until the holder releases the word.
+// Acquire synchronizes with the preceding Release store, publishing protected
+// data. Relaxed observations never confer ownership. lock_api pairs unlock
+// with its unique RAII guard, including during unwind. GuardNoSend keeps
+// ownership thread-local. Neither lock path can panic after taking ownership.
+unsafe impl RawMutex for ShortSectionMutex {
+    const INIT: Self = Self(AtomicBool::new(false));
+    type GuardMarker = GuardNoSend;
+
+    #[inline(always)]
+    fn lock(&self) {
+        if !self.try_lock() {
+            self.lock_slow();
+        }
+    }
+
+    #[inline(always)]
+    fn try_lock(&self) -> bool {
+        self.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    #[inline(always)]
+    unsafe fn unlock(&self) {
+        // SAFETY: RawMutex's caller contract requires the current acquisition.
+        self.0.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Bounded concurrent FIFO, using an experimental short-section mutex.
+/// Historical type name retained for source compatibility; no lock-free,
+/// starvation-free or worst-case time guarantee is claimed.
 ///
-/// Preserve the historical rounded slot count, reserved slot, and ownership
-/// transfer on acceptance, rejection and consumption. Zero usable slots
-/// are represented explicitly instead of constructing an invalid ArrayQueue.
+/// Preserve rounded capacity, reserved slot and ownership semantics.
+/// The deque is preallocated to the usable limit; accepted pushes never grow
+/// it and pop transfers ownership outside the critical section.
 pub struct LockFreeRingBuffer<T> {
-    buffer: Option<ArrayQueue<T>>,
+    buffer: ApiMutex<ShortSectionMutex, VecDeque<T>>,
     capacity: usize,
 }
 
 impl<T: Default + Clone> LockFreeRingBuffer<T> {
     pub fn new(capacity: usize) -> Self {
         let actual_capacity = capacity.next_power_of_two();
-        let usable = actual_capacity - 1;
         Self {
-            buffer: (usable != 0).then(|| ArrayQueue::new(usable)),
+            buffer: ApiMutex::new(VecDeque::with_capacity(actual_capacity - 1)),
             capacity: actual_capacity,
         }
     }
@@ -51,21 +117,24 @@ impl<T: Default + Clone> LockFreeRingBuffer<T> {
 
     #[inline(always)]
     pub fn push(&self, item: T) -> Result<(), T> {
-        match &self.buffer {
-            Some(buffer) => buffer.push(item),
-            None => Err(item),
+        let mut queue = self.buffer.lock();
+        if queue.len() == self.capacity - 1 {
+            Err(item)
+        } else {
+            queue.push_back(item);
+            Ok(())
         }
     }
 
     #[inline(always)]
     pub fn pop(&self) -> Option<T> {
-        self.buffer.as_ref().and_then(ArrayQueue::pop)
+        self.buffer.lock().pop_front()
     }
 
-    /// Sample the occupied slots; this does not reserve a subsequent operation.
+    /// Linearizable observation; this does not reserve a subsequent operation.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.buffer.as_ref().map_or(0, ArrayQueue::len)
+        self.buffer.lock().len()
     }
 
     #[inline(always)]
@@ -401,6 +470,56 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn short_section_mutex_exclusion_publication_and_unwind() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mutex = ApiMutex::<ShortSectionMutex, usize>::new(0);
+        let guard = mutex.lock();
+        assert!(mutex.try_lock().is_none());
+        thread::scope(|scope| {
+            let held = scope.spawn(|| assert!(mutex.try_lock().is_none()));
+            held.join().unwrap();
+        });
+        drop(guard);
+
+        // Exercise guard drop during unwind. The increment is committed before
+        // panic, so the next acquisition must see it and be able to progress.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut guard = mutex.lock();
+            *guard = 1;
+            panic!("intentional guard unwind");
+        }));
+        assert!(result.is_err());
+        assert_eq!(*mutex.try_lock().expect("released on unwind"), 1);
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mutex = Arc::new(mutex);
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let active = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let (mutex, barrier, active) =
+                    (Arc::clone(&mutex), Arc::clone(&barrier), Arc::clone(&active));
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..2000 {
+                        let mut guard = mutex.lock();
+                        // The separate atomic is an independent overlap oracle.
+                        assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                        *guard += 1;
+                        assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
+                    }
+                }));
+            }
+            for handle in handles { handle.join().unwrap(); }
+            assert_eq!(*mutex.lock(), 16001);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(15)).expect("raw mutex exclusion campaign failed or stalled");
+        println!("PASS: 16000 contended critical sections, try-lock and unwind controls");
+    }
 
     #[test]
     fn test_lock_free_ring_buffer() {
@@ -845,6 +964,22 @@ mod tests {
             #[inline(always)]
             fn is_empty(&self) -> bool { self.inner.lock().is_empty() }
         }
+        // Preserve the previous candidate as an independent same-binary control.
+        struct CrossbeamReference<T>(Option<crossbeam_queue::ArrayQueue<T>>);
+        impl<T> CrossbeamReference<T> {
+            fn new(n: usize) -> Self {
+                let limit = n.next_power_of_two() - 1;
+                Self((limit != 0).then(|| crossbeam_queue::ArrayQueue::new(limit)))
+            }
+            #[inline(always)]
+            fn push(&self, value: T) -> Result<(), T> {
+                match &self.0 { Some(queue) => queue.push(value), None => Err(value) }
+            }
+            #[inline(always)]
+            fn pop(&self) -> Option<T> { self.0.as_ref().and_then(crossbeam_queue::ArrayQueue::pop) }
+            #[inline(always)]
+            fn is_empty(&self) -> bool { self.0.as_ref().is_none_or(|q| q.is_empty()) }
+        }
         macro_rules! run {
             ($queue:expr, $ty:ty, $opaque:expr) => {{
                 let queue = $queue;
@@ -878,12 +1013,12 @@ mod tests {
                 }
             };
         }
-        // Rotate all 16 cells per round to reduce ordering bias. No warm-up,
+        // Rotate all 24 cells per round to reduce ordering bias. No warm-up,
         // no sample deletion, no threshold adjudication from these diagnostics.
         for round in 0..ROUNDS {
-            for offset in 0..16 {
-                let cell = (round + offset) % 16;
-                let mutex = cell & 8 != 0;
+            for offset in 0..24 {
+                let cell = (round + offset) % 24;
+                let backend = cell / 8;
                 let wide = cell & 4 != 0;
                 let arc = cell & 2 != 0;
                 let opaque = cell & 1 != 0;
@@ -904,10 +1039,18 @@ mod tests {
                     13 => case!(MutexReference, usize, false, true),
                     14 => case!(MutexReference, usize, true, false),
                     15 => case!(MutexReference, usize, true, true),
+                    16 => case!(CrossbeamReference, i32, false, false),
+                    17 => case!(CrossbeamReference, i32, false, true),
+                    18 => case!(CrossbeamReference, i32, true, false),
+                    19 => case!(CrossbeamReference, i32, true, true),
+                    20 => case!(CrossbeamReference, usize, false, false),
+                    21 => case!(CrossbeamReference, usize, false, true),
+                    22 => case!(CrossbeamReference, usize, true, false),
+                    23 => case!(CrossbeamReference, usize, true, true),
                     _ => unreachable!(),
                 };
                 println!("PF_FIFO_FACTOR,{},{},{},{},{},{},{}",
-                    if mutex { "mutex" } else { "candidate" },
+                    ["candidate", "mutex", "crossbeam"][backend],
                     if wide { "usize" } else { "i32" },
                     if arc { "arc" } else { "stack" },
                     if opaque { "opaque" } else { "direct" },

@@ -24,3 +24,34 @@ an unbounded proof of linearizability, progress, or performance. Allocation
 layout and memory overhead change with the queue backend; do not infer
 identical memory consumption. This candidate must qualify before replacing
 the existing implementation.
+
+## Follow-up: short-section mutex experiment
+
+The Crossbeam revision 2660ff90e3abab62d4a5818c9134ade0c009f069 passed
+the original threshold on ubuntu-latest and failed on ubuntu-24.04
+(run 46257898681, 1.126338 ms push / 1.017552 ms pop). Reconstructed
+31-round fresh medians for that runner: Crossbeam 1.031130 / 1.014396 ms,
+std mutex 1.350269 / 1.306107 ms, parking_lot 1.407553 / 1.381729 ms.
+All eight Crossbeam factorial median pairs on that runner exceeded 1 ms
+for both operations. Value width, reference opacity and allocation wrapper
+did not explain the failure within these tested configurations.
+
+This follow-up is a separate unqualified implementation on the same draft.
+It isolates a private atomic acquire/release mutex behind the already locked
+parking_lot 0.12.5 re-export of lock_api 0.4.14. Data access and unwinding
+use lock_api's safe RAII guard. The successful CAS is the exclusive
+acquisition; a Release store publishes the critical section. No relaxation
+of FIFO semantics, reserved slot, ownership, test workload or release
+threshold. The deque is allocated at construction and accepted pushes
+do not allocate. No new dependencies or lockfile edits.
+
+The wait path spins, yields and then sleeps, and is deliberately unfair.
+This is neither lock-free nor starvation-free. It changes contention and
+scheduler behavior; single-thread timing alone cannot justify deployment.
+The additional test checks try-lock refusal, unwind release, publication
+and 16,000 contended critical sections. The exact prior Crossbeam backend
+is retained as an independent same-binary factorial control (360 timing
+pairs per runner). Finite tests and the documented unsafe trait argument
+are not a machine-checked Rust memory-model proof. Before integration,
+require the unchanged release gate on both images, existing FIFO histories,
+contention characterization and independent review of the raw mutex.
