@@ -16,7 +16,8 @@
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{hash_map::RandomState, VecDeque};
+use crossbeam_queue::ArrayQueue;
+use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -24,65 +25,61 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bounded mutex-protected FIFO (legacy type name).
+/// Bounded concurrent FIFO using the workspace's pinned Crossbeam queue.
 ///
-/// Preserve the historical power-of-two slot capacity and one reserved slot.
-/// Ownership moves out on pop; unused slots never retain consumed events.
+/// Preserve the historical rounded slot count, reserved slot, and ownership
+/// transfer on acceptance, rejection and consumption. Zero usable slots
+/// are represented explicitly instead of constructing an invalid ArrayQueue.
 pub struct LockFreeRingBuffer<T> {
-    buffer: Mutex<VecDeque<T>>,
+    buffer: Option<ArrayQueue<T>>,
     capacity: usize,
 }
 
 impl<T: Default + Clone> LockFreeRingBuffer<T> {
-    /// Create a ring buffer with power-of-two storage capacity.
     pub fn new(capacity: usize) -> Self {
         let actual_capacity = capacity.next_power_of_two();
+        let usable = actual_capacity - 1;
         Self {
-            buffer: Mutex::new(VecDeque::with_capacity(actual_capacity)),
+            buffer: (usable != 0).then(|| ArrayQueue::new(usable)),
             capacity: actual_capacity,
         }
     }
 
-    /// Report configured buffer capacity, including the reserved slot.
     pub fn slot_capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Enqueue an item, returning ownership unchanged if the queue is full.
     #[inline(always)]
     pub fn push(&self, item: T) -> Result<(), T> {
-        let mut buffer = self.buffer.lock();
-        if buffer.len() >= self.capacity - 1 {
-            return Err(item);
+        match &self.buffer {
+            Some(buffer) => buffer.push(item),
+            None => Err(item),
         }
-        buffer.push_back(item);
-        Ok(())
     }
 
-    /// Remove the oldest item, transferring ownership to the consumer.
     #[inline(always)]
     pub fn pop(&self) -> Option<T> {
-        self.buffer.lock().pop_front()
+        self.buffer.as_ref().and_then(ArrayQueue::pop)
     }
 
-    /// Exact size at the point of lock acquisition.
+    /// Sample the occupied slots; this does not reserve a subsequent operation.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.buffer.lock().len()
+        self.buffer.as_ref().map_or(0, ArrayQueue::len)
     }
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.buffer.lock().is_empty()
+        self.len() == 0
     }
 
     #[inline(always)]
     pub fn is_full(&self) -> bool {
-        self.buffer.lock().len() >= self.capacity - 1
+        self.len() == self.capacity - 1
     }
 }
 
-/// Event ingress using a bounded mutex-protected FIFO.
+/// Event ingress using a bounded concurrent FIFO.
 pub struct EventIngress<T> {
     ring_buffer: Arc<LockFreeRingBuffer<T>>,
     worker_handles: Vec<thread::JoinHandle<()>>,
@@ -540,6 +537,131 @@ mod tests {
         let mut sorted = consumed;
         sorted.sort_unstable();
         assert_eq!(sorted, (0..4000).collect::<Vec<_>>());
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum QueueOp {
+        Push(usize),
+        Pop,
+        Len,
+        Empty,
+        Full,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum QueueResult {
+        Push(Result<(), usize>),
+        Pop(Option<usize>),
+        Len(usize),
+        Bool(bool),
+    }
+
+    #[derive(Clone, Debug)]
+    struct HistoryEntry {
+        start: usize,
+        end: usize,
+        op: QueueOp,
+        result: QueueResult,
+    }
+
+    fn model_step(model: &mut Vec<usize>, limit: usize, op: QueueOp) -> QueueResult {
+        match op {
+            QueueOp::Push(value) if model.len() == limit => QueueResult::Push(Err(value)),
+            QueueOp::Push(value) => {
+                model.push(value);
+                QueueResult::Push(Ok(()))
+            }
+            QueueOp::Pop => QueueResult::Pop(if model.is_empty() {
+                None
+            } else {
+                Some(model.remove(0))
+            }),
+            QueueOp::Len => QueueResult::Len(model.len()),
+            QueueOp::Empty => QueueResult::Bool(model.is_empty()),
+            QueueOp::Full => QueueResult::Bool(model.len() == limit),
+        }
+    }
+
+    // Exhaustive linearization search for a completed bounded history. Only
+    // reorder overlapping operations; completed-before-invoked order is fixed.
+    fn linearizable(history: &[HistoryEntry], limit: usize, used: u16, model: Vec<usize>) -> bool {
+        if used.count_ones() as usize == history.len() {
+            return true;
+        }
+        for (i, entry) in history.iter().enumerate() {
+            let bit = 1u16 << i;
+            if used & bit != 0 || history.iter().enumerate().any(|(j, prev)| {
+                used & (1u16 << j) == 0 && prev.end < entry.start
+            }) {
+                continue;
+            }
+            let mut next = model.clone();
+            if model_step(&mut next, limit, entry.op) == entry.result
+                && linearizable(history, limit, used | bit, next)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn test_mpmc_bounded_histories() {
+        use std::sync::{Barrier, atomic::AtomicUsize};
+
+        // Nonvacuity: a completed successful pop on an initially empty queue
+        // cannot be explained by any sequential ordering.
+        assert!(!linearizable(&[HistoryEntry {
+            start: 0, end: 1, op: QueueOp::Pop, result: QueueResult::Pop(Some(99)),
+        }], 1, 0, Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for seed in 0..128usize {
+                let capacity = [1usize, 2, 4, 8][seed % 4];
+                let queue = LockFreeRingBuffer::new(capacity);
+                let clock = AtomicUsize::new(0);
+                let barrier = Barrier::new(3);
+                let history = thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for actor in 0..3 {
+                        let (queue, clock, barrier) = (&queue, &clock, &barrier);
+                        handles.push(scope.spawn(move || {
+                            barrier.wait();
+                            let mut local = Vec::new();
+                            for step in 0..3 {
+                                let choice = (seed / 4 + actor * 3 + step * 7) % 5;
+                                let op = match choice {
+                                    0 => QueueOp::Push(actor * 3 + step),
+                                    1 => QueueOp::Pop,
+                                    2 => QueueOp::Len,
+                                    3 => QueueOp::Empty,
+                                    _ => QueueOp::Full,
+                                };
+                                let start = clock.fetch_add(1, Ordering::SeqCst);
+                                let result = match op {
+                                    QueueOp::Push(value) => QueueResult::Push(queue.push(value)),
+                                    QueueOp::Pop => QueueResult::Pop(queue.pop()),
+                                    QueueOp::Len => QueueResult::Len(queue.len()),
+                                    QueueOp::Empty => QueueResult::Bool(queue.is_empty()),
+                                    QueueOp::Full => QueueResult::Bool(queue.is_full()),
+                                };
+                                let end = clock.fetch_add(1, Ordering::SeqCst);
+                                local.push(HistoryEntry { start, end, op, result });
+                                thread::yield_now();
+                            }
+                            local
+                        }));
+                    }
+                    handles.into_iter().flat_map(|handle| handle.join().unwrap()).collect::<Vec<_>>()
+                });
+                assert_eq!(history.len(), 9);
+                assert!(linearizable(&history, capacity - 1, 0, Vec::new()),
+                    "seed={seed} capacity={capacity} history={history:?}");
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(15)).expect("bounded history campaign failed or stalled");
+        println!("PASS: 128 completed MPMC histories, including size/full/empty observations");
     }
 
     #[test]

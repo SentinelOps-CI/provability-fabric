@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+name: FIFO bounded history and performance qualification
+on:
+  pull_request:
+    branches: [security/main-rust-consolidation-20261129, main]
+    paths:
+      - 'runtime/sidecar-watcher/src/concurrency.rs'
+      - 'runtime/sidecar-watcher/examples/queue_performance_diagnostic.rs'
+      - '.github/workflows/fifo-history-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record environment
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fifo-history"
+          { git rev-parse HEAD; rustc --version --verbose; uname -a; lscpu; } > "$RUNNER_TEMP/fifo-history/environment.txt"
+      - name: Native FIFO regression and bounded concurrent histories
+        run: |
+          set -euo pipefail
+          cargo test --locked -p sidecar-watcher --lib concurrency::tests -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/fifo-history/native.txt"
+          grep -F 'PASS: 128 completed MPMC histories' "$RUNNER_TEMP/fifo-history/native.txt"
+      - name: Preserve original release thresholds
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p sidecar-watcher --lib test_performance_benchmark -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/fifo-history/release.txt"
+          grep -F '5 passed; 0 failed' "$RUNNER_TEMP/fifo-history/release.txt"
+      - name: Collect paired diagnostics even after failed release gate
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo run --release --locked -p sidecar-watcher --example queue_performance_diagnostic | tee "$RUNNER_TEMP/fifo-history/paired.csv"
+          python3 - <<'PY'
+          import csv, os
+          from pathlib import Path
+          rows = list(csv.DictReader((Path(os.environ["RUNNER_TEMP"]) / "fifo-history/paired.csv").open()))
+          expected = {(name, state, str(i)) for name in ("production", "std_mutex", "parking_lot_reference", "sequential_control", "crossbeam_arrayqueue") for state in ("fresh", "warm") for i in range(31)}
+          observed = [(r["implementation"], r["allocation_state"], r["round"]) for r in rows]
+          assert len(observed) == 310 and set(observed) == expected
+          assert all(int(r["push_ns"]) > 0 and int(r["pop_ns"]) > 0 for r in rows)
+          PY
+          git diff --exit-code -- Cargo.lock
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: fifo-history-${{ matrix.runner }}-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/fifo-history
+          if-no-files-found: error
