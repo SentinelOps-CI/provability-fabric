@@ -153,6 +153,7 @@ impl AbacPolicy {
         {
             anyhow::bail!("Invalid retrieval complexity limits");
         }
+        crate::admission::validate_limits(self)?;
         Ok(())
     }
 

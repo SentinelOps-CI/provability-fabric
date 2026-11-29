@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 mod abac;
+mod admission;
 mod auth;
 mod cache;
 mod receipt;
@@ -35,6 +36,7 @@ mod result_commitment;
 mod storage;
 
 use abac::{AbacPolicy, QueryContext};
+use admission::{Admission, AdmissionError};
 use auth::TokenVerifier;
 use cache::SemanticCache;
 use receipt::{AccessReceipt, ReceiptSigner};
@@ -57,6 +59,7 @@ lazy_static! {
 pub struct AppState {
     storage: Arc<dyn StorageAdapter>,
     abac_policy: Arc<AbacPolicy>,
+    admission: Arc<Admission>,
     token_verifier: Arc<TokenVerifier>,
     receipt_signer: Arc<ReceiptSigner>,
     receipt_cache: Arc<RwLock<HashMap<String, AccessReceipt>>>,
@@ -132,9 +135,11 @@ async fn main() -> Result<()> {
     let receipt_cache = Arc::new(RwLock::new(HashMap::new()));
     let semantic_cache = Arc::new(SemanticCache::new());
 
+    let admission = Arc::new(Admission::new(&abac_policy)?);
     let state = AppState {
         storage,
         abac_policy,
+        admission,
         token_verifier,
         receipt_signer,
         receipt_cache,
@@ -203,7 +208,15 @@ async fn handle_query(
     if state.abac_policy.should_audit(&context) {
         debug!("Audit required for tenant={}", request.tenant);
     }
-    let _rate_limits = state.abac_policy.get_rate_limits(&context);
+    // The verified tenant and subject are already bound to the signed claims.
+    // Keep this permit through cache, storage, signing and receipt submission.
+    // Rate budgets are charged once per admitted operation, including failures.
+    let _admitted = state.admission.try_admit(&state.abac_policy, &context)
+        .map_err(|error| match error {
+            AdmissionError::InvalidIdentity => StatusCode::BAD_REQUEST,
+            AdmissionError::RateLimit | AdmissionError::ConcurrentLimit => StatusCode::TOO_MANY_REQUESTS,
+            AdmissionError::Capacity => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
 
     let query_hash = context.query_hash.clone();
     // Independently updated database classifications require fresh queries.
@@ -452,6 +465,7 @@ mod tests {
         (
             AppState {
                 storage: Arc::new(index),
+                admission: Arc::new(Admission::new(&policy).unwrap()),
                 abac_policy: Arc::new(policy),
                 token_verifier: Arc::new(verifier),
                 receipt_signer: Arc::new(ReceiptSigner::for_test()),

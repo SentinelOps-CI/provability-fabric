@@ -137,13 +137,25 @@ independent receipt provenance, or a production-compatible token issuer.
 Signed tokens remain replayable until expiry; there is no refresh or
 per-token revocation service.
 
-The YAML declares tenant/subject request-rate limits and a concurrent-query
-limit. The current Rust handler retrieves matching rate configurations yet
-does not enforce counters or concurrency admission. These controls are
-**unimplemented**, and a green HTTP smoke does not establish quota or abuse
-resistance. Receipt submission is also best-effort: a ledger failure is
-logged and the query still returns success. A signed local receipt is not
-proof of ledger persistence.
+The candidate now enforces the YAML tenant, tenant-scoped subject and
+tenant-scoped subject+label budgets with a process-local sliding 60-second
+window. All applicable charges commit atomically, after token and ABAC
+verification and before cache or storage. An accepted operation consumes
+its rate budget even if downstream work fails. Rejected concurrency or
+rate admissions consume no budget. The global per-process concurrency
+permit covers handler execution through receipt submission; it releases
+on return, error or cancellation. Rejection uses HTTP 429 for exhausted
+rate/concurrency budgets, HTTP 503 for exhausted bounded accounting state.
+No live accounting entries are evicted to admit another request.
+Configuration rejects duplicate/unknown scopes, zero limits, and excessive
+limits (32 scopes, 32768 charges per minute per scope, 1024 concurrent
+queries); identity keys are bounded to 512 bytes. The shared accounting
+store holds at most 32768 live scope charges. These are per-instance limits,
+not distributed quotas or pre-authentication DoS controls. Counters reset
+on process restart. Native and live HTTP qualification are pending.
+Receipt submission is still best-effort: a ledger failure is logged and
+the query returns success. A signed local receipt is not proof of ledger
+persistence.
 
 
 ## Opt-in PostgreSQL serving mode
