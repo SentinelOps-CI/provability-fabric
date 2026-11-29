@@ -20,4 +20,9 @@ database SELECT must expose only its own receipt.
 The loopback fixture tests neither externally provisioned HTTPS nor a deployed
 issuer. Producer signatures authenticate assertions, not independent proof
 of the retrieval operation. No exactly-once execution or retry/outbox claim.
-The experiment is pending native execution.
+The experiment passed at 9d16f20c9340b374e347216259b82009da26e62c,
+run 46274492653, job 141382567141. Both actual cross-service control
+groups passed: exact persisted bytes, cross-tenant signer and database
+denials, direct RLS, outage withholding, restart persistence, exact replay
+and recovered delivery. These are exact-revision disposable fixture results,
+not deployed trust or TLS certification.
