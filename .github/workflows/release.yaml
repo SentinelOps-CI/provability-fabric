@@ -14,6 +14,8 @@ on:
       - "tests/test_release_preflight.py"
       - "tools/ci/release_evidence_model.py"
       - "tests/test_release_evidence_model.py"
+      - "tools/ci/github_run_evidence.py"
+      - "tests/test_github_run_evidence.py"
       - "core/lean-libs/Runtime/ReleaseEvidence.lean"
       - "docs/security/release-evidence-contract.md"
   workflow_dispatch:
@@ -49,6 +51,39 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_release_preflight.py -v
       - name: Test abstract evidence decision model (synthetic only)
         run: python3 -m unittest discover -s tests -p test_release_evidence_model.py -v
+      - name: Exercise GitHub run evidence verifier negative controls
+        run: python3 -m unittest discover -s tests -p test_github_run_evidence.py -v
+
+  github-metadata-smoke:
+    name: Historical GitHub API metadata smoke (not release qualification)
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retrieve known historical main push and verify required step
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime, timezone
+          import os
+          from tools.ci.github_run_evidence import Policy, retrieve
+          p = Policy(
+              "SentinelOps-CI/provability-fabric", 1028000540, 186961823,
+              ".github/workflows/ci.yml", "main",
+              "5c154b925ff76d5d972d23dc91bc9d4a006d198c", 46253612159, 1,
+              (("CI required checks", ("Verify outcomes",)),),
+          )
+          assert retrieve(p, os.environ["GH_TOKEN"],
+                          now=datetime(2026, 11, 29, 12, tzinfo=timezone.utc)) == (141321545694,)
+          print("Verified historical run/job metadata; no production approval")
+          PY
 
   production-release:
     name: Production release blocked pending trusted evidence integration

@@ -56,3 +56,20 @@ model does not authenticate claims, calculate metrics, retrieve artifacts
 or check external services. Its positive verdict is a synthetic contract
 result only. It is not called by the production containment executable.
 There is no publication or deployment path. Full #485 remains open.
+
+## GitHub Actions evidence adapter (metadata only)
+
+`tools/ci/github_run_evidence.py` retrieves run and attempt-specific job
+metadata through authenticated HTTPS to api.github.com. It requires an
+operator-controlled policy specifying numeric repository/workflow IDs, exact
+workflow path, branch, source SHA, event, run ID, attempt, time window and
+mandatory job/step names. It refuses redirects, malformed responses,
+incomplete job pagination, mismatched identity, stale/incomplete results,
+duplicate required job names and skipped or failed required steps.
+It checks successful workflow metadata, not executed command semantics,
+artifact digests, checkout identity inside jobs, producer independence or
+the truth of security metrics. A passing result is not release approval.
+The adapter is deliberately disconnected from the production containment
+executable. Tests use synthetic API responses; a separate historical API
+smoke verifies retrieval of a known main push record. Its fixed clock is
+a retrospective evidence check, not current release freshness.
