@@ -16,6 +16,8 @@ on:
       - "tests/test_release_evidence_model.py"
       - "tools/ci/github_run_evidence.py"
       - "tests/test_github_run_evidence.py"
+      - "tools/ci/github_artifact_evidence.py"
+      - "tests/test_github_artifact_evidence.py"
       - "core/lean-libs/Runtime/ReleaseEvidence.lean"
       - "docs/security/release-evidence-contract.md"
   workflow_dispatch:
@@ -53,6 +55,8 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_release_evidence_model.py -v
       - name: Exercise GitHub run evidence verifier negative controls
         run: python3 -m unittest discover -s tests -p test_github_run_evidence.py -v
+      - name: Exercise artifact identity, digest and redirect negative controls
+        run: python3 -m unittest discover -s tests -p test_github_artifact_evidence.py -v
 
   github-metadata-smoke:
     name: Historical GitHub API metadata smoke (not release qualification)

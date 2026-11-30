@@ -73,3 +73,7 @@ The adapter is deliberately disconnected from the production containment
 executable. Tests use synthetic API responses; a separate historical API
 smoke verifies retrieval of a known main push record. Its fixed clock is
 a retrospective evidence check, not current release freshness.
+
+## Artifact byte integrity adapter
+
+The independent artifact adapter binds a caller-pinned numeric repository, run and artifact ID, exact name, source branch and SHA, and expected SHA-256 to authenticated artifact metadata. It refuses expired artifacts, missing or malformed digests, incorrect archive lengths, and byte mutations. A separate HTTPS request follows exactly one API-issued signed redirect to a restricted artifact storage origin, omitting the API credential; subsequent redirects are rejected. The archive is streamed with a 64 MiB cap and is never extracted. The expected digest must originate from trusted policy, not the metadata lookup being verified. The adapter does not establish attempt-level provenance (the artifact metadata lacks that field), producer identity, source checkout semantics, signatures, or evidence content validity. It is not wired into production approval. Unit tests exercise synthetic evidence; live native archive retrieval is a separate qualification obligation.
