@@ -35,6 +35,9 @@ jobs:
           npm --version | tee "$d/evidence/npm.txt"
           cp package.json "$d/evidence/package.json"
           cp package-lock.json "$d/evidence/before-lock.json"
+          # The old CRA lock is evidence, not a seed for this independent
+          # migration resolution. Recreate only in this disposable workspace.
+          rm package-lock.json
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
           cmp package.json "$d/evidence/package.json"
           cp package-lock.json "$d/evidence/package-lock.json"
@@ -47,9 +50,7 @@ jobs:
           d="$RUNNER_TEMP/console-resolution"
           cd "$d/work/console"
           npm ci --no-audit --no-fund
-          # Match the existing console image compilation contract. Lint is
-          # not established by this build and is a separate obligation.
-          DISABLE_ESLINT_PLUGIN=true npm run build
+          npm run build
           test -s build/index.html
           cmp package-lock.json "$d/evidence/package-lock.json"
       - name: Build actual locked image and test static HTTP serving
@@ -66,20 +67,28 @@ jobs:
           docker run -d --name console-locked-ci --network console-ci --network-alias api-gateway \
             -p 127.0.0.1:13000:3000 console-locked:local
           python3 - <<'PY'
-          import time
+          import re, time
           from urllib.request import urlopen
           from urllib.error import URLError
           for _ in range(40):
               try:
                   with urlopen("http://127.0.0.1:13000/", timeout=2) as response:
                       assert response.status == 200
-                      assert b"<html" in response.read().lower()
+                      html = response.read()
+                      assert b"<html" in html.lower()
                   break
               except (URLError, TimeoutError):
                   time.sleep(1)
           else:
               raise RuntimeError("console image static HTTP startup failed")
-          print("PASS: actual console image static HTTP response; API not qualified")
+          asset = re.search(rb'<script[^>]+src="(/assets/[^"]+\.js)"', html)
+          if asset is None:
+              raise RuntimeError("missing compiled JavaScript entrypoint")
+          with urlopen("http://127.0.0.1:13000" + asset.group(1).decode("ascii"), timeout=5) as response:
+              assert response.status == 200
+              assert "javascript" in response.headers.get_content_type()
+              assert len(response.read()) > 0
+          print("PASS: actual console image HTML and JavaScript assets; browser execution and API not qualified")
           PY
       - name: Audit complete and production dependency graphs
         if: always()
