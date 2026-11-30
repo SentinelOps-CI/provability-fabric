@@ -2,11 +2,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -69,5 +73,93 @@ func TestAdmissionReviewCorrelatesDenials(t *testing.T) {
 				t.Fatalf("invalid denial: status=%d body=%s", rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestStrictLeanVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		accepted, valid bool
+	}{
+		{"positive", `{"valid":true}`, true, true},
+		{"negative", `{"valid":false,"error":"rejected"}`, true, false},
+		{"missing", `{}`, false, false},
+		{"null", `{"valid":null}`, false, false},
+		{"duplicate", `{"valid":false,"valid":true}`, false, false},
+		{"case alias", `{"valid":true,"Valid":true}`, false, false},
+		{"unknown", `{"valid":true,"other":0}`, false, false},
+		{"trailing", `{"valid":true} {}`, false, false},
+		{"contradiction", `{"valid":true,"error":"failed"}`, false, false},
+		{"wrong type", `{"valid":"true"}`, false, false},
+		{"null error", `{"valid":true,"error":null}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := decodeLeanVerdict([]byte(tc.body))
+			if (err == nil) != tc.accepted || (err == nil && got.Valid != tc.valid) {
+				t.Fatalf("unexpected verdict: accepted=%v valid=%v", err == nil, got.Valid)
+			}
+		})
+	}
+}
+
+func TestBoundedUpstreamExchange(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("redirect destination must never receive the request")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redirect":
+			http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+		case "/oversized":
+			_, _ = w.Write([]byte(strings.Repeat("x", maxUpstreamResponseBytes+1)))
+		case "/cancel":
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+			}
+		default:
+			_, _ = w.Write([]byte(`{"valid":true}`))
+		}
+	}))
+	defer source.Close()
+	for _, path := range []string{"/redirect", "/oversized"} {
+		if _, err := postJSON(context.Background(), source.URL+path, []byte("{}")); err == nil {
+			t.Fatalf("accepted invalid exchange %s", path)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := postJSON(ctx, source.URL+"/cancel", []byte("{}")); err == nil {
+		t.Fatal("canceled exchange accepted")
+	}
+	body, err := postJSON(context.Background(), source.URL+"/ok", []byte("{}"))
+	if err != nil || string(body) != `{"valid":true}` {
+		t.Fatalf("valid exchange failed: %v", err)
+	}
+}
+
+func TestAdmissionDryRunDoesNotPublish(t *testing.T) {
+	verifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"valid":true}`))
+	}))
+	defer verifier.Close()
+	ledger := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("dry run must not publish to ledger")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ledger.Close()
+	t.Setenv("LEANCHECK_URL", verifier.URL)
+	t.Setenv("LEDGER_URL", ledger.URL)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"spec.sig": "fixture-sig", "lean.hash": "fixture-hash"}}}
+	got, err := validatePod(context.Background(), pod, true)
+	if err != nil || got == nil || !got.Allowed {
+		t.Fatalf("positive dry-run verdict failed: %v", err)
+	}
+	pod.Annotations = nil
+	got, err = validatePod(context.Background(), pod, true)
+	if err != nil || got == nil || got.Allowed {
+		t.Fatalf("negative dry-run verdict failed: %v", err)
 	}
 }

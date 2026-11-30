@@ -5,12 +5,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -61,7 +63,87 @@ func init() {
 	_ = admissionv1.AddToScheme(runtimeScheme)
 }
 
-func postToLedger(hash, specSig string, risk float64, reason string) error {
+const (
+	upstreamTimeout = 2 * time.Second
+	maxUpstreamResponseBytes = 64 * 1024
+)
+
+var upstreamClient = &http.Client{
+	Timeout: upstreamTimeout,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// postJSON bounds the full upstream exchange, including the response body,
+// and never forwards proof material to a redirected destination.
+func postJSON(ctx context.Context, url string, payload []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("invalid upstream request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := upstreamClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("upstream transport failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseBytes+1))
+	if err != nil || len(body) > maxUpstreamResponseBytes {
+		return nil, fmt.Errorf("invalid or oversized upstream response")
+	}
+	return body, nil
+}
+
+// decodeLeanVerdict accepts exactly one unambiguous verifier verdict object.
+// Unknown fields, duplicate keys, null values and trailing JSON are invalid.
+func decodeLeanVerdict(body []byte) (LeanCheckResponse, error) {
+	invalid := fmt.Errorf("invalid LeanCheck verdict")
+	var result LeanCheckResponse
+	d := json.NewDecoder(bytes.NewReader(body))
+	start, err := d.Token()
+	if err != nil || start != json.Delim('{') {
+		return result, invalid
+	}
+	seen := make(map[string]bool, 2)
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || seen[name] {
+			return result, invalid
+		}
+		seen[name] = true
+		switch name {
+		case "valid":
+			var valid *bool
+			if err := d.Decode(&valid); err != nil || valid == nil {
+				return result, invalid
+			}
+			result.Valid = *valid
+		case "error":
+			var message *string
+			if err := d.Decode(&message); err != nil || message == nil {
+				return result, invalid
+			}
+			result.Error = *message
+		default:
+			return result, invalid
+		}
+	}
+	end, err := d.Token()
+	if err != nil || end != json.Delim('}') || !seen["valid"] {
+		return result, invalid
+	}
+	if _, err := d.Token(); err != io.EOF || (result.Valid && result.Error != "") {
+		return result, invalid
+	}
+	return result, nil
+}
+
+func postToLedger(ctx context.Context, hash, specSig string, risk float64, reason string) error {
 	ledgerURL := os.Getenv("LEDGER_URL")
 	if ledgerURL == "" {
 		ledgerURL = "http://ledger:4000/graphql"
@@ -93,47 +175,51 @@ func postToLedger(hash, specSig string, risk float64, reason string) error {
 		return fmt.Errorf("failed to marshal ledger request: %w", err)
 	}
 
-	resp, err := http.Post(ledgerURL, "application/json", bytes.NewBuffer(reqBytes))
+	body, err := postJSON(ctx, ledgerURL, reqBytes)
 	if err != nil {
-		return fmt.Errorf("failed to post to ledger: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("ledger returned status %d: %s", resp.StatusCode, string(body))
+		return err
 	}
 
 	var result struct {
 		Data struct {
-			Publish LedgerResponse `json:"publish"`
+			Publish *LedgerResponse `json:"publish"`
 		} `json:"data"`
 		Errors []struct {
 			Message string `json:"message"`
 		} `json:"errors,omitempty"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.Unmarshal(body, &result); err != nil {
 		return fmt.Errorf("failed to decode ledger response: %w", err)
 	}
 
 	if len(result.Errors) > 0 {
-		return fmt.Errorf("ledger GraphQL errors: %v", result.Errors)
+		return fmt.Errorf("ledger returned GraphQL errors")
 	}
 
+	published := result.Data.Publish
+	if published == nil || published.Hash != hash || published.SpecSig != specSig || published.RiskScore != risk || published.Reason != reason {
+		return fmt.Errorf("ledger returned inconsistent publish result")
+	}
 	return nil
 }
 
-func validatePod(pod *corev1.Pod) (*AdmissionResponse, error) {
+func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionResponse, error) {
 	// Extract spec.sig and lean.hash from annotations
 	specSig := pod.Annotations["spec.sig"]
 	leanHash := pod.Annotations["lean.hash"]
+	// Dry-run admission must not publish external state.
+	publish := func(risk float64, reason string) {
+		if !dryRun {
+			if err := postToLedger(ctx, leanHash, specSig, risk, reason); err != nil {
+				fmt.Println("Warning: failed to post to ledger")
+			}
+		}
+	}
 
 	if specSig == "" || leanHash == "" {
 		// Post to ledger with risk 1.0 and reason "missing_annotations"
-		if err := postToLedger(leanHash, specSig, 1.0, "missing_annotations"); err != nil {
-			fmt.Printf("Warning: failed to post to ledger: %v\n", err)
-		}
+		publish(1.0, "missing_annotations")
 
 		return &AdmissionResponse{
 			Allowed: false,
@@ -157,9 +243,7 @@ func validatePod(pod *corev1.Pod) (*AdmissionResponse, error) {
 	reqBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		// Post to ledger with risk 1.0 and reason "failed_leancheck"
-		if err := postToLedger(leanHash, specSig, 1.0, "failed_leancheck"); err != nil {
-			fmt.Printf("Warning: failed to post to ledger: %v\n", err)
-		}
+		publish(1.0, "failed_leancheck")
 
 		return &AdmissionResponse{
 			Allowed: false,
@@ -169,61 +253,31 @@ func validatePod(pod *corev1.Pod) (*AdmissionResponse, error) {
 		}, nil
 	}
 
-	resp, err := http.Post(leanCheckURL, "application/json", bytes.NewBuffer(reqBytes))
+	body, err := postJSON(ctx, leanCheckURL, reqBytes)
 	if err != nil {
-		// Post to ledger with risk 1.0 and reason "failed_leancheck"
-		if err := postToLedger(leanHash, specSig, 1.0, "failed_leancheck"); err != nil {
-			fmt.Printf("Warning: failed to post to ledger: %v\n", err)
-		}
-
+		publish(1.0, "failed_leancheck")
 		return &AdmissionResponse{
 			Allowed: false,
-			Result: &metav1.Status{
-				Message: fmt.Sprintf("Failed to call LeanCheck: %v", err),
-			},
+			Result: &metav1.Status{Message: "LeanCheck transport failed"},
 		}, nil
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		// Post to ledger with risk 1.0 and reason "failed_leancheck"
-		if err := postToLedger(leanHash, specSig, 1.0, "failed_leancheck"); err != nil {
-			fmt.Printf("Warning: failed to post to ledger: %v\n", err)
-		}
-
+	leanResp, err := decodeLeanVerdict(body)
+	if err != nil {
+		publish(1.0, "failed_leancheck")
 		return &AdmissionResponse{
 			Allowed: false,
-			Result: &metav1.Status{
-				Message: fmt.Sprintf("LeanCheck returned status: %d", resp.StatusCode),
-			},
-		}, nil
-	}
-
-	var leanResp LeanCheckResponse
-	if err := json.NewDecoder(resp.Body).Decode(&leanResp); err != nil {
-		// Post to ledger with risk 1.0 and reason "failed_leancheck"
-		if err := postToLedger(leanHash, specSig, 1.0, "failed_leancheck"); err != nil {
-			fmt.Printf("Warning: failed to post to ledger: %v\n", err)
-		}
-
-		return &AdmissionResponse{
-			Allowed: false,
-			Result: &metav1.Status{
-				Message: fmt.Sprintf("Failed to decode LeanCheck response: %v", err),
-			},
+			Result: &metav1.Status{Message: "Invalid LeanCheck verdict"},
 		}, nil
 	}
 
 	if !leanResp.Valid {
 		// Post to ledger with risk 1.0 and reason "failed_leancheck"
-		if err := postToLedger(leanHash, specSig, 1.0, "failed_leancheck"); err != nil {
-			fmt.Printf("Warning: failed to post to ledger: %v\n", err)
-		}
+		publish(1.0, "failed_leancheck")
 
 		return &AdmissionResponse{
 			Allowed: false,
 			Result: &metav1.Status{
-				Message: fmt.Sprintf("LeanCheck validation failed: %s", leanResp.Error),
+				Message: "LeanCheck validation failed",
 			},
 		}, nil
 	}
@@ -238,9 +292,7 @@ func validatePod(pod *corev1.Pod) (*AdmissionResponse, error) {
 		// Check for revoked signatures
 		if len(specSig) > 8 && specSig[:8] == "revoked:" {
 			// Post to ledger with risk 1.0 and reason "revoked_sig"
-			if err := postToLedger(leanHash, specSig, 1.0, "revoked_sig"); err != nil {
-				fmt.Printf("Warning: failed to post to ledger: %v\n", err)
-			}
+			publish(1.0, "revoked_sig")
 
 			return &AdmissionResponse{
 				Allowed: false,
@@ -252,9 +304,7 @@ func validatePod(pod *corev1.Pod) (*AdmissionResponse, error) {
 	}
 
 	// Post to ledger with risk 0.0 and empty reason for successful validation
-	if err := postToLedger(leanHash, specSig, 0.0, ""); err != nil {
-		fmt.Printf("Warning: failed to post to ledger: %v\n", err)
-	}
+	publish(0.0, "")
 
 	// Inject sidecar watcher container with security hardening
 	sidecarContainer := corev1.Container{
@@ -406,7 +456,7 @@ func handleAdmissionReview(w http.ResponseWriter, r *http.Request) {
 			(pod.APIVersion != "" && pod.APIVersion != "v1") {
 			response = denied("Invalid pod object")
 		} else {
-			response, err = validatePod(&pod)
+			response, err = validatePod(r.Context(), &pod, req.DryRun != nil && *req.DryRun)
 			if err != nil || response == nil {
 				response = denied("Pod validation failed")
 			}
@@ -453,7 +503,14 @@ func main() {
 	})
 
 	fmt.Printf("Starting admission controller on port %s\n", port)
-	if err := http.ListenAndServeTLS(":"+port, certFile, keyFile, nil); err != nil {
+	server := &http.Server{
+		Addr: ":" + port,
+		ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout: 5 * time.Second,
+		WriteTimeout: 8 * time.Second,
+		IdleTimeout: 30 * time.Second,
+	}
+	if err := server.ListenAndServeTLS(certFile, keyFile); err != nil {
 		panic(err)
 	}
 }
