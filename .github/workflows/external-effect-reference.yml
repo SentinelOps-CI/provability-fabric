@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Separate-process effect commitment (reference only)
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'runtime/mediation/**'
+      - 'tests/test_external_effect.py'
+      - '.github/workflows/external-effect-reference.yml'
+permissions:
+  contents: read
+jobs:
+  external-effect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify separate process effects and recovery
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          python3 -m unittest discover -s tests -p 'test_external_effect.py' -v
