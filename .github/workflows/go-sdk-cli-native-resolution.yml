@@ -5,8 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/go-sdk-cli-native-resolution.yml'
-      - 'core/sdk/go/go.mod'
-      - 'core/sdk/go/go.sum'
+      - 'core/sdk/go/**'
       - 'core/cli/pf/go.mod'
       - 'core/cli/pf/go.sum'
 permissions:

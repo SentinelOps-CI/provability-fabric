@@ -1,0 +1,7 @@
+# Go SDK trace verification boundary
+
+When VerifyTrace is enabled, the Gin middleware rejects missing verifier configuration, unreadable or oversized requests, malformed JSON, missing/nonobject trace, duplicate object keys (including Unicode simple-fold equivalents), excessive nesting, unknown typed trace fields, upstream errors, nil verdicts and explicit denials before downstream handlers execute. Requests are bounded to 1 MiB and JSON nesting to 64 levels. The original request bytes are restored after a valid verdict. Disabled verification preserves the pre-existing pass-through mode.
+
+The SDK client remains the trusted verifier. The middleware does not authenticate the client, independently establish trace truth, bind arbitrary envelope payload fields to the trace, or certify a downstream parser's semantics. The strict parser rejects case-distinct metadata keys and previously ignored unknown trace fields; this is an intentional compatibility change requiring caller review. Circuit breaker synchronization and retry semantics are separate unresolved SDK concerns. Tests use actual Gin HTTP routing and a controlled verifier, not a deployed Policy Kernel.
+
+This work was triggered by the zero-test SDK finding in #490. The release changes the SDK minimum Go version to 1.25.0 due to the requested native dependency resolution. Native qualification and consumer migration are required before integration.

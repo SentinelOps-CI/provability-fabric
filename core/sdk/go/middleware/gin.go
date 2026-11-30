@@ -5,10 +5,13 @@ package middleware
 
 import (
 	"context"
+	"bytes"
 	"encoding/json"
+	"io"
 	"fmt"
 	"net/http"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	sdk "github.com/provability-fabric/core/sdk/go"
@@ -41,43 +44,134 @@ func PFMiddleware(options PFMiddlewareOptions) gin.HandlerFunc {
 			c.Header("PF-Sig-Request-ID", requestID)
 		}
 
-		// Verify trace if requested
-		if options.VerifyTrace && options.SDK != nil {
-			var traceData map[string]interface{}
-			if err := c.ShouldBindJSON(&traceData); err == nil {
-				if trace, ok := traceData["trace"]; ok {
-					// Convert to Trace struct and verify
-					traceBytes, _ := json.Marshal(trace)
-					var traceObj sdk.Trace
-					if err := json.Unmarshal(traceBytes, &traceObj); err == nil {
-						ctx, cancel := context.WithTimeout(c.Request.Context(), options.Timeout)
-						defer cancel()
-
-						result, err := options.SDK.VerifyTrace(ctx, &traceObj)
-						if err != nil {
-							c.JSON(http.StatusBadRequest, gin.H{
-								"error":   "Trace verification failed",
-								"details": err.Error(),
-							})
-							c.Abort()
-							return
-						}
-
-						if !result.Valid {
-							c.JSON(http.StatusBadRequest, gin.H{
-								"error":   "Invalid trace",
-								"details": "Trace validation failed",
-							})
-							c.Abort()
-							return
-						}
-					}
-				}
+		// Verification is mandatory when enabled, including configuration and
+		// parse failures. Forward the original bytes only after a valid verdict.
+		if options.VerifyTrace {
+			if options.SDK == nil {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "Trace verifier unavailable"})
+				return
 			}
+			if c.Request.Body == nil {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Trace required"})
+				return
+			}
+			body := http.MaxBytesReader(c.Writer, c.Request.Body, maxTraceRequestBytes)
+			raw, err := io.ReadAll(body)
+			_ = body.Close()
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Invalid or oversized trace request"})
+				return
+			}
+			trace, err := parseTraceRequest(raw)
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Invalid trace request"})
+				return
+			}
+			ctx, cancel := context.WithTimeout(c.Request.Context(), options.Timeout)
+			result, err := options.SDK.VerifyTrace(ctx, trace)
+			cancel()
+			if err != nil || result == nil || !result.Valid {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Trace verification failed"})
+				return
+			}
+			c.Request.Body = io.NopCloser(bytes.NewReader(raw))
 		}
 
 		c.Next()
 	}
+}
+
+// Bound work and memory before decoding an untrusted trace envelope.
+const maxTraceRequestBytes = 1 << 20
+const maxTraceJSONDepth = 64
+
+// foldJSONKey uses the same Unicode simple-fold equivalence relation as
+// encoding/json's case-insensitive struct matching. Reject ambiguous names
+// conservatively, including case variants in user metadata.
+func foldJSONKey(key string) string {
+	runes := []rune(key)
+	for i, r := range runes {
+		min := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			if next < min {
+				min = next
+			}
+		}
+		runes[i] = min
+	}
+	return string(runes)
+}
+
+// checkJSONValue consumes one value while rejecting duplicate object keys at
+// every level, including escaped aliases, and bounding nesting depth.
+func checkJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxTraceJSONDepth {
+		return fmt.Errorf("trace JSON nesting limit")
+	}
+	token, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch token {
+	case json.Delim('{'):
+		seen := make(map[string]struct{})
+		for dec.More() {
+			token, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := token.(string)
+			if !ok {
+				return fmt.Errorf("invalid JSON key")
+			}
+			key = foldJSONKey(key)
+			if _, exists := seen[key]; exists {
+				return fmt.Errorf("duplicate JSON key")
+			}
+			seen[key] = struct{}{}
+			if err := checkJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	case json.Delim('['):
+		for dec.More() {
+			if err := checkJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	default:
+		return nil
+	}
+}
+
+func parseTraceRequest(raw []byte) (*sdk.Trace, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := checkJSONValue(dec, 0); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("trailing or invalid JSON")
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, err
+	}
+	traceRaw := bytes.TrimSpace(envelope["trace"])
+	if len(traceRaw) == 0 || traceRaw[0] != '{' {
+		return nil, fmt.Errorf("trace object required")
+	}
+	var trace sdk.Trace
+	traceDecoder := json.NewDecoder(bytes.NewReader(traceRaw))
+	traceDecoder.DisallowUnknownFields()
+	if err := traceDecoder.Decode(&trace); err != nil {
+		return nil, err
+	}
+	return &trace, nil
 }
 
 // CircuitBreakerMiddleware provides circuit breaker functionality
