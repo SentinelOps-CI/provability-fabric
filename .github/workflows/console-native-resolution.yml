@@ -135,7 +135,7 @@ jobs:
                   assert url.scheme == "https" and url.hostname == "registry.npmjs.org"
                   assert not (url.username or url.password or url.query or url.fragment)
           print("PF_CONSOLE_LOCK_SHA256", hashlib.sha256(raw).hexdigest())
-          print("PF_CONSOLE_LOCK_GIT_SHA1", hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\\0" + raw).hexdigest())
+          print("PF_CONSOLE_LOCK_GIT_SHA1", hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest())
           encoded = base64.b64encode(raw).decode("ascii")
           for i in range(0, len(encoded), 1024):
               print(f"PF_CONSOLE_LOCK_CHUNK {i//1024:06d} {encoded[i:i+1024]}")
