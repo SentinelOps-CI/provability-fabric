@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Container base registry identity inventory
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - '**/Dockerfile'
+      - 'scripts/ci/container_base_inventory.py'
+      - 'tests/test_container_base_inventory.py'
+      - '.github/workflows/container-base-inventory.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  registry-identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Exercise inventory and integrity negative controls
+        run: python3 -m unittest discover -s tests -p 'test_container_base_inventory.py' -v
+      - name: Resolve and verify every external registry manifest
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          docker buildx version
+          python3 scripts/ci/container_base_inventory.py --output "$RUNNER_TEMP/container-base-inventory"
+      - name: Retain registry manifest bytes and inventory
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-base-inventory-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/container-base-inventory/
+          if-no-files-found: error
