@@ -95,9 +95,10 @@ impl BrokerIntegration {
             .await
             .context("Failed to submit plan to kernel")?;
 
+        if !response.status().is_success() {
+            return Err(anyhow::anyhow!("Kernel approval request returned non-success status"));
+        }
         let decision: KernelDecision = response
-            .error_for_status()
-            .context("Kernel approval request returned non-success status")?
             .json()
             .await
             .context("Failed to parse kernel decision")?;

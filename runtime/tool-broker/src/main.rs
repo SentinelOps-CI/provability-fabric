@@ -218,9 +218,10 @@ impl ToolBroker {
         let latency = start_time.elapsed();
         histogram!("http_request_duration_seconds", latency.as_secs_f64());
 
+        if !response.status().is_success() {
+            return Err(anyhow::anyhow!("Kernel approval request returned non-success status"));
+        }
         let decision: KernelDecision = response
-            .error_for_status()
-            .context("Kernel approval request returned non-success status")?
             .json()
             .await
             .context("Failed to parse kernel decision")?;
