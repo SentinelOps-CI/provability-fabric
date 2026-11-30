@@ -5,12 +5,14 @@ on:
   pull_request:
     paths:
       - "runtime/admission-controller/**"
+      - "charts/pf-enforce/**"
       - ".github/workflows/admission-controller-build.yml"
       - "scripts/ci/qualify_admission_api.py"
   push:
     branches: [main]
     paths:
       - "runtime/admission-controller/**"
+      - "charts/pf-enforce/**"
       - ".github/workflows/admission-controller-build.yml"
       - "scripts/ci/qualify_admission_api.py"
 
@@ -139,6 +141,58 @@ jobs:
             -addext 'subjectAltName=DNS:admission-fixture.pf-admission-control.svc' \
             -addext 'extendedKeyUsage=serverAuth' -keyout "$d/tls.key" -out "$d/tls.crt"
           python3 scripts/ci/qualify_admission_api.py "$d/tls.crt" "$d/tls.key"
+      - name: Render and server-validate both deployment charts
+        run: |
+          set -euo pipefail
+          helm version --short
+          d="$RUNNER_TEMP/admission-api-fixture"
+          image="fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          controller="fixture.invalid/controller@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          ca="$(base64 -w0 "$d/tls.crt")"
+          kubectl create namespace pf-chart-fixture
+          for chart in charts/pf-enforce runtime/admission-controller/deploy/admission; do
+            if helm template pf-chart "$chart" > "$d/unconfigured.yaml" 2> "$d/unconfigured.err"; then
+              echo 'unconfigured chart unexpectedly rendered' >&2
+              exit 1
+            fi
+            grep -E 'required|immutable' "$d/unconfigured.err"
+          done
+          helm template pf-chart charts/pf-enforce --namespace pf-chart-fixture \
+            --set-string image.admissionController.reference="$controller" \
+            --set-string image.sidecarWatcher.reference="$image" \
+            --set-string admission.tls.secretName=external-fixture \
+            --set-string admission.leancheckURL=https://fixture.invalid/check \
+            --set-string admission.ledgerURL=https://fixture.invalid/ledger \
+            --set-string caBundle="$ca" > "$d/enforcement.yaml"
+          kubectl -n pf-chart-fixture apply --dry-run=server -f "$d/enforcement.yaml"
+          helm template pf-chart runtime/admission-controller/deploy/admission --namespace pf-chart-fixture \
+            --set-string image.reference="$controller" --set-string sidecarImage="$image" \
+            --set-string tlsSecretName=external-fixture --set-string leancheck.url=https://fixture.invalid/check \
+            --set-string ledger.url=https://fixture.invalid/ledger > "$d/standalone.yaml"
+          kubectl -n pf-chart-fixture apply --dry-run=server -f "$d/standalone.yaml"
+          if grep -E '^kind: (Secret|ClusterRole|ClusterRoleBinding)
+      - name: Delete disposable cluster
+        if: always()
+        run: |
+          if test -x "$RUNNER_TEMP/bin/kind"; then
+            "$RUNNER_TEMP/bin/kind" delete cluster --name pf-admission-ci
+          fi
+ "$d/enforcement.yaml" "$d/standalone.yaml"; then
+            echo 'unexpected generated credentials or cluster-wide RBAC' >&2
+            exit 1
+          fi
+          if helm template pf-chart charts/pf-enforce --namespace pf-chart-fixture \
+            --set-string image.admissionController.reference=fixture.invalid/controller:latest \
+            --set-string image.sidecarWatcher.reference="$image" \
+            --set-string admission.tls.secretName=external-fixture \
+            --set-string admission.leancheckURL=https://fixture.invalid/check \
+            --set-string admission.ledgerURL=https://fixture.invalid/ledger \
+            --set-string caBundle="$ca" > "$d/mutable.yaml" 2> "$d/mutable.err"; then
+            echo 'mutable controller image unexpectedly accepted' >&2
+            exit 1
+          fi
+          grep -F 'immutable sha256 digest' "$d/mutable.err"
+          echo 'PASS: both charts refuse missing trust inputs; configured manifests accepted by API server; no generated secret or cluster-wide RBAC'
       - name: Delete disposable cluster
         if: always()
         run: |

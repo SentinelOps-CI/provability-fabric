@@ -142,7 +142,18 @@ def main():
     assert counts["ledger_calls"] == 0, counts
     for name in ("positive","existing","default-account"):
         assert counts["checks"].get(name,0) >= 3, f"no observed reinvocation plus final validation for {name}: {counts}"
-    print("PASS: real API-server patch application, observed reinvocation, conflicts, proof refusal and dry-run ledger isolation", counts)
+    print("PASS: real API-server patch application, observed reinvocation, final validation, conflicts, proof refusal and dry-run ledger isolation", counts)
+    # Leave final validation active but remove mutation. A valid verifier
+    # verdict alone must not admit a pod that has no required watcher.
+    kubectl("delete","mutatingwebhookconfiguration","pf-admission-fixture")
+    for _ in range(30):
+        probe = kubectl("create","--dry-run=server","-f","-",obj=pod("unmutated",hash_value="unmutated"),expect=False)
+        if probe.returncode and "Required sidecar mutation is absent" in probe.stderr:
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("final validator did not independently deny missing watcher")
+    print("PASS: final validator denies an unmutated pod independently")
 
 
 if __name__ == "__main__":
