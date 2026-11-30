@@ -16,11 +16,12 @@ the source tree contained no console test files, and a typecheck is not a
 substitute for frontend behavioral tests. ESLint retains the existing
 shared policy locally, but lint correctness is not claimed by this campaign.
 
-This first migration resolution intentionally generates a new lock in a
-disposable CI workspace while retaining the old lock as evidence. The
-checked-in lock is still the old CRA graph and must be replaced with the
-native result before integration. Do not merge until both audits pass,
-the recovered lock is checked in, all installation fallbacks are removed,
-and the exact committed revision passes qualification. Static HTML and
+Native migration run 46421721448 completed both audits with zero findings,
+compiled the console, and served HTML and JavaScript assets. The generated
+lock is now committed with SHA-256 `4916e68d4ac659b725704502f506d224449a893a8a7a5110078290b84da39b88` and Git blob `8bf1221b257e088c725c9dfbd196aca814965745`.
+The strict gate checks the committed bytes, stable native resolution, locked
+installation, builder lock identity and complete/production audits. Central
+CI also uses strict npm ci. Final exact-commit qualification remains pending.
+Future lock updates must reconcile the pinned digest. Static HTML and
 JavaScript asset retrieval do not establish browser behavior or API
 compatibility; those need a separate integration test.
