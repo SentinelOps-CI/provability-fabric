@@ -367,6 +367,14 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 				Name:      "pf-sidecar-var-log",
 				MountPath: "/var/log",
 			},
+			{
+				// Occupy the standard token mount path before the built-in
+				// ServiceAccount admission plugin is reinvoked. Do not
+				// inherit workload API credentials into the watcher.
+				Name:      "pf-sidecar-no-token",
+				MountPath: "/var/run/secrets/kubernetes.io/serviceaccount",
+				ReadOnly:  true,
+			},
 		},
 	}
 
@@ -401,8 +409,16 @@ func buildSidecarPatch(pod *corev1.Pod, expected corev1.Container) ([]patchOpera
 	volumes := []corev1.Volume{
 		{Name: "pf-sidecar-tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
 		{Name: "pf-sidecar-var-log", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
+		{Name: "pf-sidecar-no-token", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
 	}
-	reserved := func(name string) bool { return name == volumes[0].Name || name == volumes[1].Name }
+	reserved := func(name string) bool {
+		for _, volume := range volumes {
+			if volume.Name == name {
+				return true
+			}
+		}
+		return false
+	}
 	usesReserved := func(mounts []corev1.VolumeMount, devices []corev1.VolumeDevice) bool {
 		for _, mount := range mounts {
 			if reserved(mount.Name) { return true }

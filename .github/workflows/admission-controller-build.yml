@@ -6,11 +6,13 @@ on:
     paths:
       - "runtime/admission-controller/**"
       - ".github/workflows/admission-controller-build.yml"
+      - "scripts/ci/qualify_admission_api.py"
   push:
     branches: [main]
     paths:
       - "runtime/admission-controller/**"
       - ".github/workflows/admission-controller-build.yml"
+      - "scripts/ci/qualify_admission_api.py"
 
 permissions:
   contents: read
@@ -86,3 +88,60 @@ jobs:
           done
           test "$(cat "$fixture/health")" = ok
           echo 'PASS: missing credentials refused; independently provisioned TLS accepted'
+
+  admission-api-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: runtime/admission-controller/go.mod
+          cache-dependency-path: runtime/admission-controller/go.sum
+      - name: Build disposable fixture and actual webhook
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          printf 'KUBECONFIG=%s/pf-admission-kubeconfig\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/admission-api-fixture" "$RUNNER_TEMP/bin"
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/admission-api-fixture/fixture" runtime/admission-controller/testdata/kube-fixture/main.go
+          docker build --pull -t admission-controller-ci:local runtime/admission-controller
+          printf 'FROM admission-controller-ci:local\nCOPY fixture /fixture\nENTRYPOINT ["/fixture"]\n' > "$RUNNER_TEMP/admission-api-fixture/Dockerfile"
+          docker build -t admission-fixture-ci:local "$RUNNER_TEMP/admission-api-fixture"
+          GOBIN="$RUNNER_TEMP/bin" go install sigs.k8s.io/kind@v0.30.0
+          "$RUNNER_TEMP/bin/kind" version
+          # Match the observed kind v0.30.0 server minor, not the runner's
+          # preinstalled kubectl (previously three minors ahead).
+          cd "$RUNNER_TEMP/bin"
+          curl --fail --silent --show-error --location --max-time 90 -o kubectl https://dl.k8s.io/release/v1.34.0/bin/linux/amd64/kubectl
+          curl --fail --silent --show-error --location --max-time 30 -o kubectl.sha256 https://dl.k8s.io/release/v1.34.0/bin/linux/amd64/kubectl.sha256
+          printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum --check
+          chmod 0755 kubectl
+          "$RUNNER_TEMP/bin/kubectl" version --client
+          printf '%s\n' "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Create isolated API server and load exact local images
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/bin/kind" create cluster --name pf-admission-ci --wait 120s
+          kubectl version
+          "$RUNNER_TEMP/bin/kind" load docker-image --name pf-admission-ci admission-controller-ci:local admission-fixture-ci:local
+      - name: Verify real admission, patch and reinvocation boundaries
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$RUNNER_TEMP/admission-api-fixture"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=admission-fixture.pf-admission-control.svc' \
+            -addext 'subjectAltName=DNS:admission-fixture.pf-admission-control.svc' \
+            -addext 'extendedKeyUsage=serverAuth' -keyout "$d/tls.key" -out "$d/tls.crt"
+          python3 scripts/ci/qualify_admission_api.py "$d/tls.crt" "$d/tls.key"
+      - name: Delete disposable cluster
+        if: always()
+        run: |
+          if test -x "$RUNNER_TEMP/bin/kind"; then
+            "$RUNNER_TEMP/bin/kind" delete cluster --name pf-admission-ci
+          fi

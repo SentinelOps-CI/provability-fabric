@@ -232,6 +232,7 @@ jobs:
       - changes
       - protobuf-lint
       - ci-honesty
+      - source-format-regression
       - prepare
       - ci-lean
       - ci-rust
@@ -249,6 +250,10 @@ jobs:
           fi
           if [ "${{ needs.ci-honesty.result }}" != "success" ]; then
             echo "ci-honesty did not succeed: ${{ needs.ci-honesty.result }}"
+            exit 1
+          fi
+          if [ "${{ needs.source-format-regression.result }}" != "success" ]; then
+            echo "source-format-regression did not succeed: ${{ needs.source-format-regression.result }}"
             exit 1
           fi
           # Docs/figs-only: heavy jobs skipped intentionally (push and PR).
