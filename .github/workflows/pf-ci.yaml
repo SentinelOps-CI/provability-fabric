@@ -530,7 +530,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: trust-fire-report-${{ github.run_id }}
+          name: trust-fire-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: trust-fire-report.json
           retention-days: 30
           if-no-files-found: error
@@ -555,7 +555,7 @@ jobs:
       - name: Download trust-fire artifact
         uses: actions/download-artifact@v4
         with:
-          name: trust-fire-report-${{ github.run_id }}
+          name: trust-fire-report-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Independently verify full TRUST-FIRE phase coverage and provenance
         env:
