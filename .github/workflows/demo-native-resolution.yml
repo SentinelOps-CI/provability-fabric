@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Demo native locked dependency qualification
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'demos/verifiable-mcp-fraud/**'
+      - 'core/sdk/typescript/**'
+      - '.github/workflows/demo-native-resolution.yml'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify recovered native lock and resolution stability
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          d="$RUNNER_TEMP/demo-resolution"
+          mkdir -p "$d/work" "$d/evidence"
+          node --version | tee "$d/evidence/node.txt"
+          npm --version | tee "$d/evidence/npm.txt"
+          git archive HEAD core/sdk/typescript demos/verifiable-mcp-fraud .dockerignore | tar -x -C "$d/work"
+          cd "$d/work/demos/verifiable-mcp-fraud"
+          cp package.json "$d/evidence/before-package.json"
+          cp package-lock.json "$d/evidence/before-lock.json"
+          cp package-lock.json "$d/evidence/package-lock.json"
+          (cd "$d/evidence" && sha256sum package-lock.json | tee SHA256SUMS)
+          printf '%s  package-lock.json\n' 'ddabcfd0cee87e1ffef1960c3cfc5d21b486b5520693e0b7f5208f414c243489' > "$d/evidence/expected.sha256"
+          (cd "$d/evidence" && sha256sum -c expected.sha256)
+          # Verify the checked-in resolution is stable under the same native tool.
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          cmp package.json "$d/evidence/before-package.json"
+          cmp package-lock.json "$d/evidence/package-lock.json"
+      - name: Check requested version floors and exact local SDK identity
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/demo-resolution/work/demos/verifiable-mcp-fraud"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+          const sdk = JSON.parse(readFileSync('../../core/sdk/typescript/package.json', 'utf8'));
+          const packages = lock.packages;
+          const floors = {
+            'js-yaml': '4.3.2', browserslist: '4.29.6', '@babel/core': '7.29.13',
+            'brace-expansion': '5.1.0', handlebars: '4.7.10', zod: '4.6.7',
+            'ip-address': '10.7.6', hono: '4.13.21', 'body-parser': '2.4.0',
+            qs: '6.17.1', '@hono/node-server': '2.1.11', 'fast-uri': '3.1.9',
+            'follow-redirects': '1.16.3',
+          };
+          const parse = s => { assert.match(s, /^\d+\.\d+\.\d+$/); return s.split('.').map(Number); };
+          const atLeast = (a, b) => {
+            for (let i = 0; i < 3; i++) { if (a[i] !== b[i]) return a[i] > b[i]; }
+            return true;
+          };
+          for (const [name, floor] of Object.entries(floors)) {
+            const target = parse(floor);
+            const entries = Object.entries(packages).filter(([key]) => key.endsWith('node_modules/' + name));
+            // Prior major lines of these two packages have separate parents and
+            // remain subject to the independent advisory audit below.
+            const scoped = entries.filter(([, v]) => !['js-yaml', 'brace-expansion'].includes(name) ||
+              parse(v.version)[0] >= target[0]);
+            assert.ok(scoped.length, 'requested line absent: ' + name);
+            for (const [key, v] of scoped) {
+              assert.ok(atLeast(parse(v.version), target), key + ' below ' + floor + ': ' + v.version);
+              console.log(key, v.version);
+            }
+          }
+          assert.deepEqual(packages['node_modules/@provability-fabric/core-sdk-typescript'],
+                           {resolved: '../../core/sdk/typescript', link: true});
+          const local = packages['../../core/sdk/typescript'];
+          assert.equal(local.name, sdk.name);
+          assert.equal(local.version, sdk.version);
+          assert.deepEqual(local.dependencies ?? {}, sdk.dependencies ?? {});
+          assert.deepEqual(local.devDependencies ?? {}, sdk.devDependencies ?? {});
+          console.log('PASS: requested lockfile version floors and local SDK metadata');
+          JS
+      - name: Locked installation, build, lint and real MCP stdio
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/demo-resolution"
+          cd "$d/work/core/sdk/typescript"
+          cp package-lock.json "$d/evidence/sdk-lock.json"
+          npm ci --no-audit --no-fund
+          npm run build
+          cmp package-lock.json "$d/evidence/sdk-lock.json"
+          cd "$d/work/demos/verifiable-mcp-fraud"
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run lint
+          timeout 90s node --test tests/mcp-stdio.test.mjs | tee "$d/evidence/stdio.txt"
+          grep -Eq '^# pass [1-9][0-9]*$' "$d/evidence/stdio.txt"
+          cmp package-lock.json "$d/evidence/package-lock.json"
+      - name: Locked production image and actual HTTP smoke
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/demo-resolution"
+          cd "$d/work"
+          docker build --pull --file demos/verifiable-mcp-fraud/Dockerfile --tag demo-locked:local .
+          docker image inspect --format '{{.Id}}' demo-locked:local | tee "$d/evidence/image-id.txt"
+          docker run --detach --name demo-locked-ci --publish 127.0.0.1:13001:3001 \
+            --env MCP_ENABLE_STDIO=false demo-locked:local
+          python3 - <<'PY'
+          import json, time
+          from urllib.request import urlopen
+          from urllib.error import URLError
+          for _ in range(40):
+              try:
+                  with urlopen("http://127.0.0.1:13001/health", timeout=2) as response:
+                      assert response.status == 200 and response.read() == b"ok"
+                  break
+              except (URLError, TimeoutError, ConnectionError):
+                  time.sleep(1)
+          else:
+              raise RuntimeError("locked image not ready")
+          with urlopen("http://127.0.0.1:13001/api/tools", timeout=5) as response:
+              assert response.status == 200
+              assert isinstance(tools := json.load(response), list) and tools
+          print("PASS: locked image health and tool discovery")
+          PY
+          docker exec demo-locked-ci sha256sum package-lock.json | tee "$d/evidence/image-lock.txt"
+          test "$(cut -d' ' -f1 "$d/evidence/image-lock.txt")" = "$(cut -d' ' -f1 "$d/evidence/SHA256SUMS")"
+      - name: Independently audit complete and production-only graph
+        if: always()
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/demo-resolution"
+          cd "$d/work/demos/verifiable-mcp-fraud"
+          full=0
+          prod=0
+          npm audit --json --audit-level=moderate > "$d/evidence/audit-full.json" || full=$?
+          npm audit --omit=dev --json --audit-level=moderate > "$d/evidence/audit-production.json" || prod=$?
+          printf 'full=%s production=%s\n' "$full" "$prod" | tee "$d/evidence/audit-status.txt"
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          for name in ("audit-full.json", "audit-production.json"):
+              report = json.loads((Path(sys.argv[1]) / name).read_text())
+              assert "error" not in report and isinstance(report.get("vulnerabilities"), dict), name
+              print(name, report.get("metadata", {}).get("vulnerabilities"))
+              for pkg, issue in sorted(report["vulnerabilities"].items()):
+                  print(pkg, issue.get("severity"), issue.get("range"), issue.get("nodes"), issue.get("fixAvailable"))
+                  for via in issue.get("via", []):
+                      if isinstance(via, dict):
+                          print(via.get("source"), via.get("title"), via.get("url"), via.get("range"))
+          PY
+          test "$full" -eq 0 && test "$prod" -eq 0
+      - name: Clean disposable container
+        if: always()
+        run: |
+          if docker container inspect demo-locked-ci >/dev/null 2>&1; then
+            docker logs demo-locked-ci > "$RUNNER_TEMP/demo-resolution/evidence/container.log" 2>&1
+            docker inspect --format '{{json .State}}' demo-locked-ci > "$RUNNER_TEMP/demo-resolution/evidence/container-state.json"
+            docker rm -f demo-locked-ci
+          fi
+      - name: Retain resolution and qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-native-resolution-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/demo-resolution/evidence/
+          if-no-files-found: error
