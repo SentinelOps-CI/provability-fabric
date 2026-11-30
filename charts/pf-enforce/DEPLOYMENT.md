@@ -30,3 +30,5 @@ The legacy standalone chart is not a complete enforcing installation.
 Native tests use synthetic verdicts and a deliberately nonpullable
 fixture watcher digest; no workload is scheduled. Helm rendering and
 server-side dry-run establish manifest validity, not deployed trust.
+
+Runtime startup also requires explicit upstream URLs, with HTTPS for non-loopback endpoints and a literal loopback HTTP exception for colocated fixtures. This does not qualify the remote verifier's actual authority or TLS deployment. Both charts require HTTPS. No live endpoint or credentials were contacted.

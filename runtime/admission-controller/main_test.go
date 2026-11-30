@@ -294,3 +294,12 @@ func TestFinalValidationRequiresExactMutatedPod(t *testing.T) {
 	pod.Spec.Containers[1].Image="fixture.invalid/modified:latest"
 	call(pod,false)
 }
+
+func TestUpstreamTransportConfiguration(t *testing.T) {
+	for _, endpoint := range []string{"", "http://leancheck:8080/check", "http://localhost:8080/check", "http://192.0.2.1/check", "https://user:pass@example.org/check", "https://example.org/check?token=x", "https://example.org/check#fragment", "https:///check"} {
+		if validateUpstreamURL(endpoint)==nil { t.Fatalf("insecure or malformed endpoint accepted: %q",endpoint) }
+	}
+	for _, endpoint := range []string{"https://example.org/check","http://127.0.0.1:8080/check","http://[::1]:8080/check"} {
+		if err:=validateUpstreamURL(endpoint);err!=nil { t.Fatalf("valid endpoint rejected: %v",err) }
+	}
+}

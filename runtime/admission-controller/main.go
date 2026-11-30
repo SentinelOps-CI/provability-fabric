@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net"
+	"net/url"
 	"os"
 	"reflect"
 	"regexp"
@@ -80,6 +82,9 @@ var upstreamClient = &http.Client{
 // postJSON bounds the full upstream exchange, including the response body,
 // and never forwards proof material to a redirected destination.
 func postJSON(ctx context.Context, url string, payload []byte) ([]byte, error) {
+	if err := validateUpstreamURL(url); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return nil, fmt.Errorf("invalid upstream request")
@@ -147,9 +152,6 @@ func decodeLeanVerdict(body []byte) (LeanCheckResponse, error) {
 
 func postToLedger(ctx context.Context, hash, specSig string, risk float64, reason string) error {
 	ledgerURL := os.Getenv("LEDGER_URL")
-	if ledgerURL == "" {
-		ledgerURL = "http://ledger:4000/graphql"
-	}
 
 	query := `mutation Publish($hash: ID!, $specSig: String!, $risk: Float!, $reason: String!) {
 		publish(hash: $hash, specSig: $specSig, risk: $risk, reason: $reason) {
@@ -207,215 +209,7 @@ func postToLedger(ctx context.Context, hash, specSig string, risk float64, reaso
 }
 
 // Digest identity is a deployment input, not proof of publisher authority.
-var immutableImagePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9./_-]*(?::[0-9]+/[a-z0-9][a-z0-9./_-]*)?@sha256:[0-9a-f]{64}// SPDX-License-Identifier: Apache-2.0
-// Copyright 2025 Provability-Fabric Contributors
-
-package main
-
-import (
-	"bytes"
-	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"os"
-	"reflect"
-	"regexp"
-	"strings"
-	"time"
-
-	admissionv1 "k8s.io/api/admission/v1"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/serializer"
-)
-
-var (
-	runtimeScheme = runtime.NewScheme()
-	codecs        = serializer.NewCodecFactory(runtimeScheme)
-	deserializer  = codecs.UniversalDeserializer()
-)
-
-type LeanCheckRequest struct {
-	Hash      string `json:"hash"`
-	Signature string `json:"signature"`
-}
-
-type LeanCheckResponse struct {
-	Valid bool   `json:"valid"`
-	Error string `json:"error,omitempty"`
-}
-
-type LedgerRequest struct {
-	Hash    string  `json:"hash"`
-	SpecSig string  `json:"specSig"`
-	Risk    float64 `json:"risk"`
-	Reason  string  `json:"reason"`
-}
-
-type LedgerResponse struct {
-	Hash      string  `json:"hash"`
-	SpecSig   string  `json:"specSig"`
-	RiskScore float64 `json:"riskScore"`
-	Reason    string  `json:"reason"`
-}
-
-type AdmissionResponse struct {
-	Allowed   bool                   `json:"allowed"`
-	Result    *metav1.Status         `json:"result,omitempty"`
-	Patch     []byte                 `json:"patch,omitempty"`
-	PatchType *admissionv1.PatchType `json:"patchType,omitempty"`
-}
-
-func init() {
-	_ = corev1.AddToScheme(runtimeScheme)
-	_ = admissionv1.AddToScheme(runtimeScheme)
-}
-
-const (
-	upstreamTimeout = 2 * time.Second
-	maxUpstreamResponseBytes = 64 * 1024
-)
-
-var upstreamClient = &http.Client{
-	Timeout: upstreamTimeout,
-	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
-
-// postJSON bounds the full upstream exchange, including the response body,
-// and never forwards proof material to a redirected destination.
-func postJSON(ctx context.Context, url string, payload []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("invalid upstream request")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := upstreamClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("upstream transport failed")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseBytes+1))
-	if err != nil || len(body) > maxUpstreamResponseBytes {
-		return nil, fmt.Errorf("invalid or oversized upstream response")
-	}
-	return body, nil
-}
-
-// decodeLeanVerdict accepts exactly one unambiguous verifier verdict object.
-// Unknown fields, duplicate keys, null values and trailing JSON are invalid.
-func decodeLeanVerdict(body []byte) (LeanCheckResponse, error) {
-	invalid := fmt.Errorf("invalid LeanCheck verdict")
-	var result LeanCheckResponse
-	d := json.NewDecoder(bytes.NewReader(body))
-	start, err := d.Token()
-	if err != nil || start != json.Delim('{') {
-		return result, invalid
-	}
-	seen := make(map[string]bool, 2)
-	for d.More() {
-		key, err := d.Token()
-		name, ok := key.(string)
-		if err != nil || !ok || seen[name] {
-			return result, invalid
-		}
-		seen[name] = true
-		switch name {
-		case "valid":
-			var valid *bool
-			if err := d.Decode(&valid); err != nil || valid == nil {
-				return result, invalid
-			}
-			result.Valid = *valid
-		case "error":
-			var message *string
-			if err := d.Decode(&message); err != nil || message == nil {
-				return result, invalid
-			}
-			result.Error = *message
-		default:
-			return result, invalid
-		}
-	}
-	end, err := d.Token()
-	if err != nil || end != json.Delim('}') || !seen["valid"] {
-		return result, invalid
-	}
-	if _, err := d.Token(); err != io.EOF || (result.Valid && result.Error != "") {
-		return result, invalid
-	}
-	return result, nil
-}
-
-func postToLedger(ctx context.Context, hash, specSig string, risk float64, reason string) error {
-	ledgerURL := os.Getenv("LEDGER_URL")
-	if ledgerURL == "" {
-		ledgerURL = "http://ledger:4000/graphql"
-	}
-
-	query := `mutation Publish($hash: ID!, $specSig: String!, $risk: Float!, $reason: String!) {
-		publish(hash: $hash, specSig: $specSig, risk: $risk, reason: $reason) {
-			hash
-			specSig
-			riskScore
-			reason
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"hash":    hash,
-		"specSig": specSig,
-		"risk":    risk,
-		"reason":  reason,
-	}
-
-	requestBody := map[string]interface{}{
-		"query":     query,
-		"variables": variables,
-	}
-
-	reqBytes, err := json.Marshal(requestBody)
-	if err != nil {
-		return fmt.Errorf("failed to marshal ledger request: %w", err)
-	}
-
-	body, err := postJSON(ctx, ledgerURL, reqBytes)
-	if err != nil {
-		return err
-	}
-
-	var result struct {
-		Data struct {
-			Publish *LedgerResponse `json:"publish"`
-		} `json:"data"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors,omitempty"`
-	}
-
-	if err := json.Unmarshal(body, &result); err != nil {
-		return fmt.Errorf("failed to decode ledger response: %w", err)
-	}
-
-	if len(result.Errors) > 0 {
-		return fmt.Errorf("ledger returned GraphQL errors")
-	}
-
-	published := result.Data.Publish
-	if published == nil || published.Hash != hash || published.SpecSig != specSig || published.RiskScore != risk || published.Reason != reason {
-		return fmt.Errorf("ledger returned inconsistent publish result")
-	}
-	return nil
-}
-
-)
+var immutableImagePattern = regexp.MustCompile("^[a-z0-9][a-z0-9./_-]*(:[0-9]+/[a-z0-9][a-z0-9./_-]*)?@sha256:[0-9a-f]{64}$")
 
 func configuredSidecarImage() (string, error) {
 	image := os.Getenv("SIDECAR_IMAGE")
@@ -423,6 +217,26 @@ func configuredSidecarImage() (string, error) {
 		return "", fmt.Errorf("SIDECAR_IMAGE must be an explicit repository@sha256 digest")
 	}
 	return image, nil
+}
+
+// Non-loopback upstreams must use authenticated TLS. The loopback
+// exception exists for a colocated disposable verifier/ledger fixture.
+func validateUpstreamURL(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || len(endpoint) > 2048 || u.Hostname() == "" || u.User != nil ||
+		u.Opaque != "" || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("invalid upstream URL")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		ip := net.ParseIP(u.Hostname())
+		if ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("upstream must use HTTPS or literal loopback HTTP")
 }
 
 func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionResponse, error) {
@@ -457,9 +271,6 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 
 	// Call LeanCheck microservice
 	leanCheckURL := os.Getenv("LEANCHECK_URL")
-	if leanCheckURL == "" {
-		leanCheckURL = "http://leancheck:8080/check"
-	}
 
 	reqBody := LeanCheckRequest{
 		Hash:      leanHash,
@@ -508,7 +319,7 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 		}, nil
 	}
 
-	// Check OPA policy if enabled
+	// Legacy revoked-prefix diagnostic, not an OPA or revocation service.
 	enablePolicy := os.Getenv("ENABLE_POLICY")
 	if enablePolicy == "" {
 		enablePolicy = "true"
@@ -787,6 +598,11 @@ func handleReview(w http.ResponseWriter, r *http.Request, validationOnly bool) {
 func main() {
 	if _, err := configuredSidecarImage(); err != nil {
 		panic(err)
+	}
+	for _, name := range []string{"LEANCHECK_URL", "LEDGER_URL"} {
+		if err := validateUpstreamURL(os.Getenv(name)); err != nil {
+			panic(fmt.Errorf("%s: %w", name, err))
+		}
 	}
 	port := os.Getenv("PORT")
 	if port == "" {
