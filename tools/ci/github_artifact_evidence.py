@@ -8,6 +8,7 @@ establish what the producer actually executed. Archive contents are not extracte
 from dataclasses import dataclass
 import hashlib
 import hmac
+from http.client import HTTPException
 import json
 import re
 from urllib.error import HTTPError, URLError
@@ -119,13 +120,16 @@ def retrieve(policy, token):
             f"{policy.artifact_id}")
     headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "pf-artifact-verifier"}
+    stage = "metadata_transport"
     try:
         with opener.open(Request(base, headers=headers), timeout=20) as response:
             _check(response.status == 200, "unexpected metadata status")
             data = response.read(MAX_METADATA + 1)
             _check(len(data) <= MAX_METADATA, "oversized metadata")
+            stage = "metadata_decode"
             metadata = json.loads(data, object_pairs_hook=_json_object)
         size = verify_metadata(policy, metadata)
+        stage = "redirect_transport"
         try:
             with opener.open(Request(base + "/zip", headers=headers), timeout=20):
                 raise EvidenceError("expected signed archive redirect")
@@ -136,12 +140,15 @@ def retrieve(policy, token):
             finally:
                 exc.close()
         # New Request and opener: no API authorization header or cookie jar.
+        stage = "archive_transport"
         with build_opener(_RejectRedirect()).open(
             Request(url, headers={"User-Agent": "pf-artifact-verifier",
                                   "Accept-Encoding": "identity"}), timeout=30
         ) as response:
             _check(response.status == 200, "unexpected archive status")
+            stage = "archive_read"
             return verify_archive(policy, size, response)
-    except (URLError, OSError, UnicodeError, json.JSONDecodeError):
-        # Suppress chained transport exceptions, which might disclose a signed URL.
-        raise EvidenceError("artifact retrieval failed") from None
+    except (URLError, OSError, HTTPException, UnicodeError, json.JSONDecodeError):
+        # Only fixed stage labels are exposed. Never interpolate the exception,
+        # headers, response body, URL, or credentials into diagnostic messages.
+        raise EvidenceError("artifact retrieval failed: " + stage) from None

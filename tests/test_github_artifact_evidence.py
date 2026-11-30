@@ -110,6 +110,59 @@ class ArtifactEvidenceTests(unittest.TestCase):
                 retrieve(POLICY, "fixture-token")
         self.assertEqual(api.open.call_count, 1)
 
+    def test_redacted_transport_stage_diagnostics(self):
+        from http.client import IncompleteRead
+        from unittest.mock import Mock, patch
+        from urllib.error import HTTPError, URLError
+        import json
+        import traceback
+
+        class Response(io.BytesIO):
+            status = 200
+
+        class BrokenArchive(Response):
+            def read(self, *args):
+                raise IncompleteRead(b"secret-archive-body", 10)
+
+        secret = "https://artifact.blob.core.windows.net/path?sig=secret-signed-url"
+        token = "secret-bearer-token"
+
+        def redirect():
+            return HTTPError("https://api.github.com/fixture", 302, "redirect",
+                             {"Location": secret}, io.BytesIO())
+
+        def metadata():
+            return Response(json.dumps(fixture()).encode())
+
+        cases = [
+            ("metadata_transport", [URLError(secret)], None),
+            ("metadata_decode", [Response(b"{")], None),
+            ("redirect_transport", [metadata(), URLError(secret)], None),
+            ("archive_transport", [metadata(), redirect()], URLError(secret)),
+            ("archive_read", [metadata(), redirect()], BrokenArchive(ARCHIVE)),
+        ]
+        for stage, api_results, archive_result in cases:
+            with self.subTest(stage=stage):
+                api, storage = Mock(), Mock()
+                api.open.side_effect = api_results
+                if isinstance(archive_result, Exception):
+                    storage.open.side_effect = archive_result
+                else:
+                    storage.open.return_value = archive_result
+                with patch("tools.ci.github_artifact_evidence.build_opener",
+                           side_effect=[api, storage]):
+                    try:
+                        retrieve(POLICY, token)
+                    except EvidenceError as error:
+                        self.assertEqual(str(error), "artifact retrieval failed: " + stage)
+                        rendered = "".join(traceback.format_exception(error))
+                        for sensitive in (secret, token, "secret-archive-body"):
+                            self.assertNotIn(sensitive, rendered)
+                    else:
+                        self.fail("transport failure was accepted")
+                if stage in ("metadata_transport", "metadata_decode", "redirect_transport"):
+                    storage.open.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
