@@ -57,6 +57,26 @@ def manifest_bytes(raw: bytes, digest: str) -> bytes:
     raise ValueError("registry manifest bytes do not match advertised digest")
 
 
+def classify_failure(exc: Exception) -> str:
+    # Do not reproduce arbitrary registry output, signed URLs or credentials.
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "command_timeout"
+    if isinstance(exc, subprocess.CalledProcessError):
+        stderr = (exc.stderr or b"").decode("utf-8", errors="replace").lower()
+        for category, markers in (
+            ("manifest_missing", ("manifest unknown", "manifest_unknown", "not found", "404")),
+            ("registry_authentication", ("unauthorized", "authentication required", "401", "403")),
+            ("registry_rate_limit", ("toomanyrequests", "too many requests", "429")),
+            ("registry_network", ("i/o timeout", "no such host", "connection refused", "temporary failure in name resolution")),
+        ):
+            if any(marker in stderr for marker in markers):
+                return category
+        return "registry_command_failed"
+    if isinstance(exc, ValueError):
+        return "invalid_identity_or_manifest"
+    return "local_io_failed"
+
+
 def inspect_reference(root: Path, reference: str, output: Path) -> dict:
     summary = command(["docker", "buildx", "imagetools", "inspect", reference], root).decode("utf-8")
     matches = re.findall(r"^Digest:\s+(sha256:[0-9a-f]{64})\s*$", summary, re.M)
@@ -110,9 +130,12 @@ def main() -> int:
         try:
             resolved[reference] = inspect_reference(root, reference, output)
             print("VERIFIED_REGISTRY_MANIFEST", reference, resolved[reference]["digest"], flush=True)
+            platforms = resolved[reference]["platform_descriptors"]
+            print("REGISTRY_PLATFORM_DESCRIPTORS", reference, json.dumps(platforms, sort_keys=True), flush=True)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            failures.append({"reference": reference, "error_type": type(exc).__name__})
-            print("UNRESOLVED_REGISTRY_MANIFEST", reference, type(exc).__name__, flush=True)
+            category = classify_failure(exc)
+            failures.append({"reference": reference, "error_type": type(exc).__name__, "category": category})
+            print("UNRESOLVED_REGISTRY_MANIFEST", reference, category, flush=True)
     report = {"source_sha": command(["git", "rev-parse", "HEAD"], root).decode().strip(),
               "dockerfile_count": len(dockerfiles), "base_count": len(rows),
               "pinned_count": sum("@" in row["reference"] for row in rows),

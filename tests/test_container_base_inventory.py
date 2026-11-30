@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -43,6 +44,18 @@ class ContainerBaseInventoryTests(unittest.TestCase):
             self.assertEqual(result["platform_descriptors"][0]["digest"], child)
             self.assertEqual((Path(temp)/result["manifest_file"]).read_bytes(), raw)
             self.assertEqual(cmd.call_args_list[1].args[0][-1], "node:22@"+digest)
+
+    def test_registry_failure_categories_never_expose_raw_output(self):
+        for message, expected in (
+            (b"manifest unknown secret URL", "manifest_missing"),
+            (b"401 unauthorized secret token", "registry_authentication"),
+            (b"429 too many requests", "registry_rate_limit"),
+            (b"lookup registry: i/o timeout", "registry_network"),
+            (b"unrecognized sensitive text", "registry_command_failed"),
+        ):
+            error = subprocess.CalledProcessError(1, ["docker"], stderr=message)
+            self.assertEqual(MODULE.classify_failure(error), expected)
+        self.assertEqual(MODULE.classify_failure(subprocess.TimeoutExpired(["docker"], 1)), "command_timeout")
 
     def test_pin_mismatch_rejects_before_fetch(self):
         digest = "sha256:"+"a"*64
