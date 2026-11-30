@@ -16,6 +16,7 @@ on:
       - 'scripts/db/provision-evidence-role.sh'
       - 'demos/verifiable-mcp-fraud/**'
       - 'runtime/tool-broker/Dockerfile'
+      - 'runtime/retrieval-gateway/**'
       - 'tests/integration/verify_full_profile_demo.py'
       - '.github/workflows/demo-e2e.yml'
   pull_request:
@@ -27,6 +28,7 @@ on:
       - 'scripts/db/provision-evidence-role.sh'
       - 'demos/verifiable-mcp-fraud/**'
       - 'runtime/tool-broker/Dockerfile'
+      - 'runtime/retrieval-gateway/**'
       - 'tests/integration/verify_full_profile_demo.py'
       - '.github/workflows/demo-e2e.yml'
 
@@ -44,7 +46,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
         persist-credentials: false
 
-    - name: Provision disposable receipt signer and evidence access for full-profile smoke
+    - name: Provision disposable receipt signer, retrieval issuer and evidence access
       shell: bash
       run: |
         set -euo pipefail
@@ -57,6 +59,21 @@ jobs:
         test -s "$key_file"
         printf 'PF_RECEIPT_SIGNING_KEY_FILE=%s\n' "$key_file" >> "$GITHUB_ENV"
         printf 'PF_DEMO_RECEIPT_KEY_DIR=%s\n' "$key_dir" >> "$GITHUB_ENV"
+        # The JWT issuer is independent of the receipt signer. Only its public
+        # key is passed to the retrieval container; its private key stays on CI.
+        openssl genpkey -algorithm Ed25519 -out "$key_dir/retrieval-issuer.pem"
+        openssl pkey -in "$key_dir/retrieval-issuer.pem" -pubout -outform DER -out "$key_dir/retrieval-issuer.der"
+        python3 - "$key_dir/retrieval-issuer.der" >> "$GITHUB_ENV" <<'PY'
+        import base64, json, sys
+        from pathlib import Path
+        der = Path(sys.argv[1]).read_bytes()
+        prefix = bytes.fromhex("302a300506032b6570032100")
+        if len(der) != len(prefix) + 32 or not der.startswith(prefix):
+            raise RuntimeError("unexpected Ed25519 public key encoding")
+        encoded = base64.urlsafe_b64encode(der[len(prefix):]).decode("ascii").rstrip("=")
+        print("PF_RETRIEVAL_JWT_VERIFY_KEYS_JSON=" + json.dumps({"ci-demo-issuer": encoded}, separators=(",", ":")))
+        print("PF_RETRIEVAL_JWT_ISSUER=ci-demo-issuer")
+        PY
         # Provision the same restricted local role and digest-only credential
         # file required by Compose. No production credentials are used.
         python3 - "$key_dir" <<'PY'
@@ -82,7 +99,71 @@ jobs:
         test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
         # Startup is separate from proof-backed policy setup. The latter
         # correctly fails with HTTP 422 for generated admitted obligations.
-        make demo-up WAIT=180
+        if ! make demo-up WAIT=180; then
+          # Preserve status diagnostics before cleanup, without dumping environment variables.
+          docker compose --profile full ps --all || true
+          exit 1
+        fi
+
+    - name: Verify retrieval issuer binding on the actual HTTP listener
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - "$PF_DEMO_RECEIPT_KEY_DIR" <<'PY'
+        import base64, json, subprocess, sys, time, uuid
+        from pathlib import Path
+        from urllib.error import HTTPError
+        from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
+        class RejectRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        root = Path(sys.argv[1])
+        opener = build_opener(ProxyHandler({}), RejectRedirect())
+        def b64(raw):
+            return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+        def encode(obj):
+            return b64(json.dumps(obj, separators=(",", ":")).encode())
+        def token(issuer, private_key):
+            now = int(time.time())
+            protected = encode({"alg": "EdDSA", "typ": "JWT", "kid": "ci-demo-issuer"})
+            claims = encode({"iss": issuer, "aud": "pf-retrieval-gateway", "sub": "ci-subject",
+                "tenant": "ci-tenant", "iat": now, "nbf": now, "exp": now + 120,
+                "jti": str(uuid.uuid4()), "allowed_labels": ["public"], "capabilities": []})
+            message = protected + "." + claims
+            source = root / "retrieval-jwt-input"
+            source.write_bytes(message.encode("ascii"))
+            signature = subprocess.check_output(["openssl", "pkeyutl", "-sign", "-rawin",
+                "-inkey", str(private_key), "-in", str(source)])
+            if len(signature) != 64:
+                raise RuntimeError("unexpected Ed25519 signature length")
+            return message + "." + b64(signature)
+        trusted = root / "retrieval-issuer.pem"
+        wrong = root / "retrieval-wrong-issuer.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", str(wrong)], check=True)
+        valid = token("ci-demo-issuer", trusted)
+        def query(credential, tenant, subject, expected):
+            # A limit of zero is rejected only AFTER authentication. This is
+            # an authentication observation, not a successful retrieval or receipt.
+            body = {"query": "fixture", "tenant": tenant, "subject_id": subject,
+                "capability_token": credential, "labels_filter": ["public"], "limit": 0}
+            req = Request("http://127.0.0.1:8080/query", data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with opener.open(req, timeout=10) as response:
+                    status = response.status
+            except HTTPError as error:
+                status = error.code
+                error.close()
+            if status != expected:
+                raise RuntimeError(f"retrieval identity check returned {status}, expected {expected}")
+        query("", "ci-tenant", "ci-subject", 403)
+        query(token("ci-demo-issuer", wrong), "ci-tenant", "ci-subject", 403)
+        query(token("other-issuer", trusted), "ci-tenant", "ci-subject", 403)
+        query(valid, "other-tenant", "ci-subject", 403)
+        query(valid, "ci-tenant", "other-subject", 403)
+        query(valid, "ci-tenant", "ci-subject", 400)
+        print("PASS: trusted issuer and tenant/subject binding on live retrieval listener; no data retrieval")
+        PY
 
     - name: Verify evidence service authentication and PostgreSQL connectivity
       shell: bash
