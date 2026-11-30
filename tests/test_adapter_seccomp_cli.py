@@ -29,6 +29,7 @@ class AdapterSeccompCLI(unittest.TestCase):
             path.write_bytes(PAYLOAD)
             result = subprocess.run(
                 [str(TARGET / "fileread-adapter"), str(path)],
+                env={**os.environ, "PF_FILE_READ_ROOT": directory},
                 text=True, capture_output=True, timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -46,10 +47,10 @@ class AdapterSeccompCLI(unittest.TestCase):
                 # Exercise both direct IPv4 and hostname resolution.
                 for host in ("127.0.0.1", "localhost"):
                     with self.subTest(host=host):
+                        url = f"http://{host}:{server.server_port}/"
                         result = subprocess.run(
-                            [str(TARGET / "httpget-adapter"),
-                             f"http://{host}:{server.server_port}/"],
-                            env=env, text=True, capture_output=True, timeout=40,
+                            [str(TARGET / "httpget-adapter"), url],
+                            env={**env, "PF_HTTP_GET_URL": url}, text=True, capture_output=True, timeout=40,
                         )
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertIn("Status: 200", result.stdout)

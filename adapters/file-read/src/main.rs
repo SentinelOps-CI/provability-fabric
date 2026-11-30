@@ -49,11 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Create effect signature
     let effect_signature = FileReadEffect {
-        allowed_paths: vec![
-            "/tmp".to_string(),
-            "/var/log".to_string(),
-            "/proc".to_string(),
-        ],
+        allowed_paths: vec![env::var("PF_FILE_READ_ROOT").map_err(|_| "Explicit PF_FILE_READ_ROOT required")?],
         max_file_size: 100 * 1024 * 1024, // 100MB max
         allowed_extensions: vec![],       // Allow all extensions for this example
         read_only: true,
