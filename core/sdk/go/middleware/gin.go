@@ -4,12 +4,13 @@
 package middleware
 
 import (
-	"context"
 	"bytes"
+	"context"
 	"encoding/json"
-	"io"
 	"fmt"
+	"io"
 	"net/http"
+	"sync"
 	"time"
 	"unicode"
 
@@ -174,156 +175,152 @@ func parseTraceRequest(raw []byte) (*sdk.Trace, error) {
 	return &trace, nil
 }
 
-// CircuitBreakerMiddleware provides circuit breaker functionality
+// CircuitBreakerMiddleware admits requests through a synchronized breaker.
+// A single recovery probe is admitted after the reset timeout.
 func CircuitBreakerMiddleware(options CircuitBreakerOptions) gin.HandlerFunc {
 	cb := newCircuitBreaker(options)
 
 	return func(c *gin.Context) {
-		if !cb.AllowRequest() {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error":   "Service temporarily unavailable",
-				"details": "Circuit breaker is open",
+		ticket, allowed := cb.admit()
+		if !allowed {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+				"error": "Service temporarily unavailable",
 			})
-			c.Abort()
 			return
 		}
-
-		// Track response status
+		completed := false
+		defer func() {
+			// A panicking handler counts as a failure; the panic propagates
+			// to the application's recovery middleware.
+			cb.finish(ticket, completed && c.Writer.Status() < 500)
+		}()
 		c.Next()
-
-		if c.Writer.Status() >= 500 {
-			cb.RecordFailure()
-		} else {
-			cb.RecordSuccess()
-		}
+		completed = true
 	}
 }
 
-// RetryMiddleware provides retry functionality with exponential backoff
-func RetryMiddleware(options RetryOptions) gin.HandlerFunc {
+// RetryMiddleware preserves the request chain and response exactly once.
+//
+// Deprecated: Gin's chain is not a replayable operation. Implement retries
+// at an explicit idempotent upstream operation before writing any response.
+func RetryMiddleware(_ RetryOptions) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var lastErr error
-		for attempt := 0; attempt <= options.MaxRetries; attempt++ {
-			// Store original response writer
-			originalWriter := c.Writer
-			responseRecorder := &responseRecorder{
-				ResponseWriter: originalWriter,
-				statusCode:     200,
-			}
-			c.Writer = responseRecorder
-
-			// Execute the request
-			c.Next()
-
-			// Check if we need to retry
-			if responseRecorder.statusCode < 500 || attempt == options.MaxRetries {
-				// Restore original writer and copy response
-				c.Writer = originalWriter
-				copyResponse(originalWriter, responseRecorder)
-				return
-			}
-
-			lastErr = fmt.Errorf("request failed with status %d", responseRecorder.statusCode)
-
-			// Calculate delay for next attempt
-			delay := options.BaseDelay
-			for i := 0; i < attempt; i++ {
-				delay *= 2
-				if delay > options.MaxDelay {
-					delay = options.MaxDelay
-					break
-				}
-			}
-
-			// Wait before retry
-			time.Sleep(delay)
-		}
-
-		// All retries failed
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "Request failed after retries",
-			"details": lastErr.Error(),
-		})
-		c.Abort()
+		c.Next()
 	}
 }
 
-// CircuitBreakerOptions holds circuit breaker configuration
+// CircuitBreakerOptions holds configuration for a process-local breaker.
+// MonitoringWindow bounds the interval from the first consecutive failure;
+// zero or negative values disable window expiry.
 type CircuitBreakerOptions struct {
 	FailureThreshold int
 	ResetTimeout     time.Duration
 	MonitoringWindow time.Duration
 }
 
-// RetryOptions holds retry configuration
+// RetryOptions is retained for source compatibility with RetryMiddleware.
 type RetryOptions struct {
 	MaxRetries int
 	BaseDelay  time.Duration
 	MaxDelay   time.Duration
 }
 
-// circuitBreaker implements the circuit breaker pattern
+type breakerState uint8
+
+const (
+	breakerClosed breakerState = iota
+	breakerOpen
+	breakerHalfOpen
+)
+
+// Each transition creates a distinct nonzero-sized generation object.
+// In-flight completions from earlier generations cannot modify new state.
+type breakerGeneration struct{ marker byte }
+
 type circuitBreaker struct {
-	failureCount    int
-	lastFailureTime time.Time
-	isOpen          bool
-	options         CircuitBreakerOptions
+	mu           sync.Mutex
+	state        breakerState
+	generation   *breakerGeneration
+	failures     int
+	firstFailure time.Time
+	openedAt     time.Time
+	options      CircuitBreakerOptions
+	now          func() time.Time
 }
 
 func newCircuitBreaker(options CircuitBreakerOptions) *circuitBreaker {
-	if options.FailureThreshold == 0 {
+	if options.FailureThreshold <= 0 {
 		options.FailureThreshold = 5
 	}
-	if options.ResetTimeout == 0 {
+	if options.ResetTimeout <= 0 {
 		options.ResetTimeout = 60 * time.Second
 	}
-
 	return &circuitBreaker{
-		options: options,
+		generation: &breakerGeneration{marker: 1},
+		options:    options,
+		now:        time.Now,
 	}
 }
 
-func (cb *circuitBreaker) AllowRequest() bool {
-	if cb.isOpen {
-		if time.Since(cb.lastFailureTime) > cb.options.ResetTimeout {
-			cb.isOpen = false
-			cb.failureCount = 0
+// transition is called only with the breaker mutex held.
+func (cb *circuitBreaker) transition(state breakerState, now time.Time) {
+	cb.state = state
+	cb.generation = &breakerGeneration{marker: 1}
+	cb.failures = 0
+	cb.firstFailure = time.Time{}
+	if state == breakerOpen {
+		cb.openedAt = now
+	}
+}
+
+func (cb *circuitBreaker) admit() (*breakerGeneration, bool) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	switch cb.state {
+	case breakerOpen:
+		now := cb.now()
+		if now.Sub(cb.openedAt) < cb.options.ResetTimeout {
+			return nil, false
+		}
+		cb.transition(breakerHalfOpen, now)
+		return cb.generation, true
+	case breakerHalfOpen:
+		return nil, false
+	default:
+		return cb.generation, true
+	}
+}
+
+func (cb *circuitBreaker) finish(ticket *breakerGeneration, success bool) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if ticket == nil || ticket != cb.generation {
+		return
+	}
+	now := cb.now()
+	switch cb.state {
+	case breakerHalfOpen:
+		if success {
+			cb.transition(breakerClosed, now)
 		} else {
-			return false
+			cb.transition(breakerOpen, now)
+		}
+	case breakerClosed:
+		if success {
+			cb.failures = 0
+			cb.firstFailure = time.Time{}
+			return
+		}
+		if cb.failures == 0 || (cb.options.MonitoringWindow > 0 &&
+			now.Sub(cb.firstFailure) >= cb.options.MonitoringWindow) {
+			cb.failures = 0
+			cb.firstFailure = now
+		}
+		cb.failures++
+		if cb.failures >= cb.options.FailureThreshold {
+			cb.transition(breakerOpen, now)
 		}
 	}
-	return true
-}
-
-func (cb *circuitBreaker) RecordFailure() {
-	cb.failureCount++
-	cb.lastFailureTime = time.Now()
-	if cb.failureCount >= cb.options.FailureThreshold {
-		cb.isOpen = true
-	}
-}
-
-func (cb *circuitBreaker) RecordSuccess() {
-	cb.failureCount = 0
-}
-
-// responseRecorder captures response details for retry logic
-type responseRecorder struct {
-	gin.ResponseWriter
-	statusCode int
-}
-
-func (r *responseRecorder) WriteHeader(code int) {
-	r.statusCode = code
-	r.ResponseWriter.WriteHeader(code)
-}
-
-func (r *responseRecorder) Write(data []byte) (int, error) {
-	return r.ResponseWriter.Write(data)
-}
-
-func (r *responseRecorder) WriteString(s string) (int, error) {
-	return r.ResponseWriter.WriteString(s)
 }
 
 func generateRequestID() string {
@@ -337,9 +334,4 @@ func randomString(length int) string {
 		b[i] = charset[time.Now().UnixNano()%int64(len(charset))]
 	}
 	return string(b)
-}
-
-func copyResponse(dst gin.ResponseWriter, src *responseRecorder) {
-	// This is a simplified copy - in practice, you'd want to copy headers and body
-	dst.WriteHeader(src.statusCode)
 }
