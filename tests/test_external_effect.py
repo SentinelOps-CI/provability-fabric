@@ -113,6 +113,21 @@ class ExternalEffectTests(unittest.TestCase):
         self.assertEqual(len(self.effects()),4)
         self.assertEqual(sum(amount for _,amount in self.effects()),100)
 
+    def test_actual_subprocess_timeout_and_unauthenticated_receipt(self):
+        def timeout_transport(_):
+            subprocess.run([sys.executable,"-c","import time; time.sleep(2)"],
+                           timeout=0.05,capture_output=True,check=True)
+        obj=self.request("timeout",30)
+        self.assertEqual(self.run_request(obj,timeout_transport)[0],"pending")
+        self.assertEqual(self.effects(),[])
+        def fake_receipt(_):
+            return seal(b"f"*32,b"pf-local-receipt-v1",
+                        {"status":"committed","request_digest":"0"*64})
+        self.assertEqual(self.run_request(obj,fake_receipt)[0],"pending")
+        self.assertEqual(self.effects(),[])
+        self.assertEqual(self.run_request(obj)[0],"committed")
+        self.assertEqual(self.effects(),[("timeout",30)])
+
     def test_actuator_rejects_conflicting_signed_grant(self):
         first=self.request("direct",20)
         self.transport(seal(self.grant,b"pf-local-grant-v1",first))

@@ -18,3 +18,5 @@ external exactly-once behavior for a non-idempotent tool. Test fault injection
 drops a response after an actual commit; it is not a real network outage.
 Pending operations cannot be automatically canceled. The implementation is
 not integrated into either production broker, and #502 stays open.
+
+The two symmetric keys must be unique to one coordinator/actuator deployment and its durable stores. The trusted coordinator holds both keys in this experiment; receipt authentication is not independent nonrepudiation. There is no grant expiry, key rotation, cancellation or disaster-recovery protocol. The test subprocess is trusted and inherits the same OS user; its output is not an adversarial streaming interface.

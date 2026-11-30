@@ -7,17 +7,28 @@ transport fails. This trades availability for safety in ambiguous cases.
 import hashlib
 import hmac
 import sqlite3
+import subprocess
 
 from .effect_protocol import digest, open_seal, seal, valid_request
 
 
 class Coordinator:
     def __init__(self, path, principals, limits, grant_key, receipt_key):
-        if len(grant_key) != 32 or len(receipt_key) != 32 or grant_key == receipt_key:
+        if (not isinstance(grant_key, bytes) or not isinstance(receipt_key, bytes)
+                or len(grant_key) != 32 or len(receipt_key) != 32 or grant_key == receipt_key):
             raise ValueError("distinct provisioned keys required")
         self.path = path
         self.principals = tuple(principals)
-        if not self.principals or len({p[2] for p in self.principals}) != len(self.principals):
+        if not 1 <= len(self.principals) <= 128:
+            raise ValueError("bounded principal mapping required")
+        for principal in self.principals:
+            if (not isinstance(principal, tuple) or len(principal) != 3
+                    or not isinstance(principal[2], bytes) or len(principal[2]) != 32
+                    or not valid_request(dict(tenant=principal[0],subject=principal[1],
+                                              operation="fixture",amount=1,spam_ppm=0,
+                                              assumption="fixture"))):
+                raise ValueError("invalid provisioned principal")
+        if len({p[2] for p in self.principals}) != len(self.principals):
             raise ValueError("ambiguous principal mapping")
         self.grant_key = grant_key
         self.receipt_key = receipt_key
@@ -89,6 +100,10 @@ class Coordinator:
             db.close()
 
     def run(self, token, obj, transport):
+        # Freeze the scalar request before reserving or calling untrusted transport.
+        if not isinstance(obj, dict):
+            return "denied","invalid_request"
+        obj = dict(obj)
         status,reason = self.reserve(token,obj)
         if status != "pending":
             return status,reason
@@ -98,7 +113,7 @@ class Coordinator:
             receipt = open_seal(self.receipt_key,b"pf-local-receipt-v1",transport(grant))
             if receipt != {"request_digest":identity,"status":"committed"}:
                 raise ValueError("receipt mismatch")
-        except (OSError, ValueError, TypeError, TimeoutError):
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             # Reconcile only by retrying the same authenticated operation.
             # A lost acknowledgment is not a denial or a committed result.
             return "pending","outcome_unconfirmed"
