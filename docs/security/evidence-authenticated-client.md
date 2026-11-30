@@ -33,3 +33,11 @@ HTTP must fail. The database administrator independently checks two persisted
 rows and zero rows for the restricted role outside a tenant transaction.
 Credentials remain temporary. This is loopback interoperability evidence,
 not deployed TLS, browser mediation or production provisioning.
+
+## Disposable TLS qualification
+
+The combined candidate extends the real CLI/PostgreSQL fixture with a separately generated trusted CA, unrelated CA, and an IP-bound TLS certificate on a fixed loopback reverse proxy. Verify two successful tenant searches, cross-tenant and invalid-token rejection after TLS admission, and untrusted CA and hostname mismatch rejection before any HTTP forwarding. The actual CLI uses normal system-root/hostname verification, with a disposable per-process root bundle; no insecure TLS flag or global trust change. The proxy forwards only search to the independently seeded evidence service. This tests client-to-fixture TLS and the actual restricted service, not the deployed reverse proxy, internal TLS, production CA provisioning or browser identity. Native qualification pending.
+
+## Deployment caller inventory (main 5c154b92)
+
+The browser console uses a shared Axios instance with only Content-Type and X-Requested-With; it calls evidence search, certificate detail, validation and compliance packet routes without per-principal credential mediation. The API gateway routes evidence and compliance via NewSingleHostReverseProxy; it is not an issuer or a tenant identity provider. The root Compose service URL is plaintext on the local network. The strict CLI path supports operator-provisioned credentials; the legacy gateway path does not constitute an authenticated replacement. Before rollout: establish an authenticated server-side session-to-tenant binding and credential brokerage, review every protected endpoint and unavailable signed issuance/export, configure ingress and backend transport, provision the restricted DB role via reviewed migration, rehearse backup/restore and disable unqualified legacy routes. No shared privileged credential in browser bundles, no identity inferred from request tenant, no insecure fallback.

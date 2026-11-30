@@ -125,6 +125,18 @@ jobs:
           EVIDENCE_LEAN_MATRIX: /tmp/pf-evidence-access-matrix.txt
         run: go test -count=1 -run '^TestEvidenceScopeLeanMatrix$' -v .
 
+      - name: Check abstract release evidence decision
+        working-directory: core/lean-libs
+        run: |
+          set -euo pipefail
+          lean -DwarningAsError=true Runtime/ReleaseEvidence.lean | tee /tmp/pf-release-evidence-axioms.txt
+          if grep -Fq sorryAx /tmp/pf-release-evidence-axioms.txt; then
+            echo "Unproved release evidence obligation"
+            exit 1
+          fi
+          grep -Fq 'PF.Runtime.ReleaseEvidence.approval_sound' /tmp/pf-release-evidence-axioms.txt
+          grep -Fq 'PF.Runtime.ReleaseEvidence.approval_complete' /tmp/pf-release-evidence-axioms.txt
+
       - name: Scoped sorry scan (enforced + Runtime)
         run: |
           set -euo pipefail

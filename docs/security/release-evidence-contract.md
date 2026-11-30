@@ -1,0 +1,89 @@
+# Release evidence contract: interim containment
+
+Tracking: #485. The historical Release Fence evaluated fixed simulated
+NI, SLO, evidence-completeness and security metrics. It also reported
+external testbed completion without consuming an actual result. The
+historical implementation is retained in Git.
+
+The replacement is deliberately a containment mechanism, not an implemented
+production release gate. Tag events and non-dry-run dispatches fail. A
+manual dry run or PR exercises rejection tests only. No deployment,
+publication or cross-repository dispatch occurs. A failed report write
+also blocks the workflow. Runner identity fields are diagnostic metadata,
+not independently authenticated provenance.
+
+A green containment test means the rejection executable passed its tests.
+It supplies no production approval, runtime security measurement, or
+release evidence. The workflow does not prevent tag creation or manual
+GitHub Release publication: separate administrative controls are required.
+
+## Required subsequent implementation
+
+The trusted release policy must identify mandatory obligations independently
+of the candidate-supplied report. For each obligation, require authenticated
+producer identity, exact source revision, release reference, artifact digest
+and policy revision, run identity, freshness, an observed result and an
+independently verified outcome. Reject missing or duplicate obligations,
+invalid signatures, mismatches, untrusted producers, simulation records and
+failed checks. Preserve the original numerical thresholds. Require actual
+NI, SLO, evidence-completeness and security metrics, external testbed
+results, native/formal qualification and fresh dependency scans.
+
+Define the threat model, key lifecycle, trusted runner and verifier
+boundary, release approval semantics and protected publication controls.
+Formalize the abstract decision contract and independently test the
+implementation against it. Do not introduce a positive approval path until
+these obligations have been implemented and qualified.
+
+## Abstract decision model (separate from production containment)
+
+`Runtime/ReleaseEvidence.lean` specifies a fixed nine-obligation policy
+and eight independently established Boolean predicates for each obligation.
+It proves soundness and completeness of conjunction relative to those
+abstract predicates and exact coverage. Coverage is a trusted input to
+the Lean model, not a proof of parser correctness. The separate Python
+reference model derives exact coverage from its rows, rejects unknown,
+missing and duplicate obligations, malformed field sets and non-Boolean
+values, and exhaustively tests the Boolean obligation and per-row domains.
+The two implementations share a documented policy; no refinement theorem
+for Python parsing or cryptographic verification is claimed.
+
+The predicates represent results of future trusted verifiers:
+authenticated producer; source/release/artifact binding; policy binding;
+run identity binding; freshness; observed (non-simulated) result; pass
+under the original metric threshold; and independent verification. The
+model does not authenticate claims, calculate metrics, retrieve artifacts
+or check external services. Its positive verdict is a synthetic contract
+result only. It is not called by the production containment executable.
+There is no publication or deployment path. Full #485 remains open.
+
+## GitHub Actions evidence adapter (metadata only)
+
+`tools/ci/github_run_evidence.py` retrieves run and attempt-specific job
+metadata through authenticated HTTPS to api.github.com. It requires an
+operator-controlled policy specifying numeric repository/workflow IDs, exact
+workflow path, branch, source SHA, event, run ID, attempt, time window and
+mandatory job/step names. It refuses redirects, malformed responses,
+incomplete job pagination, mismatched identity, stale/incomplete results,
+duplicate required job names and skipped or failed required steps.
+It checks successful workflow metadata, not executed command semantics,
+artifact digests, checkout identity inside jobs, producer independence or
+the truth of security metrics. A passing result is not release approval.
+The adapter is deliberately disconnected from the production containment
+executable. Tests use synthetic API responses; a separate historical API
+smoke verifies retrieval of a known main push record. Its fixed clock is
+a retrospective evidence check, not current release freshness.
+
+## Artifact byte integrity adapter
+
+The independent artifact adapter binds a caller-pinned numeric repository, run and artifact ID, exact name, source branch and SHA, and expected SHA-256 to authenticated artifact metadata. It refuses expired artifacts, missing or malformed digests, incorrect archive lengths, and byte mutations. A separate HTTPS request follows exactly one API-issued signed redirect to a restricted artifact storage origin, omitting the API credential; subsequent redirects are rejected. The archive is streamed with a 64 MiB cap and is never extracted. The expected digest must originate from trusted policy, not the metadata lookup being verified. The adapter does not establish attempt-level provenance (the artifact metadata lacks that field), producer identity, source checkout semantics, signatures, or evidence content validity. It is not wired into production approval. Unit tests exercise synthetic evidence; live native archive retrieval is a separate qualification obligation.
+
+The native archive smoke creates a new synthetic artifact in the same PR workflow, pins the uploader-returned artifact ID and digest, then independently retrieves its authenticated metadata and streamed archive bytes. It is restricted to same-repository PRs, has read-only repository and Actions permissions, and retains the synthetic artifact for seven days. This tests the service transport and archive digest contract; the uploader and verifier share a runner trust domain, so this does not establish independent production producer authenticity or attempt provenance.
+
+## Detached signed artifact provenance (candidate contract)
+
+The statement verifier accepts exact UTF-8 JSON bytes and a detached 64-byte Ed25519 signature over the fixed domain prefix plus those bytes. An independently configured policy pins the raw producer public key, producer identity, source repository/commit/branch, workflow identity, run and attempt, expected job ID and name, release tag, policy SHA-256, artifact ID/name and archive SHA-256. Unknown, duplicate, substituted or missing fields, stale/future timestamps and inconsistent run/artifact policy reject. The verifier uses the trusted local OpenSSL executable; it never selects a key or algorithm from the signed input. Its result is an authenticated producer assertion of the expected artifact binding, not independent proof of the checkout, execution, actual uploader job, evidence contents, tag protection or release approval. Job and artifact bindings must separately be established by trusted API/evidence consumers; the trust root must be provisioned outside candidate-controlled CI. Native tests generate disposable signer and wrong-signer keys and exercise exact-byte, domain, identity, freshness and malformed-record negative controls. No production signing keys or positive approval path are introduced.
+
+## Composed artifact binding verifier
+
+The composition executes detached statement verification first, then authenticated push-run and attempt-specific job verification, then archive byte verification. It matches the named producer job to its exact numeric ID at the corresponding required-job policy position and compares the returned archive hash with the authenticated statement digest. Any failed stage rejects; invalid statements and substituted job IDs prevent downstream retrieval. A typed binding record is returned, not a release verdict. Native tests use real disposable Ed25519 signatures and mocked API/transport consumers to isolate composition and short-circuit behavior. Prior individual live API and archive smokes do not establish a live composed push-run campaign. The artifact metadata still lacks uploader job and attempt attribution; the producer's signed assertion supplies those bindings under the explicitly trusted producer assumption, not independent proof. Production key provisioning, protected workflow execution, content/metric verifiers and production containment remain separate.

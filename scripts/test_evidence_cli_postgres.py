@@ -15,6 +15,9 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import ssl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock, Thread
 import subprocess
 import sys
 import tempfile
@@ -23,6 +26,113 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, ProxyHandler
 
 HTTP = build_opener(ProxyHandler({}))
+
+def qualify_tls(cli, origin, root, paths, tokens):
+    """Real Go TLS verification against a local CA and fixed test proxy."""
+    tls = root / "tls"
+    tls.mkdir(mode=0o700)
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=tls, check=True, capture_output=True)
+    for name in ("trusted", "untrusted"):
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                "-subj", "/CN=PF disposable " + name + " CA",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout", name + ".key", "-out", name + ".pem")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-subj", "/CN=PF evidence fixture",
+            "-keyout", "server.key", "-out", "server.csr")
+    (tls / "server.ext").write_text(
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "trusted.pem",
+            "-CAkey", "trusted.key", "-CAcreateserial", "-days", "2",
+            "-extfile", "server.ext", "-out", "server.pem")
+    openssl("verify", "-CAfile", "trusted.pem", "-verify_ip", "127.0.0.1", "server.pem")
+    (tls / "empty-roots").mkdir()
+    forwarded = []
+    lock = Lock()
+
+    class Proxy(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            if self.path != "/api/v1/evidence/search":
+                self.send_error(404)
+                return
+            length = int(self.headers.get("Content-Length", "-1"))
+            auth = self.headers.get_all("Authorization", [])
+            if not 0 <= length <= 65536 or len(auth) != 1:
+                self.send_error(400)
+                return
+            body = self.rfile.read(length)
+            with lock:
+                forwarded.append(1)
+            request = Request(origin + self.path, data=body, method="POST",
+                              headers={"Content-Type": "application/json",
+                                       "Authorization": auth[0]})
+            try:
+                with HTTP.open(request, timeout=5) as response:
+                    code, data = response.status, response.read(4 * 1024 * 1024 + 1)
+            except HTTPError as error:
+                with error:
+                    code, data = error.code, error.read(4 * 1024 * 1024 + 1)
+            except (URLError, TimeoutError):
+                self.send_error(502)
+                return
+            if len(data) > 4 * 1024 * 1024:
+                self.send_error(502)
+                return
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(tls / "server.pem", tls / "server.key")
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            def search(name, host="127.0.0.1", ca="trusted", tenant=None, expected=None):
+                env = dict(os.environ, SSL_CERT_FILE=str(tls / (ca + ".pem")),
+                           SSL_CERT_DIR=str(tls / "empty-roots"))
+                args = [str(cli.resolve()), "cert", "search", "--evidence-url",
+                        f"https://{host}:{port}", "--credential-file", str(paths[name]), "--json"]
+                if tenant:
+                    args.extend(["--tenant", tenant])
+                result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=20)
+                assert all(token not in result.stdout + result.stderr for token in tokens.values())
+                if expected:
+                    assert result.returncode != 0 and expected in result.stderr, result.stderr
+                    assert not result.stdout.strip()
+                    return None
+                assert result.returncode == 0, result.stderr
+                return json.loads(result.stdout)
+
+            for name, tenant in (("a", "tenant-a"), ("b", "tenant-b")):
+                result = search(name)
+                assert result["total"] == 1 and len(result["certificates"]) == 1
+                assert result["certificates"][0]["tenant_id"] == tenant
+            search("a", tenant="tenant-b", expected="HTTP 403")
+            search("invalid", expected="HTTP 401")
+            with lock:
+                assert len(forwarded) == 4
+            search("a", ca="untrusted", expected="transport failed")
+            search("a", host="localhost", expected="transport failed")
+            with lock:
+                assert len(forwarded) == 4, "TLS rejection reached backend"
+            print("PASS: trusted TLS tenant controls, untrusted CA and hostname rejection before forwarding")
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
 
 
 def main(cli: Path, service: Path) -> None:
@@ -108,6 +218,7 @@ def main(cli: Path, service: Path) -> None:
                 search("invalid", expected="HTTP 401")
                 search("a", expected="requires HTTPS", transport=False)
                 print("PASS: 4 authorized CLI searches and 5 rejection controls against PostgreSQL service")
+                qualify_tls(cli, origin, root, paths, tokens)
             finally:
                 if process.poll() is None:
                     process.terminate()
