@@ -179,14 +179,7 @@ jobs:
             --set-string tlsSecretName=external-fixture --set-string leancheck.url=https://fixture.invalid/check \
             --set-string ledger.url=https://fixture.invalid/ledger > "$d/standalone.yaml"
           kubectl -n pf-chart-fixture apply --dry-run=server -f "$d/standalone.yaml"
-          if grep -E '^kind: (Secret|ClusterRole|ClusterRoleBinding)
-      - name: Delete disposable cluster
-        if: always()
-        run: |
-          if test -x "$RUNNER_TEMP/bin/kind"; then
-            "$RUNNER_TEMP/bin/kind" delete cluster --name pf-admission-ci
-          fi
- "$d/enforcement.yaml" "$d/standalone.yaml"; then
+          if grep -E '^kind: (Secret|ClusterRole|ClusterRoleBinding)$' "$d/enforcement.yaml" "$d/standalone.yaml"; then
             echo 'unexpected generated credentials or cluster-wide RBAC' >&2
             exit 1
           fi
