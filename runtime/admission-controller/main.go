@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net"
+	"net/url"
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
 
@@ -79,6 +82,9 @@ var upstreamClient = &http.Client{
 // postJSON bounds the full upstream exchange, including the response body,
 // and never forwards proof material to a redirected destination.
 func postJSON(ctx context.Context, url string, payload []byte) ([]byte, error) {
+	if err := validateUpstreamURL(url); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return nil, fmt.Errorf("invalid upstream request")
@@ -146,9 +152,6 @@ func decodeLeanVerdict(body []byte) (LeanCheckResponse, error) {
 
 func postToLedger(ctx context.Context, hash, specSig string, risk float64, reason string) error {
 	ledgerURL := os.Getenv("LEDGER_URL")
-	if ledgerURL == "" {
-		ledgerURL = "http://ledger:4000/graphql"
-	}
 
 	query := `mutation Publish($hash: ID!, $specSig: String!, $risk: Float!, $reason: String!) {
 		publish(hash: $hash, specSig: $specSig, risk: $risk, reason: $reason) {
@@ -205,6 +208,37 @@ func postToLedger(ctx context.Context, hash, specSig string, risk float64, reaso
 	return nil
 }
 
+// Digest identity is a deployment input, not proof of publisher authority.
+var immutableImagePattern = regexp.MustCompile("^[a-z0-9][a-z0-9./_-]*(:[0-9]+/[a-z0-9][a-z0-9./_-]*)?@sha256:[0-9a-f]{64}$")
+
+func configuredSidecarImage() (string, error) {
+	image := os.Getenv("SIDECAR_IMAGE")
+	if len(image) > 512 || !immutableImagePattern.MatchString(image) {
+		return "", fmt.Errorf("SIDECAR_IMAGE must be an explicit repository@sha256 digest")
+	}
+	return image, nil
+}
+
+// Non-loopback upstreams must use authenticated TLS. The loopback
+// exception exists for a colocated disposable verifier/ledger fixture.
+func validateUpstreamURL(endpoint string) error {
+	u, err := url.Parse(endpoint)
+	if err != nil || len(endpoint) > 2048 || u.Hostname() == "" || u.User != nil ||
+		u.Opaque != "" || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+		return fmt.Errorf("invalid upstream URL")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		ip := net.ParseIP(u.Hostname())
+		if ip != nil && ip.IsLoopback() {
+			return nil
+		}
+	}
+	return fmt.Errorf("upstream must use HTTPS or literal loopback HTTP")
+}
+
 func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionResponse, error) {
 	// Extract spec.sig and lean.hash from annotations
 	specSig := pod.Annotations["spec.sig"]
@@ -230,11 +264,13 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 		}, nil
 	}
 
+	image, err := configuredSidecarImage()
+	if err != nil {
+		return &AdmissionResponse{Allowed: false, Result: &metav1.Status{Message: "Immutable watcher image unavailable"}}, nil
+	}
+
 	// Call LeanCheck microservice
 	leanCheckURL := os.Getenv("LEANCHECK_URL")
-	if leanCheckURL == "" {
-		leanCheckURL = "http://leancheck:8080/check"
-	}
 
 	reqBody := LeanCheckRequest{
 		Hash:      leanHash,
@@ -283,7 +319,7 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 		}, nil
 	}
 
-	// Check OPA policy if enabled
+	// Legacy revoked-prefix diagnostic, not an OPA or revocation service.
 	enablePolicy := os.Getenv("ENABLE_POLICY")
 	if enablePolicy == "" {
 		enablePolicy = "true"
@@ -307,7 +343,7 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 	// Inject sidecar watcher container with security hardening
 	sidecarContainer := corev1.Container{
 		Name:  "sidecar-watcher",
-		Image: "provability-fabric/sidecar-watcher:latest",
+		Image: image,
 		ImagePullPolicy: corev1.PullAlways,
 		TerminationMessagePath: "/dev/termination-log",
 		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
@@ -484,6 +520,14 @@ func buildSidecarPatch(pod *corev1.Pod, expected corev1.Container) ([]patchOpera
 const maxAdmissionReviewBytes = 4 * 1024 * 1024
 
 func handleAdmissionReview(w http.ResponseWriter, r *http.Request) {
+	handleReview(w, r, false)
+}
+
+func handleFinalValidation(w http.ResponseWriter, r *http.Request) {
+	handleReview(w, r, true)
+}
+
+func handleReview(w http.ResponseWriter, r *http.Request, validationOnly bool) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -523,9 +567,13 @@ func handleAdmissionReview(w http.ResponseWriter, r *http.Request) {
 			(pod.APIVersion != "" && pod.APIVersion != "v1") {
 			response = denied("Invalid pod object")
 		} else {
-			response, err = validatePod(r.Context(), &pod, req.DryRun != nil && *req.DryRun)
+			// The final validator independently rechecks the verifier and exact
+			// sidecar contract but never emits a mutation or a ledger event.
+			response, err = validatePod(r.Context(), &pod, validationOnly || (req.DryRun != nil && *req.DryRun))
 			if err != nil || response == nil {
 				response = denied("Pod validation failed")
+			} else if validationOnly && response.Allowed && len(response.Patch) != 0 {
+				response = denied("Required sidecar mutation is absent")
 			}
 		}
 	}
@@ -548,6 +596,14 @@ func handleAdmissionReview(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	if _, err := configuredSidecarImage(); err != nil {
+		panic(err)
+	}
+	for _, name := range []string{"LEANCHECK_URL", "LEDGER_URL"} {
+		if err := validateUpstreamURL(os.Getenv(name)); err != nil {
+			panic(fmt.Errorf("%s: %w", name, err))
+		}
+	}
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8443"
@@ -564,6 +620,7 @@ func main() {
 	}
 
 	http.HandleFunc("/mutate", handleAdmissionReview)
+	http.HandleFunc("/validate", handleFinalValidation)
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))

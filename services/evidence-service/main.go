@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"bytes"
 	"crypto/ed25519"
@@ -1017,14 +1018,14 @@ func (s *EvidenceService) storeCertHandler(c *gin.Context) {
 }
 
 func (s *EvidenceService) searchCertsHandler(c *gin.Context) {
-	var req CertSearchRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error(), "Fix JSON payload and retry", "https://docs.sentinelops.dev/error-catalog#INVALID_REQUEST")
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxEvidenceSearchBytes))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid or oversized search request", "Fix JSON payload and retry", "")
 		return
 	}
-
-	if err := validateSearchPagination(req); err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error(), "Use nonnegative limit and offset values", "https://docs.sentinelops.dev/error-catalog#INVALID_REQUEST")
+	req, err := decodeEvidenceSearch(body)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Ambiguous or invalid search filters", "Fix JSON payload and retry", "")
 		return
 	}
 	tenant, ok := s.authorizeEvidence(c, req.TenantID, false)
@@ -1070,9 +1071,14 @@ func (s *EvidenceService) getCertHandler(c *gin.Context) {
 }
 
 func (s *EvidenceService) buildPacketHandler(c *gin.Context) {
-	var req CertSearchRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxEvidenceSearchBytes))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid or oversized packet request", "Fix JSON payload and retry", "")
+		return
+	}
+	req, err := decodeEvidenceSearch(body)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Ambiguous or invalid packet filters", "Fix JSON payload and retry", "")
 		return
 	}
 
@@ -1196,7 +1202,11 @@ func (s *EvidenceService) verifyCertHandler(c *gin.Context) {
 		return
 	}
 
-	resp := CertValidationResponse{Details: map[string]string{}}
+	resp := CertValidationResponse{Details: map[string]string{
+		"schema_scope":       "partial_structural_check",
+		"proof_verification": "not_performed",
+		"issuance_authority": "not_established",
+	}}
 
 	// Schema validation (quick structural check; can be replaced with full jsonschema)
 	if err := s.quickSchemaValidate(generic); err != nil {
@@ -1411,39 +1421,72 @@ func fetchEd25519KeysFromJWKSWithClient(client *http.Client, endpoint string) ([
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("JWKS returned HTTP %s", resp.Status)
 	}
-	var jwks struct {
-		Keys []struct {
-			Kty string `json:"kty"`
-			Crv string `json:"crv"`
-			X   string `json:"x"`
-			Use string `json:"use"`
-			Alg string `json:"alg"`
-			Kid string `json:"kid"`
-		} `json:"keys"`
-	}
 	const maxJWKSBytes = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read trusted JWKS: %w", err)
+		return nil, fmt.Errorf("read trusted JWKS failed")
 	}
 	if len(data) > maxJWKSBytes {
 		return nil, fmt.Errorf("trusted JWKS exceeds 1 MiB")
 	}
-	if err := json.Unmarshal(data, &jwks); err != nil {
-		return nil, fmt.Errorf("decode trusted JWKS: %w", err)
+	obj, err := decodeEvidenceObject(data)
+	if err != nil {
+		return nil, fmt.Errorf("ambiguous or malformed trusted JWKS")
+	}
+	entries, ok := obj["keys"].([]interface{})
+	if !ok || len(entries) == 0 || len(entries) > 32 {
+		return nil, fmt.Errorf("trusted JWKS must contain 1 to 32 keys")
 	}
 	var pubs []ed25519.PublicKey
-	for _, k := range jwks.Keys {
-		if strings.EqualFold(k.Kty, "OKP") && strings.EqualFold(k.Crv, "Ed25519") {
-			if raw, err := base64.RawURLEncoding.DecodeString(k.X); err == nil {
-				if len(raw) == ed25519.PublicKeySize {
-					pubs = append(pubs, ed25519.PublicKey(raw))
-				}
+	ids := make(map[string]bool)
+	material := make(map[string]bool)
+	for _, entry := range entries {
+		key, ok := entry.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("invalid trusted JWKS entry")
+		}
+		// This is a dedicated evidence-verification endpoint, not a
+		// general-purpose mixed signing/encryption JWKS.
+		for field := range key {
+			switch field {
+			case "kty", "crv", "x", "kid", "use", "alg", "key_ops":
+			default:
+				return nil, fmt.Errorf("unsupported trusted JWK field")
 			}
 		}
-	}
-	if len(pubs) == 0 {
-		return nil, fmt.Errorf("no ed25519 keys in JWKS")
+		kid, ok := key["kid"].(string)
+		if !ok || len(kid) == 0 || len(kid) > 128 || strings.IndexFunc(kid, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) >= 0 || ids[kid] {
+			return nil, fmt.Errorf("invalid or duplicate trusted JWK ID")
+		}
+		ids[kid] = true
+		if key["kty"] != "OKP" || key["crv"] != "Ed25519" {
+			return nil, fmt.Errorf("unsupported trusted JWK type")
+		}
+		if use, present := key["use"]; present && use != "sig" {
+			return nil, fmt.Errorf("trusted JWK is not a signing key")
+		}
+		if alg, present := key["alg"]; present && alg != "EdDSA" {
+			return nil, fmt.Errorf("unsupported trusted JWK algorithm")
+		}
+		if operations, present := key["key_ops"]; present {
+			ops, ok := operations.([]interface{})
+			if !ok || len(ops) != 1 || ops[0] != "verify" {
+				return nil, fmt.Errorf("trusted JWK does not specify verification-only operations")
+			}
+		}
+		x, ok := key["x"].(string)
+		if !ok {
+			return nil, fmt.Errorf("missing trusted JWK public material")
+		}
+		raw, err := base64.RawURLEncoding.Strict().DecodeString(x)
+		if err != nil || len(raw) != ed25519.PublicKeySize ||
+			base64.RawURLEncoding.EncodeToString(raw) != x || material[string(raw)] {
+			return nil, fmt.Errorf("invalid or aliased trusted JWK public material")
+		}
+		material[string(raw)] = true
+		pubs = append(pubs, ed25519.PublicKey(raw))
 	}
 	return pubs, nil
 }
