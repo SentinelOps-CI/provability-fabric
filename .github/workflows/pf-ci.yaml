@@ -290,10 +290,32 @@ jobs:
                         name: ledger-migration
                         key: DATABASE_URL
           EOF
-          if ! kubectl wait --for=condition=complete job/ledger-migrate --timeout=330s; then
-            kubectl logs job/ledger-migrate --tail=100 || true
+          completed=0
+          for attempt in $(seq 1 110); do
+            state="$(kubectl get job ledger-migrate -o jsonpath='{.status.conditions[?(@.status=="True")].type}')"
+            if [[ "$state" == "Complete" ]]; then
+              completed=1
+              break
+            fi
+            if [[ "$state" == *Failed* ]]; then break; fi
+            sleep 3
+          done
+          if [[ "$completed" != 1 ]]; then
+            # Collect diagnostic failures explicitly; the migration gate
+            # itself always fails on this branch.
+            diagnostic() {
+              if ! "$@"; then
+                echo "Migration diagnostic command failed" >&2
+              fi
+            }
+            diagnostic kubectl get pods -l job-name=ledger-migrate -o wide
+            diagnostic kubectl get service postgres-postgresql -o wide
+            diagnostic kubectl get endpointslices -l kubernetes.io/service-name=postgres-postgresql -o wide
+            diagnostic kubectl get pods -n kube-system -l k8s-app=kube-dns -o wide
+            diagnostic kubectl logs job/ledger-migrate --tail=100
             exit 1
           fi
+          kubectl logs job/ledger-migrate --tail=100
           kubectl delete job ledger-migrate --wait=true
           kubectl delete secret ledger-migration
 
