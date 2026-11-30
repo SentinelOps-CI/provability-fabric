@@ -137,13 +137,39 @@ independent receipt provenance, or a production-compatible token issuer.
 Signed tokens remain replayable until expiry; there is no refresh or
 per-token revocation service.
 
-The YAML declares tenant/subject request-rate limits and a concurrent-query
-limit. The current Rust handler retrieves matching rate configurations yet
-does not enforce counters or concurrency admission. These controls are
-**unimplemented**, and a green HTTP smoke does not establish quota or abuse
-resistance. Receipt submission is also best-effort: a ledger failure is
-logged and the query still returns success. A signed local receipt is not
-proof of ledger persistence.
+The candidate now enforces the YAML tenant, tenant-scoped subject and
+tenant-scoped subject+label budgets with a process-local sliding 60-second
+window. All applicable charges commit atomically, after token and ABAC
+verification and before cache or storage. An accepted operation consumes
+its rate budget even if downstream work fails. Rejected concurrency or
+rate admissions consume no budget. The global per-process concurrency
+permit covers handler execution through receipt submission; it releases
+on return, error or cancellation. Rejection uses HTTP 429 for exhausted
+rate/concurrency budgets, HTTP 503 for exhausted bounded accounting state.
+No live accounting entries are evicted to admit another request.
+Configuration rejects duplicate/unknown scopes, zero limits, and excessive
+limits (32 scopes, 32768 charges per minute per scope, 1024 concurrent
+queries); identity keys are bounded to 512 bytes. The shared accounting
+store holds at most 32768 live scope charges. These are per-instance limits,
+not distributed quotas or pre-authentication DoS controls. Counters reset
+on process restart. Native and live HTTP admission qualification passed
+at 1ffe0974be1084123548f29157aa2ac80f60f1f3, run 46269173607.
+
+The unused, unbounded in-memory receipt cache and its inactive lookup
+handler have been removed. RETRIEVAL_RECEIPT_DELIVERY defaults to
+best_effort for legacy local clients; a failed delivery never constitutes
+a persistence claim. Set it to required with an explicit LEDGER_ENDPOINT
+(HTTPS origin or literal loopback HTTP) to withhold the query response on
+failure to receive a bounded, exact acknowledgment: HTTP 200 or 201 with
+JSON {contract:"pf-retrieval-receipt-v1",receipt_id:<same UUID>,persisted:true}.
+No redirects, proxy routing, extra fields, oversized acknowledgment or
+mismatched IDs are accepted. The response wire shape is unchanged.
+The configured ledger and transport are trusted; acknowledgment validation
+is not independent database evidence. The candidate's new fixture checks
+rejection of wrong IDs and empty acknowledgments using a scheduling sink,
+not persistence. The separate ledger candidate implements committed receipt
+ingestion. Cross-service signed receipt delivery, external TLS and trust
+provisioning, retention and retry/outbox semantics still need qualification.
 
 
 ## Opt-in PostgreSQL serving mode

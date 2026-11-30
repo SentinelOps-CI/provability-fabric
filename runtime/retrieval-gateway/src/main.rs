@@ -7,59 +7,51 @@
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{Query, State},
+    extract::State,
     http::StatusCode,
     response::Json,
     routing::{get, post},
     Router,
 };
-use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::RwLock;
 use tower::ServiceBuilder;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 mod abac;
+mod admission;
 mod auth;
 mod cache;
+mod delivery;
 mod receipt;
 mod result_commitment;
 mod storage;
 
 use abac::{AbacPolicy, QueryContext};
+use admission::{Admission, AdmissionError};
 use auth::TokenVerifier;
 use cache::SemanticCache;
+use delivery::ReceiptDelivery;
 use receipt::{AccessReceipt, ReceiptSigner};
 use result_commitment::compute_result_commitment;
 use storage::{PostgresVectorAdapter, StorageAdapter, VectorIndex};
-
-lazy_static! {
-    static ref HTTP_CLIENT: reqwest::Client = reqwest::Client::builder()
-        .pool_max_idle_per_host(10)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Some(Duration::from_secs(30)))
-        .build()
-        .expect("Failed to create HTTP client");
-}
 
 /// Retrieval Gateway server state
 #[derive(Clone)]
 pub struct AppState {
     storage: Arc<dyn StorageAdapter>,
     abac_policy: Arc<AbacPolicy>,
+    admission: Arc<Admission>,
     token_verifier: Arc<TokenVerifier>,
     receipt_signer: Arc<ReceiptSigner>,
-    receipt_cache: Arc<RwLock<HashMap<String, AccessReceipt>>>,
+    receipt_delivery: Option<Arc<ReceiptDelivery>>,
     semantic_cache: Arc<SemanticCache>,
     cache_enabled: bool,
 }
@@ -95,12 +87,6 @@ pub struct SearchResult {
     pub labels: Vec<String>,
 }
 
-/// Receipt query parameters
-#[derive(Debug, Deserialize)]
-pub struct ReceiptQuery {
-    pub receipt_id: String,
-}
-
 /// Health check response
 #[derive(Debug, Serialize)]
 pub struct HealthResponse {
@@ -129,15 +115,17 @@ async fn main() -> Result<()> {
     // Missing trusted public keys or issuer prevents service startup.
     let token_verifier = Arc::new(TokenVerifier::from_env()?);
     let receipt_signer = Arc::new(ReceiptSigner::new().await?);
-    let receipt_cache = Arc::new(RwLock::new(HashMap::new()));
+    let receipt_delivery = Some(Arc::new(ReceiptDelivery::from_env()?));
     let semantic_cache = Arc::new(SemanticCache::new());
 
+    let admission = Arc::new(Admission::new(&abac_policy)?);
     let state = AppState {
         storage,
         abac_policy,
+        admission,
         token_verifier,
         receipt_signer,
-        receipt_cache,
+        receipt_delivery,
         semantic_cache,
         cache_enabled,
     };
@@ -203,7 +191,15 @@ async fn handle_query(
     if state.abac_policy.should_audit(&context) {
         debug!("Audit required for tenant={}", request.tenant);
     }
-    let _rate_limits = state.abac_policy.get_rate_limits(&context);
+    // The verified tenant and subject are already bound to the signed claims.
+    // Keep this permit through cache, storage, signing and receipt submission.
+    // Rate budgets are charged once per admitted operation, including failures.
+    let _admitted = state.admission.try_admit(&context)
+        .map_err(|error| match error {
+            AdmissionError::InvalidIdentity => StatusCode::BAD_REQUEST,
+            AdmissionError::RateLimit | AdmissionError::ConcurrentLimit => StatusCode::TOO_MANY_REQUESTS,
+            AdmissionError::Capacity => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
 
     let query_hash = context.query_hash.clone();
     // Independently updated database classifications require fresh queries.
@@ -263,13 +259,14 @@ async fn handle_query(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    {
-        let mut cache = state.receipt_cache.write().await;
-        cache.insert(receipt.receipt_id.clone(), receipt.clone());
-    }
-
-    if let Err(e) = submit_receipt_to_ledger(&receipt).await {
-        warn!("Failed to submit receipt to ledger: {}", e);
+    if let Some(delivery) = &state.receipt_delivery {
+        if delivery.submit(&receipt).await.is_err() {
+            // Do not log signed payloads, credentials or endpoint URLs.
+            warn!("Receipt persistence was not acknowledged");
+            if delivery.required() {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
     }
 
     let total_count = results.len();
@@ -279,22 +276,6 @@ async fn handle_query(
         total_count,
         query_time_ms,
     }))
-}
-
-/// Get access receipt by ID
-async fn get_receipt(
-    State(state): State<AppState>,
-    Query(params): Query<ReceiptQuery>,
-) -> Result<Json<AccessReceipt>, StatusCode> {
-    let cache = state.receipt_cache.read().await;
-
-    match cache.get(&params.receipt_id) {
-        Some(receipt) => Ok(Json(receipt.clone())),
-        None => {
-            warn!("Receipt not found: {}", params.receipt_id);
-            Err(StatusCode::NOT_FOUND)
-        }
-    }
 }
 
 /// Get cache statistics for all tenants
@@ -364,28 +345,6 @@ async fn generate_access_receipt(
     signer.sign_receipt(&receipt).await
 }
 
-/// Submit receipt to ledger
-async fn submit_receipt_to_ledger(receipt: &AccessReceipt) -> Result<()> {
-    let ledger_endpoint = std::env::var("LEDGER_ENDPOINT")
-        .unwrap_or_else(|_| "http://localhost:3000".to_string());
-
-    let response = HTTP_CLIENT
-        .post(format!("{ledger_endpoint}/receipts"))
-        .json(receipt)
-        .send()
-        .await
-        .context("Failed to submit receipt")?;
-
-    if !response.status().is_success() {
-        return Err(anyhow::anyhow!(
-            "Ledger rejected receipt: {}",
-            response.status()
-        ));
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,10 +411,11 @@ mod tests {
         (
             AppState {
                 storage: Arc::new(index),
+                admission: Arc::new(Admission::new(&policy).unwrap()),
                 abac_policy: Arc::new(policy),
                 token_verifier: Arc::new(verifier),
                 receipt_signer: Arc::new(ReceiptSigner::for_test()),
-                receipt_cache: Arc::new(RwLock::new(HashMap::new())),
+                receipt_delivery: None,
                 cache_enabled: true,
                 semantic_cache: Arc::new(SemanticCache::with_config(cache::CacheConfig {
                     cleanup_interval_seconds: 0,
