@@ -3,7 +3,7 @@
 #
 # Build from repository root: docker build -f runtime/sidecar-watcher/Dockerfile .
 
-FROM rust:1.99.1-bookworm AS builder
+FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS builder
 WORKDIR /app
 # Build against the canonical workspace and reviewed Cargo.lock.
 # The root .dockerignore excludes local build outputs and environment files.
@@ -20,7 +20,7 @@ RUN set -eu; \
     test -s "$1"; \
     cp "$1" /app/third-party-licenses/webpki-root-certs-1.0.12.LICENSE
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
