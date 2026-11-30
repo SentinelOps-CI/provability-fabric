@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
 
@@ -205,6 +206,225 @@ func postToLedger(ctx context.Context, hash, specSig string, risk float64, reaso
 	return nil
 }
 
+// Digest identity is a deployment input, not proof of publisher authority.
+var immutableImagePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9./_-]*(?::[0-9]+/[a-z0-9][a-z0-9./_-]*)?@sha256:[0-9a-f]{64}// SPDX-License-Identifier: Apache-2.0
+// Copyright 2025 Provability-Fabric Contributors
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"reflect"
+	"regexp"
+	"strings"
+	"time"
+
+	admissionv1 "k8s.io/api/admission/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
+)
+
+var (
+	runtimeScheme = runtime.NewScheme()
+	codecs        = serializer.NewCodecFactory(runtimeScheme)
+	deserializer  = codecs.UniversalDeserializer()
+)
+
+type LeanCheckRequest struct {
+	Hash      string `json:"hash"`
+	Signature string `json:"signature"`
+}
+
+type LeanCheckResponse struct {
+	Valid bool   `json:"valid"`
+	Error string `json:"error,omitempty"`
+}
+
+type LedgerRequest struct {
+	Hash    string  `json:"hash"`
+	SpecSig string  `json:"specSig"`
+	Risk    float64 `json:"risk"`
+	Reason  string  `json:"reason"`
+}
+
+type LedgerResponse struct {
+	Hash      string  `json:"hash"`
+	SpecSig   string  `json:"specSig"`
+	RiskScore float64 `json:"riskScore"`
+	Reason    string  `json:"reason"`
+}
+
+type AdmissionResponse struct {
+	Allowed   bool                   `json:"allowed"`
+	Result    *metav1.Status         `json:"result,omitempty"`
+	Patch     []byte                 `json:"patch,omitempty"`
+	PatchType *admissionv1.PatchType `json:"patchType,omitempty"`
+}
+
+func init() {
+	_ = corev1.AddToScheme(runtimeScheme)
+	_ = admissionv1.AddToScheme(runtimeScheme)
+}
+
+const (
+	upstreamTimeout = 2 * time.Second
+	maxUpstreamResponseBytes = 64 * 1024
+)
+
+var upstreamClient = &http.Client{
+	Timeout: upstreamTimeout,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// postJSON bounds the full upstream exchange, including the response body,
+// and never forwards proof material to a redirected destination.
+func postJSON(ctx context.Context, url string, payload []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("invalid upstream request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := upstreamClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("upstream transport failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseBytes+1))
+	if err != nil || len(body) > maxUpstreamResponseBytes {
+		return nil, fmt.Errorf("invalid or oversized upstream response")
+	}
+	return body, nil
+}
+
+// decodeLeanVerdict accepts exactly one unambiguous verifier verdict object.
+// Unknown fields, duplicate keys, null values and trailing JSON are invalid.
+func decodeLeanVerdict(body []byte) (LeanCheckResponse, error) {
+	invalid := fmt.Errorf("invalid LeanCheck verdict")
+	var result LeanCheckResponse
+	d := json.NewDecoder(bytes.NewReader(body))
+	start, err := d.Token()
+	if err != nil || start != json.Delim('{') {
+		return result, invalid
+	}
+	seen := make(map[string]bool, 2)
+	for d.More() {
+		key, err := d.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || seen[name] {
+			return result, invalid
+		}
+		seen[name] = true
+		switch name {
+		case "valid":
+			var valid *bool
+			if err := d.Decode(&valid); err != nil || valid == nil {
+				return result, invalid
+			}
+			result.Valid = *valid
+		case "error":
+			var message *string
+			if err := d.Decode(&message); err != nil || message == nil {
+				return result, invalid
+			}
+			result.Error = *message
+		default:
+			return result, invalid
+		}
+	}
+	end, err := d.Token()
+	if err != nil || end != json.Delim('}') || !seen["valid"] {
+		return result, invalid
+	}
+	if _, err := d.Token(); err != io.EOF || (result.Valid && result.Error != "") {
+		return result, invalid
+	}
+	return result, nil
+}
+
+func postToLedger(ctx context.Context, hash, specSig string, risk float64, reason string) error {
+	ledgerURL := os.Getenv("LEDGER_URL")
+	if ledgerURL == "" {
+		ledgerURL = "http://ledger:4000/graphql"
+	}
+
+	query := `mutation Publish($hash: ID!, $specSig: String!, $risk: Float!, $reason: String!) {
+		publish(hash: $hash, specSig: $specSig, risk: $risk, reason: $reason) {
+			hash
+			specSig
+			riskScore
+			reason
+		}
+	}`
+
+	variables := map[string]interface{}{
+		"hash":    hash,
+		"specSig": specSig,
+		"risk":    risk,
+		"reason":  reason,
+	}
+
+	requestBody := map[string]interface{}{
+		"query":     query,
+		"variables": variables,
+	}
+
+	reqBytes, err := json.Marshal(requestBody)
+	if err != nil {
+		return fmt.Errorf("failed to marshal ledger request: %w", err)
+	}
+
+	body, err := postJSON(ctx, ledgerURL, reqBytes)
+	if err != nil {
+		return err
+	}
+
+	var result struct {
+		Data struct {
+			Publish *LedgerResponse `json:"publish"`
+		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors,omitempty"`
+	}
+
+	if err := json.Unmarshal(body, &result); err != nil {
+		return fmt.Errorf("failed to decode ledger response: %w", err)
+	}
+
+	if len(result.Errors) > 0 {
+		return fmt.Errorf("ledger returned GraphQL errors")
+	}
+
+	published := result.Data.Publish
+	if published == nil || published.Hash != hash || published.SpecSig != specSig || published.RiskScore != risk || published.Reason != reason {
+		return fmt.Errorf("ledger returned inconsistent publish result")
+	}
+	return nil
+}
+
+)
+
+func configuredSidecarImage() (string, error) {
+	image := os.Getenv("SIDECAR_IMAGE")
+	if len(image) > 512 || !immutableImagePattern.MatchString(image) {
+		return "", fmt.Errorf("SIDECAR_IMAGE must be an explicit repository@sha256 digest")
+	}
+	return image, nil
+}
+
 func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionResponse, error) {
 	// Extract spec.sig and lean.hash from annotations
 	specSig := pod.Annotations["spec.sig"]
@@ -228,6 +448,11 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 				Message: "Missing required annotations: spec.sig or lean.hash",
 			},
 		}, nil
+	}
+
+	image, err := configuredSidecarImage()
+	if err != nil {
+		return &AdmissionResponse{Allowed: false, Result: &metav1.Status{Message: "Immutable watcher image unavailable"}}, nil
 	}
 
 	// Call LeanCheck microservice
@@ -307,7 +532,7 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 	// Inject sidecar watcher container with security hardening
 	sidecarContainer := corev1.Container{
 		Name:  "sidecar-watcher",
-		Image: "provability-fabric/sidecar-watcher:latest",
+		Image: image,
 		ImagePullPolicy: corev1.PullAlways,
 		TerminationMessagePath: "/dev/termination-log",
 		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
@@ -484,6 +709,14 @@ func buildSidecarPatch(pod *corev1.Pod, expected corev1.Container) ([]patchOpera
 const maxAdmissionReviewBytes = 4 * 1024 * 1024
 
 func handleAdmissionReview(w http.ResponseWriter, r *http.Request) {
+	handleReview(w, r, false)
+}
+
+func handleFinalValidation(w http.ResponseWriter, r *http.Request) {
+	handleReview(w, r, true)
+}
+
+func handleReview(w http.ResponseWriter, r *http.Request, validationOnly bool) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -523,9 +756,13 @@ func handleAdmissionReview(w http.ResponseWriter, r *http.Request) {
 			(pod.APIVersion != "" && pod.APIVersion != "v1") {
 			response = denied("Invalid pod object")
 		} else {
-			response, err = validatePod(r.Context(), &pod, req.DryRun != nil && *req.DryRun)
+			// The final validator independently rechecks the verifier and exact
+			// sidecar contract but never emits a mutation or a ledger event.
+			response, err = validatePod(r.Context(), &pod, validationOnly || (req.DryRun != nil && *req.DryRun))
 			if err != nil || response == nil {
 				response = denied("Pod validation failed")
+			} else if validationOnly && response.Allowed && len(response.Patch) != 0 {
+				response = denied("Required sidecar mutation is absent")
 			}
 		}
 	}
@@ -548,6 +785,9 @@ func handleAdmissionReview(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	if _, err := configuredSidecarImage(); err != nil {
+		panic(err)
+	}
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8443"
@@ -564,6 +804,7 @@ func main() {
 	}
 
 	http.HandleFunc("/mutate", handleAdmissionReview)
+	http.HandleFunc("/validate", handleFinalValidation)
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))

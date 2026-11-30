@@ -151,6 +151,7 @@ func TestAdmissionDryRunDoesNotPublish(t *testing.T) {
 	}))
 	defer ledger.Close()
 	t.Setenv("LEANCHECK_URL", verifier.URL)
+	t.Setenv("SIDECAR_IMAGE", "fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	t.Setenv("LEDGER_URL", ledger.URL)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"spec.sig": "fixture-sig", "lean.hash": "fixture-hash"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "fixture"}}}}
 	got, err := validatePod(context.Background(), pod, true)
@@ -170,6 +171,7 @@ func TestSidecarPatchIdempotenceAndConflicts(t *testing.T) {
 	}))
 	defer verifier.Close()
 	t.Setenv("LEANCHECK_URL", verifier.URL)
+	t.Setenv("SIDECAR_IMAGE", "fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	fresh := func() *corev1.Pod {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"spec.sig": "fixture-sig", "lean.hash": "fixture-hash"}},
@@ -241,4 +243,54 @@ func TestSidecarPatchIdempotenceAndConflicts(t *testing.T) {
 			if got.Allowed || len(got.Patch) != 0 || got.PatchType != nil { t.Fatal("conflicting pod must be denied without a mutation") }
 		})
 	}
+}
+
+func TestImmutableSidecarImageConfiguration(t *testing.T) {
+	for _, value := range []string{"", "repo:latest", "repo:v1", "repo@sha256:bad", "repo@sha256:"+strings.Repeat("A",64), " repo@sha256:"+strings.Repeat("a",64)} {
+		t.Setenv("SIDECAR_IMAGE", value)
+		if _, err := configuredSidecarImage(); err == nil { t.Fatal("mutable or malformed image accepted") }
+	}
+	t.Setenv("SIDECAR_IMAGE", "fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	if got, err := configuredSidecarImage(); err != nil || got != "fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatal("digest identity rejected")
+	}
+}
+
+func TestFinalValidationRequiresExactMutatedPod(t *testing.T) {
+	verifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"valid":true}`))
+	}))
+	defer verifier.Close()
+	t.Setenv("LEANCHECK_URL", verifier.URL)
+	t.Setenv("SIDECAR_IMAGE", "fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"spec.sig":"fixture", "lean.hash":"fixture"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name:"app",Image:"fixture"}}}}
+	call := func(p *corev1.Pod, want bool) {
+		t.Helper()
+		raw, err := json.Marshal(p)
+		if err != nil { t.Fatal(err) }
+		review := admissionv1.AdmissionReview{TypeMeta: metav1.TypeMeta{APIVersion:"admission.k8s.io/v1",Kind:"AdmissionReview"},
+			Request:&admissionv1.AdmissionRequest{UID:"final-fixture", Kind:metav1.GroupVersionKind{Version:"v1",Kind:"Pod"},
+				Resource:metav1.GroupVersionResource{Version:"v1",Resource:"pods"},Operation:admissionv1.Create,Object:runtime.RawExtension{Raw:raw}}}
+		body, err := json.Marshal(review)
+		if err != nil { t.Fatal(err) }
+		rec := httptest.NewRecorder()
+		handleFinalValidation(rec, httptest.NewRequest("POST","/validate",strings.NewReader(string(body))))
+		var got admissionv1.AdmissionReview
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.Response == nil ||
+			got.Response.UID != "final-fixture" || got.Response.Allowed != want || len(got.Response.Patch) != 0 || got.Response.PatchType != nil {
+			t.Fatalf("invalid final verdict: %s",rec.Body.String())
+		}
+	}
+	call(pod,false)
+	patch, err := validatePod(context.Background(),pod,true)
+	if err != nil || !patch.Allowed { t.Fatal("mutation failed") }
+	var ops []struct { Value json.RawMessage }
+	if err := json.Unmarshal(patch.Patch,&ops); err != nil || len(ops)!=2 { t.Fatal("invalid mutation") }
+	var sidecar corev1.Container
+	if json.Unmarshal(ops[0].Value,&sidecar)!=nil || json.Unmarshal(ops[1].Value,&pod.Spec.Volumes)!=nil { t.Fatal("invalid patch values") }
+	pod.Spec.Containers=append(pod.Spec.Containers,sidecar)
+	call(pod,true)
+	pod.Spec.Containers[1].Image="fixture.invalid/modified:latest"
+	call(pod,false)
 }

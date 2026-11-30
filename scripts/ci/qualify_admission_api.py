@@ -54,6 +54,7 @@ def verify_mutation(value, existing_volume=False, default_account=False):
     containers = spec["containers"]
     assert [c["name"] for c in containers] == ["app", "sidecar-watcher"], containers
     sidecar = containers[1]
+    assert sidecar["image"] == "fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert sidecar["securityContext"]["allowPrivilegeEscalation"] is False
     assert sidecar["securityContext"]["runAsNonRoot"] is True
     assert sidecar["securityContext"]["readOnlyRootFilesystem"] is True
@@ -93,7 +94,8 @@ def main():
            "spec":{"replicas":1,"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},
            "spec":{"automountServiceAccountToken":False,"containers":[
                {"name":"webhook","image":"admission-controller-ci:local","imagePullPolicy":"Never",
-                "env":[{"name":"LEANCHECK_URL","value":"http://127.0.0.1:8080/check"},
+                "env":[{"name":"SIDECAR_IMAGE","value":"fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                       {"name":"LEANCHECK_URL","value":"http://127.0.0.1:8080/check"},
                        {"name":"LEDGER_URL","value":"http://127.0.0.1:8080/ledger"}],
                 "volumeMounts":mount,"readinessProbe":{"httpGet":{"path":"/healthz","port":8443,"scheme":"HTTPS"}}},
                {"name":"fixture","image":"admission-fixture-ci:local","imagePullPolicy":"Never",
@@ -115,6 +117,11 @@ def main():
            "metadata":{"name":"pf-admission-fixture"},"webhooks":[
                webhook("a.admission.pf.test","/mutate",443,"IfNeeded"),
                webhook("b.touch.pf.test","/touch",444,"Never")]})
+    final = webhook("final.admission.pf.test","/validate",443,"Never")
+    del final["reinvocationPolicy"]
+    final["sideEffects"] = "None"
+    apply({"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingWebhookConfiguration",
+           "metadata":{"name":"pf-admission-final-fixture"},"webhooks":[final]})
     # Observe registration propagation using an actual denial, never a fixed
     # sleep as a substitute for verifying the webhook is active.
     for _ in range(30):
@@ -134,7 +141,7 @@ def main():
                                "--","wget","-qO-","http://127.0.0.1:8080/counts").stdout)
     assert counts["ledger_calls"] == 0, counts
     for name in ("positive","existing","default-account"):
-        assert counts["checks"].get(name,0) >= 2, f"no observed reinvocation for {name}: {counts}"
+        assert counts["checks"].get(name,0) >= 3, f"no observed reinvocation plus final validation for {name}: {counts}"
     print("PASS: real API-server patch application, observed reinvocation, conflicts, proof refusal and dry-run ledger isolation", counts)
 
 

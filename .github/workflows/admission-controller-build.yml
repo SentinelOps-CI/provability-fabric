@@ -66,7 +66,7 @@ jobs:
             exit "$status"
           }
           trap cleanup EXIT
-          if timeout 10s docker run --rm admission-controller-ci:local > "$fixture/missing.log" 2>&1; then
+          if timeout 10s docker run --rm -e SIDECAR_IMAGE=fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa admission-controller-ci:local > "$fixture/missing.log" 2>&1; then
             echo 'unexpected startup success without certificate' >&2
             exit 1
           else
@@ -77,7 +77,7 @@ jobs:
           openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=localhost' \
             -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -addext 'extendedKeyUsage=serverAuth' \
             -keyout "$fixture/tls.key" -out "$fixture/tls.crt"
-          docker run -d --name "$name" -p 127.0.0.1:18443:8443 \
+          docker run -d --name "$name" -p 127.0.0.1:18443:8443 -e SIDECAR_IMAGE=fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
             --mount "type=bind,source=$fixture,target=/etc/certs,readonly" admission-controller-ci:local
           for attempt in $(seq 1 30); do
             if curl --fail --silent --show-error --max-time 2 --cacert "$fixture/tls.crt" https://127.0.0.1:18443/healthz > "$fixture/health"; then
