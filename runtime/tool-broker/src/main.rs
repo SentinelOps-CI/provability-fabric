@@ -106,6 +106,7 @@ impl ToolBroker {
         let http_client = reqwest::Client::builder()
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .http2_prior_knowledge()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
@@ -217,6 +218,9 @@ impl ToolBroker {
         let latency = start_time.elapsed();
         histogram!("http_request_duration_seconds", latency.as_secs_f64());
 
+        if !response.status().is_success() {
+            return Err(anyhow::anyhow!("Kernel approval request returned non-success status"));
+        }
         let decision: KernelDecision = response
             .json()
             .await
@@ -300,7 +304,8 @@ impl ToolBroker {
             Some(steps) => {
                 let approved_step = steps.iter().find(|step| {
                     step.tool == tool_call.tool
-                        && step.step_index == tool_call.step_index.unwrap_or(0)
+                        && Some(step.step_index) == tool_call.step_index
+                        && step.args == tool_call.args
                 });
 
                 match approved_step {
@@ -313,7 +318,7 @@ impl ToolBroker {
 
                         let latency = start_time.elapsed();
                         histogram!("tool_execution_duration_seconds", latency.as_secs_f64());
-                        counter!("tool_executions_total", 1);
+                        counter!("tool_authorization_evaluations_total", 1);
 
                         Ok(result)
                     }
@@ -448,64 +453,26 @@ impl ToolBroker {
             }
         }
 
-        match step.tool.as_str() {
-            "retrieval" => {
-                if let Some(ref receipts) = step.receipts {
-                    for receipt in receipts {
-                        self.verify_receipt(receipt)?;
-                    }
-                }
-
-                Ok(ToolResult {
-                    success: true,
-                    result: Some(serde_json::json!({
-                        "type": "retrieval_result",
-                        "documents": ["doc1", "doc2"],
-                        "execution_id": execution_id,
-                        "tenant_id": tenant_id
-                    })),
-                    error: None,
-                    execution_id,
-                    timestamp,
-                })
+        // This broker currently has no qualified effect adapter. Passing
+        // admission, receipt and rate-limit checks is not tool execution.
+        if let Some(ref receipts) = step.receipts {
+            for receipt in receipts {
+                self.verify_receipt(receipt)?;
             }
-            "search" => Ok(ToolResult {
-                success: true,
-                result: Some(serde_json::json!({
-                    "type": "search_result",
-                    "results": ["result1", "result2"],
-                    "execution_id": execution_id,
-                    "tenant_id": tenant_id
-                })),
-                error: None,
-                execution_id,
-                timestamp,
-            }),
-            "email" => Ok(ToolResult {
-                success: true,
-                result: Some(serde_json::json!({
-                    "type": "email_sent",
-                    "recipient": step.args.get("to"),
-                    "execution_id": execution_id,
-                    "tenant_id": tenant_id
-                })),
-                error: None,
-                execution_id,
-                timestamp,
-            }),
-            _ => Ok(ToolResult {
-                success: true,
-                result: Some(serde_json::json!({
-                    "type": "tool_result",
-                    "tool": step.tool,
-                    "execution_id": execution_id,
-                    "tenant_id": tenant_id
-                })),
-                error: None,
-                execution_id,
-                timestamp,
-            }),
         }
+        Ok(ToolResult {
+            success: false,
+            result: Some(serde_json::json!({
+                "type": "authorization_only",
+                "effect_status": "not_executed",
+                "tool": step.tool,
+                "execution_id": execution_id,
+                "tenant_id": tenant_id
+            })),
+            error: Some("No qualified execution adapter configured".to_string()),
+            execution_id,
+            timestamp,
+        })
     }
 
     fn verify_receipt(&self, receipt: &AccessReceipt) -> Result<()> {
@@ -642,6 +609,13 @@ mod wave10_tests {
         LOCK.get_or_init(|| Mutex::new(())).lock().await
     }
 
+    fn authorization_only(result: &ToolResult) -> bool {
+        !result.success && result.result.as_ref().is_some_and(|value| {
+            value.get("type").and_then(|v| v.as_str()) == Some("authorization_only")
+                && value.get("effect_status").and_then(|v| v.as_str()) == Some("not_executed")
+        })
+    }
+
     fn make_step(tool: &str) -> ApprovedStep {
         ApprovedStep {
             step_index: 0,
@@ -694,8 +668,8 @@ mod wave10_tests {
             step_index: Some(0),
         };
 
-        assert!(broker.execute_tool(&call, "plan-a").await.unwrap().success);
-        assert!(broker.execute_tool(&call, "plan-a").await.unwrap().success);
+        assert!(authorization_only(&broker.execute_tool(&call, "plan-a").await.unwrap()));
+        assert!(authorization_only(&broker.execute_tool(&call, "plan-a").await.unwrap()));
         let denied_a = broker.execute_tool(&call, "plan-a").await.unwrap();
         assert!(!denied_a.success);
         assert!(
@@ -709,7 +683,7 @@ mod wave10_tests {
 
         let ok_b = broker.execute_tool(&call, "plan-b").await.unwrap();
         assert!(
-            ok_b.success,
+            authorization_only(&ok_b),
             "tenant-b must remain isolated from tenant-a usage"
         );
     }
@@ -755,11 +729,7 @@ mod wave10_tests {
             step_index: Some(0),
         };
 
-        assert!(broker
-            .execute_tool(&call, "plan-throttle")
-            .await
-            .unwrap()
-            .success);
+        assert!(authorization_only(&broker.execute_tool(&call, "plan-throttle").await.unwrap()));
 
         let start = Instant::now();
         let result = broker
@@ -767,7 +737,7 @@ mod wave10_tests {
             .await
             .unwrap();
         let elapsed = start.elapsed();
-        assert!(result.success);
+        assert!(authorization_only(&result));
         assert!(
             elapsed >= Duration::from_millis(25),
             "throttle branch should sleep; elapsed {:?}",
@@ -820,11 +790,7 @@ mod wave10_tests {
             step_index: Some(0),
         };
 
-        assert!(broker
-            .execute_tool(&call, "plan-budget")
-            .await
-            .unwrap()
-            .success);
+        assert!(authorization_only(&broker.execute_tool(&call, "plan-budget").await.unwrap()));
 
         let denied = broker.execute_tool(&call, "plan-budget").await.unwrap();
         assert!(!denied.success);
@@ -882,7 +848,7 @@ mod wave10_tests {
         let result = broker.execute_tool(&call, "plan-opt-out").await.unwrap();
         std::env::remove_var("PF_ENFORCE_TENANT");
 
-        assert!(result.success);
+        assert!(authorization_only(&result));
         assert_eq!(
             result
                 .result
@@ -956,7 +922,7 @@ mod wave10_tests {
             .await
             .unwrap();
 
-        assert!(result.success);
+        assert!(authorization_only(&result));
         assert_eq!(
             result
                 .result
@@ -979,6 +945,23 @@ mod wave10_tests {
         std::env::set_var("PF_ENFORCE_TENANT", "false");
         assert!(!ToolBroker::tenant_enforced());
         std::env::remove_var("PF_ENFORCE_TENANT");
+    }
+
+    #[tokio::test]
+    async fn exact_plan_argument_binding_and_no_fabricated_effect() {
+        let broker = ToolBroker::new("http://localhost:8080".to_string());
+        let mut step = make_step("email");
+        step.args.insert("to".to_string(), serde_json::json!("fixture@example.invalid"));
+        broker.install_approved_plan("bound-plan",Some("tenant-a".to_string()),vec![step.clone()]).await;
+        let mut call = ToolCall {tool:step.tool.clone(),args:step.args.clone(),step_index:Some(0)};
+        let observed = broker.execute_tool(&call,"bound-plan").await.unwrap();
+        assert!(authorization_only(&observed));
+        assert!(observed.result.as_ref().unwrap().get("recipient").is_none());
+        call.args.insert("to".to_string(),serde_json::json!("other@example.invalid"));
+        assert!(broker.execute_tool(&call,"bound-plan").await.is_err());
+        call.args = step.args;
+        call.step_index = None;
+        assert!(broker.execute_tool(&call,"bound-plan").await.is_err());
     }
 
     #[test]
