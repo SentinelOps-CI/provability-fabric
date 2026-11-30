@@ -164,5 +164,76 @@ class ArtifactEvidenceTests(unittest.TestCase):
                     storage.open.assert_not_called()
 
 
+    def test_fresh_upload_retries_only_metadata_404(self):
+        from unittest.mock import Mock, patch
+        from urllib.error import HTTPError
+        import json
+
+        class Response(io.BytesIO):
+            status = 200
+
+        def http_error(status):
+            return HTTPError("https://api.github.com/fixture", status,
+                             "private diagnostic", {}, io.BytesIO(b"private body"))
+
+        api, storage = Mock(), Mock()
+        redirect = "https://artifact.blob.core.windows.net/archive?sig=fixture"
+        api.open.side_effect = [
+            http_error(404), http_error(404),
+            Response(json.dumps(fixture()).encode()),
+            HTTPError("https://api.github.com/fixture", 302, "redirect",
+                      {"Location": redirect}, io.BytesIO()),
+        ]
+        storage.open.return_value = Response(ARCHIVE)
+        with patch("tools.ci.github_artifact_evidence.build_opener",
+                   side_effect=[api, storage]), patch(
+                       "tools.ci.github_artifact_evidence.time.sleep") as sleep:
+            self.assertEqual(retrieve(POLICY, "fixture-token", just_uploaded=True), DIGEST)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+        self.assertEqual(api.open.call_count, 4)
+
+    def test_metadata_retry_is_bounded_and_opt_in(self):
+        from unittest.mock import Mock, patch
+        from urllib.error import HTTPError
+
+        for status, fresh, attempts in ((404, True, 5), (404, False, 1),
+                                        (403, True, 1), (429, True, 1),
+                                        (500, True, 1)):
+            with self.subTest(status=status, fresh=fresh):
+                api = Mock()
+                api.open.side_effect = [
+                    HTTPError("https://api.github.com/fixture", status, "private",
+                              {}, io.BytesIO(b"private body"))
+                    for _ in range(attempts)
+                ]
+                with patch("tools.ci.github_artifact_evidence.build_opener",
+                           return_value=api), patch(
+                               "tools.ci.github_artifact_evidence.time.sleep") as sleep:
+                    with self.assertRaisesRegex(EvidenceError,
+                                                f"metadata_transport .HTTP {status}."):
+                        retrieve(POLICY, "fixture-token", just_uploaded=fresh)
+                self.assertEqual(api.open.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
+
+    def test_fresh_upload_does_not_retry_identity_mismatch(self):
+        from unittest.mock import Mock, patch
+        import json
+
+        class Response(io.BytesIO):
+            status = 200
+
+        api = Mock()
+        metadata = fixture()
+        metadata["id"] = 999
+        api.open.return_value = Response(json.dumps(metadata).encode())
+        with patch("tools.ci.github_artifact_evidence.build_opener",
+                   return_value=api), patch(
+                       "tools.ci.github_artifact_evidence.time.sleep") as sleep:
+            with self.assertRaisesRegex(EvidenceError, "artifact mismatch: id"):
+                retrieve(POLICY, "fixture-token", just_uploaded=True)
+        self.assertEqual(api.open.call_count, 1)
+        sleep.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

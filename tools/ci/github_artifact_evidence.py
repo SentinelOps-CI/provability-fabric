@@ -11,6 +11,7 @@ import hmac
 from http.client import HTTPException
 import json
 import re
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -108,13 +109,32 @@ def _signed_url(value):
     return value
 
 
-def retrieve(policy, token):
+def _open_metadata(opener, request, *, just_uploaded):
+    """Retry only publication-lag 404s for a caller's newly uploaded artifact."""
+    delays = (1, 2, 4, 8) if just_uploaded else ()
+    for attempt in range(len(delays) + 1):
+        try:
+            return opener.open(request, timeout=20)
+        except HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status == 404 and attempt < len(delays):
+                time.sleep(delays[attempt])
+                continue
+            # Fixed stage and numeric HTTP status only; no URL or response body.
+            raise EvidenceError(f"artifact retrieval failed: metadata_transport (HTTP {status})") from None
+
+
+def retrieve(policy, token, *, just_uploaded=False):
     """Read authenticated API metadata, then hash the archive via a separate
     credential-free HTTPS request. Never log signed URLs or bearer credentials.
+    Set just_uploaded only for a freshly finalized upload; all identity and
+    byte checks still apply, and non-404 failures are never retried.
     """
     policy.validate()
     _check(isinstance(token, str) and bool(token) and not any(c.isspace() for c in token),
            "missing or invalid API credential")
+    _check(type(just_uploaded) is bool, "invalid upload retry mode")
     opener = build_opener(_RejectRedirect())
     base = (f"https://api.github.com/repos/{policy.repository}/actions/artifacts/"
             f"{policy.artifact_id}")
@@ -122,7 +142,8 @@ def retrieve(policy, token):
                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "pf-artifact-verifier"}
     stage = "metadata_transport"
     try:
-        with opener.open(Request(base, headers=headers), timeout=20) as response:
+        with _open_metadata(opener, Request(base, headers=headers),
+                            just_uploaded=just_uploaded) as response:
             _check(response.status == 200, "unexpected metadata status")
             data = response.read(MAX_METADATA + 1)
             _check(len(data) <= MAX_METADATA, "oversized metadata")
