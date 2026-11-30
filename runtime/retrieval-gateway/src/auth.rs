@@ -8,12 +8,14 @@
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::{Deserialize, Serialize};
+use serde::{de::{self, MapAccess, Visitor}, Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const AUDIENCE: &str = "pf-retrieval-gateway";
 const MAX_TOKEN_BYTES: usize = 8192;
+const MAX_KEY_CONFIG_BYTES: usize = 16 * 1024;
+const MAX_TRUSTED_KEYS: usize = 32;
 const MAX_LIFETIME_SECONDS: u64 = 3600;
 const MAX_FUTURE_IAT_SECONDS: u64 = 30;
 
@@ -41,6 +43,38 @@ struct ProtectedHeader {
     kid: String,
 }
 
+// Deserialize directly from the map stream. A normal HashMap decoder silently
+// replaces duplicate key IDs, making ambiguous operator configuration valid.
+struct UniqueKeyMap(HashMap<String, String>);
+
+impl<'de> Deserialize<'de> for UniqueKeyMap {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        struct KeyMapVisitor;
+        impl<'de> Visitor<'de> for KeyMapVisitor {
+            type Value = UniqueKeyMap;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded object of distinct verifier key IDs")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Self::Value, M::Error> {
+                let mut keys = HashMap::new();
+                while let Some((kid, key)) = map.next_entry::<String, String>()? {
+                    if keys.len() >= MAX_TRUSTED_KEYS || keys.contains_key(&kid) {
+                        return Err(de::Error::custom("duplicate or excessive verifier key IDs"));
+                    }
+                    keys.insert(kid, key);
+                }
+                Ok(UniqueKeyMap(keys))
+            }
+        }
+        decoder.deserialize_map(KeyMapVisitor)
+    }
+}
+
+fn valid_identifier(value: &str, limit: usize) -> bool {
+    !value.is_empty() && value.len() <= limit &&
+        !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// An immutable set of trusted Ed25519 public keys and the expected issuer.
 pub struct TokenVerifier {
     keys: HashMap<String, VerifyingKey>,
@@ -58,15 +92,22 @@ impl TokenVerifier {
             .context("RETRIEVAL_JWT_VERIFY_KEYS_JSON is mandatory")?;
         let issuer = std::env::var("RETRIEVAL_JWT_ISSUER")
             .context("RETRIEVAL_JWT_ISSUER is mandatory")?;
-        let encoded: HashMap<String, String> =
-            serde_json::from_str(&json).context("Invalid verifier key map")?;
+        Self::from_config(&json, issuer)
+    }
+
+    fn from_config(json: &str, issuer: String) -> Result<Self> {
+        if json.len() > MAX_KEY_CONFIG_BYTES {
+            bail!("Verifier key configuration exceeds size limit");
+        }
+        let UniqueKeyMap(encoded) =
+            serde_json::from_str(json).map_err(|_| anyhow::anyhow!("Invalid verifier key map"))?;
         if encoded.is_empty() {
             bail!("At least one trusted verifier key is mandatory");
         }
         let mut keys = HashMap::with_capacity(encoded.len());
         for (kid, key_b64) in encoded {
-            if kid.trim().is_empty() {
-                bail!("Verifier key ID must be nonempty");
+            if !valid_identifier(&kid, 128) {
+                bail!("Invalid verifier key ID");
             }
             let raw = URL_SAFE_NO_PAD.decode(key_b64.as_bytes())
                 .context("Invalid base64url verifier key")?;
@@ -81,8 +122,14 @@ impl TokenVerifier {
     }
 
     pub(crate) fn from_keys(keys: HashMap<String, VerifyingKey>, issuer: String) -> Result<Self> {
-        if keys.is_empty() || issuer.trim().is_empty() {
-            bail!("Trusted keys and nonempty issuer are mandatory");
+        if keys.is_empty() || keys.len() > MAX_TRUSTED_KEYS || !valid_identifier(&issuer, 512) {
+            bail!("Bounded trusted keys and valid issuer are mandatory");
+        }
+        let mut material = HashSet::new();
+        for (kid, key) in &keys {
+            if !valid_identifier(kid, 128) || key.is_weak() || !material.insert(key.to_bytes()) {
+                bail!("Invalid or aliased verifier key");
+            }
         }
         Ok(Self { keys, issuer })
     }
@@ -336,6 +383,55 @@ mod tests {
         assert!(TokenVerifier::from_keys(HashMap::from([(
             "a".into(), key(4).verifying_key(),
         )]), "".into()).is_err());
+    }
+
+    #[test]
+    fn reject_ambiguous_and_unbounded_trust_configuration() {
+        let public = URL_SAFE_NO_PAD.encode(key(7).verifying_key().to_bytes());
+        let second = URL_SAFE_NO_PAD.encode(key(8).verifying_key().to_bytes());
+        let valid = format!(r#"{{"a":"{public}","b":"{second}"}}"#);
+        assert!(TokenVerifier::from_config(&valid, "issuer".into()).is_ok());
+        for invalid in [
+            format!(r#"{{"a":"{public}","a":"{second}"}}"#),
+            format!(r#"{{"a":"{public}","\u0061":"{second}"}}"#),
+            format!(r#"{{"a":"{public}","b":"{public}"}}"#),
+            format!(r#"{{" a":"{public}"}}"#),
+            format!(r#"{{"{}":"{public}"}}"#, "k".repeat(129)),
+            format!(r#"{{"a":"{public}"}} null"#),
+            format!(r#"{{"a":"{}"}}"#, URL_SAFE_NO_PAD.encode([0_u8; 32])),
+            " ".repeat(MAX_KEY_CONFIG_BYTES + 1),
+        ] {
+            assert!(TokenVerifier::from_config(&invalid, "issuer".into()).is_err());
+        }
+        let excessive = serde_json::to_string(&(
+            (0..=MAX_TRUSTED_KEYS).map(|i| (format!("key-{i}"), public.clone())).collect::<HashMap<_, _>>()
+        )).unwrap();
+        assert!(TokenVerifier::from_config(&excessive, "issuer".into()).is_err());
+        for issuer in ["", " issuer", "two words", "issuer\n"] {
+            assert!(TokenVerifier::from_config(&valid, issuer.into()).is_err());
+        }
+    }
+
+    #[test]
+    fn restart_with_removed_key_rejects_still_unexpired_token() {
+        let now = 1_900_000_000;
+        let old = key(3);
+        let new = key(4);
+        let old_token = signed(&old, "old", &claims(now));
+        let new_token = signed(&new, "new", &claims(now));
+        let overlap = TokenVerifier::from_keys(HashMap::from([
+            ("old".into(), old.verifying_key()),
+            ("new".into(), new.verifying_key()),
+        ]), "test-issuer".into()).unwrap();
+        assert!(overlap.verify_at(&old_token, "tenant-a", "alice", now).is_ok());
+        assert!(overlap.verify_at(&new_token, "tenant-a", "alice", now).is_ok());
+        let rotated = TokenVerifier::from_keys(HashMap::from([
+            ("new".into(), new.verifying_key()),
+        ]), "test-issuer".into()).unwrap();
+        assert!(rotated.verify_at(&old_token, "tenant-a", "alice", now).is_err());
+        assert!(rotated.verify_at(&new_token, "tenant-a", "alice", now).is_ok());
+        // The old instance still trusts the old key: fleet rollout matters.
+        assert!(overlap.verify_at(&old_token, "tenant-a", "alice", now).is_ok());
     }
 
     #[test]

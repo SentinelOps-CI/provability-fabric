@@ -192,3 +192,7 @@ independently generated issuer and receipt keys. It checks exact returned
 identifiers, signed receipt commitments, concurrent tenant requests, label
 changes and revoked database SELECT access. It is not a production issuer
 rollout, ledger-persistence test or general proof of mediation.
+
+### Bounded trust-root configuration and rotation semantics
+
+The candidate parses the key object directly, rejecting duplicate (including escaped-equivalent) IDs before map construction. Limits are 16 KiB of configuration, 32 keys, 128 bytes per key ID and 512 bytes for the issuer identifier; whitespace/control characters in identifiers, weak Ed25519 keys and aliases of identical public key material reject startup. Distinct keys under distinct identifiers support overlap during rotation. Removing a key from configuration rejects its still-unexpired credentials only on instances that have actually loaded the new configuration. This immutable verifier has no hot reload, fleet-wide atomic revocation or individual token revocation. A restart test models overlap, new-key-only state and a stale instance; it does not demonstrate fleet convergence. Production acceptance requires an independently administered issuer with authenticated principal-to-tenant/subject/scope mapping, private-key custody, audited issuance, distribution and rollout observability, an emergency key-removal procedure and explicit replay/revocation semantics. Do not replace this with a signer that trusts caller-supplied identity or scopes.

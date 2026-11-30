@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+name: FIFO independent runner repeatability
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'runtime/sidecar-watcher/**'
+      - 'Cargo.lock'
+      - '.github/workflows/fifo-repeatability.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  repeated-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record exact source and host conditions
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          mkdir -p "$RUNNER_TEMP/fifo-repeat"
+          {
+            git rev-parse HEAD
+            rustc --version --verbose
+            cargo --version
+            uname -a
+            lscpu
+            grep -E '^(Cpus_allowed_list|Mems_allowed_list):' /proc/self/status
+            for p in /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; do
+              if test -r "$p"; then
+                printf '%s\n' "$p"
+                cat "$p"
+              fi
+            done
+          } | tee "$RUNNER_TEMP/fifo-repeat/environment.txt"
+      - name: Run five original release gates and retain every outcome
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p sidecar-watcher --lib --no-run
+          failures=0
+          d="$RUNNER_TEMP/fifo-repeat"
+          for trial in 1 2 3 4 5; do
+            if cargo test --locked --release -p sidecar-watcher --lib concurrency::tests::test_performance_benchmark -- --exact --test-threads=1 --nocapture 2>&1 | tee "$d/trial-$trial.txt"; then
+              if grep -F 'running 1 test' "$d/trial-$trial.txt" && grep -F '1 passed; 0 failed' "$d/trial-$trial.txt"; then
+                printf '%s,pass\n' "$trial" >> "$d/outcomes.csv"
+              else
+                printf '%s,invalid\n' "$trial" >> "$d/outcomes.csv"
+                failures=$((failures+1))
+              fi
+            else
+              printf '%s,fail\n' "$trial" >> "$d/outcomes.csv"
+              failures=$((failures+1))
+            fi
+          done
+          git diff --exit-code -- Cargo.lock
+          test "$failures" -eq 0
+      - name: Collect paired implementation diagnostics
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo run --locked --release -p sidecar-watcher --example queue_performance_diagnostic | tee "$RUNNER_TEMP/fifo-repeat/paired.csv"
+      - name: Retain all trials, never select a passing subset
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fifo-repeatability-${{ matrix.replica }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fifo-repeat/
+          if-no-files-found: error
