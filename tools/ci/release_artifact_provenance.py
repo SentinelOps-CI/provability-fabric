@@ -8,11 +8,13 @@ The trusted OpenSSL executable and verifier environment are part of the TCB.
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
+import hmac
 from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
 
+from tools.ci import github_artifact_evidence, github_run_evidence
 from tools.ci.github_artifact_evidence import ArtifactPolicy
 from tools.ci.github_run_evidence import EvidenceError, Policy, _check, _json_object
 
@@ -123,3 +125,42 @@ def verify_statement(policy, statement, signature, *, now):
         raise EvidenceError("invalid signed timestamp") from None
     _check(timedelta(0) <= now - timestamp <= policy.max_age, "stale or future statement")
     return obj["artifact_sha256"]
+
+
+@dataclass(frozen=True)
+class VerifiedArtifactBinding:
+    """Qualified metadata, authenticated assertion and exact archive digest.
+
+    The actual upload job, execution semantics, and contents remain unverified.
+    This object is not a release verdict and does not authorize publication.
+    """
+    run_id: int
+    attempt: int
+    job_id: int
+    artifact_id: int
+    archive_sha256: str
+
+
+def retrieve_verified_binding(policy, statement, signature, token, *, now):
+    """Compose all three verifiers under one independently supplied policy.
+
+    Signature verification precedes network access. The named producer job must
+    match the exact job ID at its required-policy position, not just any
+    successful job in the run. The archive adapter independently checks bytes.
+    """
+    signed_digest = verify_statement(policy, statement, signature, now=now)
+    job_ids = github_run_evidence.retrieve(policy.run, token, now=now)
+    required_names = tuple(name for name, _ in policy.run.required)
+    _check(type(job_ids) is tuple and len(job_ids) == len(required_names)
+           and all(type(n) is int and n > 0 for n in job_ids)
+           and len(set(job_ids)) == len(job_ids), "invalid verified job identities")
+    _check(job_ids[required_names.index(policy.job_name)] == policy.job_id,
+           "authenticated statement job does not match verified job")
+    archive_digest = github_artifact_evidence.retrieve(policy.artifact, token)
+    _check(type(archive_digest) is str
+           and hmac.compare_digest(archive_digest, signed_digest),
+           "verified archive differs from authenticated statement")
+    return VerifiedArtifactBinding(
+        policy.run.run_id, policy.run.attempt, policy.job_id,
+        policy.artifact.artifact_id, archive_digest,
+    )

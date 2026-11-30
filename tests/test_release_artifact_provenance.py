@@ -125,5 +125,68 @@ class ProvenanceTests(unittest.TestCase):
                 self.verify(raw, sig)
 
 
+    def test_composed_binding_checks_exact_job_and_archive(self):
+        from unittest.mock import patch
+        from tools.ci.release_artifact_provenance import (
+            VerifiedArtifactBinding, retrieve_verified_binding,
+        )
+        policy = replace(self.policy, run=replace(
+            self.policy.run, required=(("other", ("test",)), ("producer", ("test",)))))
+        raw = self.statement()
+        sig = self.sign(raw)
+        with patch("tools.ci.github_run_evidence.retrieve", return_value=(8, 6)) as run, \
+             patch("tools.ci.github_artifact_evidence.retrieve", return_value="b" * 64) as archive:
+            self.assertEqual(retrieve_verified_binding(policy, raw, sig, "fixture", now=NOW),
+                             VerifiedArtifactBinding(3, 4, 6, 5, "b" * 64))
+            run.assert_called_once_with(policy.run, "fixture", now=NOW)
+            archive.assert_called_once_with(policy.artifact, "fixture")
+
+    def test_composed_binding_rejects_bad_signature_before_network(self):
+        from unittest.mock import patch
+        from tools.ci.release_artifact_provenance import retrieve_verified_binding
+        raw = self.statement()
+        with patch("tools.ci.github_run_evidence.retrieve") as run, \
+             patch("tools.ci.github_artifact_evidence.retrieve") as archive:
+            with self.assertRaises(EvidenceError):
+                retrieve_verified_binding(self.policy, raw, self.sign(raw, key="other"),
+                                          "fixture", now=NOW)
+            run.assert_not_called()
+            archive.assert_not_called()
+
+    def test_composed_binding_rejects_job_substitution(self):
+        from unittest.mock import patch
+        from tools.ci.release_artifact_provenance import retrieve_verified_binding
+        policy = replace(self.policy, run=replace(
+            self.policy.run, required=(("other", ("test",)), ("producer", ("test",)))))
+        raw = self.statement()
+        sig = self.sign(raw)
+        for job_ids in ((6, 8), (6,), (6, 6), (8, True), [8, 6]):
+            with self.subTest(job_ids=job_ids):
+                with patch("tools.ci.github_run_evidence.retrieve", return_value=job_ids), \
+                     patch("tools.ci.github_artifact_evidence.retrieve") as archive:
+                    with self.assertRaises(EvidenceError):
+                        retrieve_verified_binding(policy, raw, sig, "fixture", now=NOW)
+                    archive.assert_not_called()
+
+    def test_composed_binding_rejects_unavailable_or_mismatched_evidence(self):
+        from unittest.mock import patch
+        from tools.ci.release_artifact_provenance import retrieve_verified_binding
+        raw = self.statement()
+        sig = self.sign(raw)
+        with patch("tools.ci.github_run_evidence.retrieve", side_effect=EvidenceError("run failed")), \
+             patch("tools.ci.github_artifact_evidence.retrieve") as archive:
+            with self.assertRaises(EvidenceError):
+                retrieve_verified_binding(self.policy, raw, sig, "fixture", now=NOW)
+            archive.assert_not_called()
+        with patch("tools.ci.github_run_evidence.retrieve", return_value=(6,)):
+            with patch("tools.ci.github_artifact_evidence.retrieve", side_effect=EvidenceError("missing archive")):
+                with self.assertRaises(EvidenceError):
+                    retrieve_verified_binding(self.policy, raw, sig, "fixture", now=NOW)
+            for digest in ("c" * 64, None):
+                with patch("tools.ci.github_artifact_evidence.retrieve", return_value=digest):
+                    with self.assertRaises(EvidenceError):
+                        retrieve_verified_binding(self.policy, raw, sig, "fixture", now=NOW)
+
+
 if __name__ == "__main__":
     unittest.main()
