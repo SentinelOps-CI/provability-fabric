@@ -1,38 +1,23 @@
+# Explicitly provision these identities; defaults intentionally refuse rendering.
 image:
   sidecarWatcher:
-    repository: provability-fabric/sidecar-watcher
-    tag: latest
-    pullPolicy: IfNotPresent
+    reference: ""
   admissionController:
-    repository: provability-fabric/admission-controller
-    tag: latest
-    pullPolicy: IfNotPresent
-
+    reference: ""
+    pullPolicy: Always
 webhooks:
-  namespaceSelector: {}
-  objectSelector:
-    matchExpressions:
-      - key: pf/enforce
-        operator: In
-        values: ["true"]
+  namespaceLabel: pf/enforce
   timeouts:
     mutating: 10
-    validating: 10
-  failurePolicy: Fail
-
+    validating: 5
 caBundle: ""
-
 admission:
   replicaCount: 1
-  service:
-    type: ClusterIP
-    port: 443
   tls:
-    secretName: pf-enforce-certs
-  extraEnv: []
-
+    secretName: ""
+  leancheckURL: ""
+  ledgerURL: ""
 rbac:
-  create: true
   serviceAccount:
-    create: true
     name: ""
+    create: true
