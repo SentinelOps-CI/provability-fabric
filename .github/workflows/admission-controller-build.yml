@@ -94,7 +94,6 @@ jobs:
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: local
-      KUBECONFIG: ${{ runner.temp }}/pf-admission-kubeconfig
     steps:
       - uses: actions/checkout@v4
         with:
@@ -108,6 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          printf 'KUBECONFIG=%s/pf-admission-kubeconfig\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/admission-api-fixture" "$RUNNER_TEMP/bin"
           CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/admission-api-fixture/fixture" runtime/admission-controller/testdata/kube-fixture/main.go
           docker build --pull -t admission-controller-ci:local runtime/admission-controller

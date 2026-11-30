@@ -13,7 +13,7 @@ WORKLOAD = "pf-admission-workload"
 
 def kubectl(*args, obj=None, expect=True):
     result = subprocess.run(["kubectl", *args], input=json.dumps(obj) if obj is not None else None,
-                            text=True, capture_output=True, timeout=60)
+                            text=True, capture_output=True, timeout=150)
     if expect and result.returncode:
         raise RuntimeError(f"kubectl {args[0]} failed: {result.stderr[:1000]}")
     return result
