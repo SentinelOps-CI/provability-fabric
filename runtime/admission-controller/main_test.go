@@ -198,7 +198,13 @@ func TestSidecarPatchIdempotenceAndConflicts(t *testing.T) {
 	}
 	var sidecar corev1.Container
 	var volumes []corev1.Volume
-	if json.Unmarshal(ops[0].Value, &sidecar) != nil || json.Unmarshal(ops[1].Value, &volumes) != nil || len(volumes) != 2 { t.Fatal("invalid patch values") }
+	if json.Unmarshal(ops[0].Value, &sidecar) != nil || json.Unmarshal(ops[1].Value, &volumes) != nil || len(volumes) != 3 { t.Fatal("invalid patch values") }
+	if len(sidecar.VolumeMounts) != 3 ||
+		sidecar.VolumeMounts[2].Name != "pf-sidecar-no-token" ||
+		sidecar.VolumeMounts[2].MountPath != "/var/run/secrets/kubernetes.io/serviceaccount" ||
+		!sidecar.VolumeMounts[2].ReadOnly {
+		t.Fatal("watcher token-path isolation missing")
+	}
 	pod.Spec.Containers = append(pod.Spec.Containers, sidecar)
 	pod.Spec.Volumes = volumes
 	got = admit(pod)
@@ -206,8 +212,8 @@ func TestSidecarPatchIdempotenceAndConflicts(t *testing.T) {
 	withVolume := fresh()
 	withVolume.Spec.Volumes = []corev1.Volume{{Name: "app-data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 	got = admit(withVolume)
-	if !got.Allowed || json.Unmarshal(got.Patch, &ops) != nil || len(ops) != 3 ||
-		ops[1].Path != "/spec/volumes/-" || ops[2].Path != "/spec/volumes/-" { t.Fatalf("incorrect patch for existing volumes: %s", got.Patch) }
+	if !got.Allowed || json.Unmarshal(got.Patch, &ops) != nil || len(ops) != 4 ||
+		ops[1].Path != "/spec/volumes/-" || ops[2].Path != "/spec/volumes/-" || ops[3].Path != "/spec/volumes/-" { t.Fatalf("incorrect patch for existing volumes: %s", got.Patch) }
 	for _, tc := range []struct {
 		name string
 		change func(*corev1.Pod)
@@ -222,6 +228,11 @@ func TestSidecarPatchIdempotenceAndConflicts(t *testing.T) {
 		{"ephemeral name", func(p *corev1.Pod) { p.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: sidecar.Name}}} }},
 		{"reserved volume before injection", func(p *corev1.Pod) { p.Spec.Containers = p.Spec.Containers[:1] }},
 		{"no workload", func(p *corev1.Pod) { p.Spec.Containers = p.Spec.Containers[1:] }},
+		{"token mount removed", func(p *corev1.Pod) { p.Spec.Containers[1].VolumeMounts = p.Spec.Containers[1].VolumeMounts[:2] }},
+		{"token mount writable", func(p *corev1.Pod) { p.Spec.Containers[1].VolumeMounts[2].ReadOnly = false }},
+		{"token mount substituted", func(p *corev1.Pod) { p.Spec.Containers[1].VolumeMounts[2].Name = "kube-api-access-fixture" }},
+		{"token volume projected", func(p *corev1.Pod) { p.Spec.Volumes[2].VolumeSource = corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{}} }},
+		{"workload token-guard mount", func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: volumes[2].Name, MountPath: "/shared"}} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			candidate := pod.DeepCopy()

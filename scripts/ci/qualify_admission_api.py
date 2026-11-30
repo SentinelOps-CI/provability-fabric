@@ -49,7 +49,7 @@ def dry_run(obj, denial=None):
     return json.loads(result.stdout)
 
 
-def verify_mutation(value, existing_volume=False):
+def verify_mutation(value, existing_volume=False, default_account=False):
     spec = value["spec"]
     containers = spec["containers"]
     assert [c["name"] for c in containers] == ["app", "sidecar-watcher"], containers
@@ -59,10 +59,21 @@ def verify_mutation(value, existing_volume=False):
     assert sidecar["securityContext"]["readOnlyRootFilesystem"] is True
     assert sidecar["securityContext"]["capabilities"]["drop"] == ["ALL"]
     volumes = {v["name"]: v for v in spec["volumes"]}
-    for name in ("pf-sidecar-tmp", "pf-sidecar-var-log"):
+    for name in ("pf-sidecar-tmp", "pf-sidecar-var-log", "pf-sidecar-no-token"):
         assert volumes[name]["emptyDir"]["medium"] == "Memory"
-    assert sum(v["name"] == "pf-sidecar-tmp" for v in spec["volumes"]) == 1
-    assert sum(v["name"] == "pf-sidecar-var-log" for v in spec["volumes"]) == 1
+        assert sum(v["name"] == name for v in spec["volumes"]) == 1
+    token_path = "/var/run/secrets/kubernetes.io/serviceaccount"
+    token_mounts = [m for m in sidecar["volumeMounts"] if m["mountPath"] == token_path]
+    assert len(token_mounts) == 1 and token_mounts[0]["name"] == "pf-sidecar-no-token"
+    assert token_mounts[0]["readOnly"] is True
+    assert all("projected" not in volumes[m["name"]] for m in sidecar["volumeMounts"])
+    if default_account:
+        # Preserve the workload's default credential; never share it with the watcher.
+        workload_token = [m for m in containers[0].get("volumeMounts", []) if m["mountPath"] == token_path]
+        assert len(workload_token) == 1 and workload_token[0]["readOnly"] is True
+        sources = volumes[workload_token[0]["name"]]["projected"]["sources"]
+        assert any("serviceAccountToken" in source for source in sources)
+    print("PASS: mutation and watcher token isolation for", value["metadata"]["name"], flush=True)
     if existing_volume:
         assert "workload-data" in volumes
         assert any(m["name"] == "workload-data" and m["mountPath"] == "/data"
@@ -118,7 +129,7 @@ def main():
     verify_mutation(dry_run(pod("positive",hash_value="positive")))
     verify_mutation(dry_run(pod("existing",hash_value="existing",volumes=True)), True)
     # Default service account behavior is deliberately tested separately.
-    verify_mutation(dry_run(pod("default-account",hash_value="default-account",auto_mount=None)))
+    verify_mutation(dry_run(pod("default-account",hash_value="default-account",auto_mount=None)), default_account=True)
     counts = json.loads(kubectl("-n",CONTROL,"exec","deployment/admission-fixture","-c","fixture",
                                "--","wget","-qO-","http://127.0.0.1:8080/counts").stdout)
     assert counts["ledger_calls"] == 0, counts
