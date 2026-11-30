@@ -121,3 +121,7 @@ multiset check. Same-binary measurements include synchronization overhead.
 The channel adapter has no concurrent size/snapshot API and is not a
 drop-in production replacement. No threshold changes or selection claims
 are made; qualification is pending.
+
+## Paired CPU code-generation experiment
+
+Target: bd72e656ccf83c7186e594f89d346fad1a34317a. This diagnostic tests whether compiler target selection changes the absolute latency of the existing ArrayQueue. Compare the production x86-64-v3 flags against target-cpu=native using distinct build directories, the same locked graph, unchanged source, original optimized test and paired alternating execution on four hosted runner jobs. Emit CPU and hypervisor identity directly in logs, retain both compiler configurations, binary digests, functional results and every timing result. Native code generation is experimental and host-specific; a successful result does not authorize deploying a host-specific executable or replacing the portable profile. Baseline failures are retained, not overwritten by candidate success. CPU model and hypervisor are not independently randomized. No performance threshold changes or unsafe code.

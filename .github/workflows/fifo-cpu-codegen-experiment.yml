@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+name: FIFO paired CPU code-generation experiment
+on:
+  pull_request:
+    branches: [security/main-rust-consolidation-20261129]
+    paths:
+      - '.github/workflows/fifo-cpu-codegen-experiment.yml'
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-latest]
+        replicate: [1, 2]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      TARGET: bd72e656ccf83c7186e594f89d346fad1a34317a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          persist-credentials: false
+      - name: Verify immutable source and record physical environment
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test "$(uname -m)" = x86_64
+          d="$RUNNER_TEMP/fifo-codegen"
+          mkdir -p "$d"
+          { git rev-parse HEAD; sha256sum Cargo.lock .cargo/config.toml; rustc --version --verbose; cargo --version; uname -a; lscpu; cat /etc/os-release; } | tee "$d/environment.txt"
+          cargo fetch --locked
+      - name: Build two isolated optimized test binaries
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/fifo-codegen"
+          if [ "${{ matrix.replicate }}" = 1 ]; then order="x86-64-v3 native"; else order="native x86-64-v3"; fi
+          for cpu in $order; do
+            export RUSTFLAGS="-C target-cpu=$cpu"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/fifo-target-$cpu"
+            rustc --print cfg -C "target-cpu=$cpu" | tee "$d/$cpu.cfg"
+            cargo test --locked --release -p sidecar-watcher --lib --no-run --message-format=json > "$d/$cpu.build.json"
+            python3 - "$d/$cpu.build.json" "$d/$cpu.binary" <<'PY'
+          import json, sys
+          from pathlib import Path
+          rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+          selected = [r["executable"] for r in rows if r.get("reason") == "compiler-artifact"
+                      and r.get("target", {}).get("name") == "sidecar_watcher"
+                      and r.get("profile", {}).get("test") is True and r.get("executable")]
+          assert len(selected) == 1, selected
+          Path(sys.argv[2]).write_text(selected[0])
+          PY
+            binary="$(cat "$d/$cpu.binary")"
+            test -x "$binary"
+            sha256sum "$binary" | tee "$d/$cpu.sha256"
+            "$binary" --list > "$d/$cpu.tests"
+            grep -Fx 'concurrency::tests::test_performance_benchmark: test' "$d/$cpu.tests"
+            # Keep existing functional tests, but isolate the timing gate below.
+            "$binary" concurrency::tests --skip concurrency::tests::test_performance_benchmark --test-threads=1 | tee "$d/$cpu.correctness.log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$d/$cpu.correctness.log"
+          done
+      - name: Alternate exact original timing gate on the same runner
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/fifo-codegen"
+          printf 'cpu,round,exit_code\n' > "$d/status.csv"
+          candidate_failed=0
+          for round in $(seq 1 10); do
+            if [ "$(( (round + ${{ matrix.replicate }}) % 2 ))" -eq 0 ]; then order="x86-64-v3 native"; else order="native x86-64-v3"; fi
+            for cpu in $order; do
+              binary="$(cat "$d/$cpu.binary")"
+              log="$d/$cpu-$round.log"
+              set +e
+              "$binary" concurrency::tests::test_performance_benchmark --exact --test-threads=1 --nocapture > "$log" 2>&1
+              code=$?
+              set -e
+              printf '%s,%s,%s\n' "$cpu" "$round" "$code" >> "$d/status.csv"
+              echo "cpu=$cpu round=$round exit=$code"
+              cat "$log"
+              grep -Fq 'running 1 test' "$log"
+              grep -Fq '100k push operations:' "$log"
+              grep -Fq '100k pop operations:' "$log"
+              if [ "$cpu" = native ] && { [ "$code" -ne 0 ] || ! grep -Fq '1 passed; 0 failed' "$log"; }; then
+                candidate_failed=1
+              fi
+            done
+          done
+          test "$(wc -l < "$d/status.csv")" -eq 21
+          git diff --exit-code
+          test "$candidate_failed" -eq 0
+      - name: Preserve diagnostic records and every original gate result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fifo-codegen-${{ matrix.runner }}-${{ matrix.replicate }}
+          path: ${{ runner.temp }}/fifo-codegen/
+          if-no-files-found: error
