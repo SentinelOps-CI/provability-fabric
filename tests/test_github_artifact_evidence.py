@@ -3,7 +3,7 @@ import hashlib
 import io
 import unittest
 from tools.ci.github_artifact_evidence import (
-    ArtifactPolicy, MAX_ARCHIVE, verify_metadata, verify_archive, _signed_url,
+    ArtifactPolicy, MAX_ARCHIVE, verify_metadata, verify_archive, _signed_url, retrieve,
 )
 from tools.ci.github_run_evidence import EvidenceError
 
@@ -67,6 +67,48 @@ class ArtifactEvidenceTests(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(EvidenceError):
                     _signed_url(value)
+
+
+    def test_transport_credential_separation(self):
+        from unittest.mock import patch, Mock
+        from urllib.error import HTTPError
+        import json
+
+        class Response(io.BytesIO):
+            status = 200
+
+        api = Mock()
+        storage = Mock()
+        redirect = "https://artifact.blob.core.windows.net/archive?sig=fixture"
+        api.open.side_effect = [
+            Response(json.dumps(fixture()).encode()),
+            HTTPError("https://api.github.com/fixture", 302, "redirect",
+                      {"Location": redirect}, io.BytesIO()),
+        ]
+        storage.open.return_value = Response(ARCHIVE)
+        with patch("tools.ci.github_artifact_evidence.build_opener",
+                   side_effect=[api, storage]):
+            self.assertEqual(retrieve(POLICY, "fixture-token"), DIGEST)
+        for call in api.open.call_args_list:
+            request = call.args[0]
+            self.assertEqual(request.get_header("Authorization"), "Bearer fixture-token")
+        request = storage.open.call_args.args[0]
+        self.assertEqual(request.full_url, redirect)
+        self.assertIsNone(request.get_header("Authorization"))
+        self.assertIsNone(request.get_header("Cookie"))
+
+    def test_metadata_redirect_is_rejected(self):
+        from unittest.mock import patch, Mock
+        from urllib.error import HTTPError
+
+        api = Mock()
+        api.open.side_effect = HTTPError("https://api.github.com/fixture", 302,
+                                         "redirect", {"Location": "https://evil.test/"},
+                                         io.BytesIO())
+        with patch("tools.ci.github_artifact_evidence.build_opener", return_value=api):
+            with self.assertRaises(EvidenceError):
+                retrieve(POLICY, "fixture-token")
+        self.assertEqual(api.open.call_count, 1)
 
 
 if __name__ == "__main__":

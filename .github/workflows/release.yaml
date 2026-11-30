@@ -89,6 +89,52 @@ jobs:
           print("Verified historical run/job metadata; no production approval")
           PY
 
+  github-artifact-smoke:
+    name: Native archive byte integrity smoke (not release qualification)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create synthetic artifact
+        run: printf 'artifact integrity smoke only\n' > "$RUNNER_TEMP/artifact-fixture.txt"
+      - name: Upload synthetic artifact
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-integrity-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/artifact-fixture.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify authenticated archive metadata and actual archive bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          ARTIFACT_NAME: release-integrity-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE_BRANCH: ${{ github.head_ref }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from tools.ci.github_artifact_evidence import ArtifactPolicy, retrieve
+          env = os.environ
+          expected = env["ARTIFACT_DIGEST"]
+          p = ArtifactPolicy(env["GITHUB_REPOSITORY"], int(env["REPOSITORY_ID"]),
+                             int(env["GITHUB_RUN_ID"]), int(env["ARTIFACT_ID"]),
+                             env["ARTIFACT_NAME"], env["SOURCE_BRANCH"],
+                             env["SOURCE_SHA"], expected)
+          if retrieve(p, env["GH_TOKEN"]) != expected:
+              raise SystemExit("archive digest verification failed")
+          print("Authenticated metadata and archive bytes verified; no release approval")
+          PY
+
   production-release:
     name: Production release blocked pending trusted evidence integration
     if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (!inputs.dry_run || inputs.simulate_bad_release)) }}
