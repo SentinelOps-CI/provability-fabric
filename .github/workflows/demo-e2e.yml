@@ -15,6 +15,7 @@ on:
       - 'services/evidence-service/**'
       - 'scripts/db/provision-evidence-role.sh'
       - 'demos/verifiable-mcp-fraud/**'
+      - 'console/**'
       - 'runtime/tool-broker/Dockerfile'
       - 'runtime/retrieval-gateway/**'
       - 'tests/integration/verify_full_profile_demo.py'
@@ -27,6 +28,7 @@ on:
       - 'services/evidence-service/**'
       - 'scripts/db/provision-evidence-role.sh'
       - 'demos/verifiable-mcp-fraud/**'
+      - 'console/**'
       - 'runtime/tool-broker/Dockerfile'
       - 'runtime/retrieval-gateway/**'
       - 'tests/integration/verify_full_profile_demo.py'
@@ -101,7 +103,9 @@ jobs:
         # correctly fails with HTTP 422 for generated admitted obligations.
         if ! make demo-up WAIT=180; then
           # Preserve status diagnostics before cleanup, without dumping environment variables.
-          docker compose --profile full ps --all || true
+          if ! docker compose --profile full ps --all; then
+            echo 'Unable to collect Compose status diagnostics' >&2
+          fi
           exit 1
         fi
 

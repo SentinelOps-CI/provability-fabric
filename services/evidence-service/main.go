@@ -978,9 +978,14 @@ func writeError(c *gin.Context, status int, code, cause, action, docs string) {
 }
 
 func (s *EvidenceService) storeCertHandler(c *gin.Context) {
-	var cert CertV1
-	if err := c.ShouldBindJSON(&cert); err != nil {
-		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error(), "Fix JSON payload and retry", "https://docs.sentinelops.dev/error-catalog#INVALID_REQUEST")
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxEvidenceJSONBytes))
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid or oversized certificate request", "Fix JSON payload and retry", "")
+		return
+	}
+	cert, err := decodeStorageCertificate(body)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Ambiguous or unsupported certificate JSON", "Fix JSON payload and retry", "")
 		return
 	}
 
@@ -996,6 +1001,11 @@ func (s *EvidenceService) storeCertHandler(c *gin.Context) {
 		writeError(c, http.StatusServiceUnavailable, "EVIDENCE_ISSUANCE_UNAVAILABLE",
 			"Authenticated evidence provenance verification is not implemented",
 			"Use a separately qualified issuance path", "")
+		return
+	}
+	if cert.Sig != "" {
+		writeError(c, http.StatusBadRequest, "UNVERIFIED_CERTIFICATE_SIGNATURE",
+			"Pre-signed certificates require a separately qualified verification path", "Submit unsigned claims only", "")
 		return
 	}
 	if err := s.StoreCertificate(c.Request.Context(), cert); err != nil {

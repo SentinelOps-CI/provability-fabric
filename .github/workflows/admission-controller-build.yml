@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: runtime/admission-controller/go.mod
@@ -37,10 +38,51 @@ jobs:
           go mod download
           go mod verify
           go vet -mod=readonly ./...
-          go test -mod=readonly ./...
+          go test -mod=readonly -race -count=1 -v ./... | tee "$RUNNER_TEMP/admission-tests.txt"
+          grep -F -- '--- PASS: TestAdmissionReviewMalformedEnvelope' "$RUNNER_TEMP/admission-tests.txt"
+          grep -F -- '--- PASS: TestAdmissionReviewCorrelatesDenials' "$RUNNER_TEMP/admission-tests.txt"
           go build -mod=readonly ./...
           git diff --exit-code -- go.mod go.sum
       - name: Build actual admission-controller image
         run: docker build --pull -t admission-controller-ci:local runtime/admission-controller
-      - name: Verify packaged executable
-        run: docker run --rm --entrypoint /bin/sh admission-controller-ci:local -ec 'test -x /root/admission-controller'
+      - name: Verify packaged executable and absence of bundled certificate files
+        run: docker run --rm --entrypoint /bin/sh admission-controller-ci:local -ec 'test -x /root/admission-controller; test ! -e /etc/certs/tls.key; test ! -e /etc/certs/tls.crt'
+      - name: Verify external TLS provisioning and fail-closed startup
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture="$(mktemp -d "$RUNNER_TEMP/admission-tls.XXXXXX")"
+          name="admission-tls-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            status=$?
+            trap - EXIT
+            if docker container inspect "$name" >/dev/null 2>&1; then
+              docker logs "$name" || status=1
+              docker rm -f "$name" || status=1
+            fi
+            rm -rf "$fixture"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          if timeout 10s docker run --rm admission-controller-ci:local > "$fixture/missing.log" 2>&1; then
+            echo 'unexpected startup success without certificate' >&2
+            exit 1
+          else
+            code=$?
+            test "$code" -ne 124
+            grep -F '/etc/certs/tls.crt' "$fixture/missing.log"
+          fi
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=localhost' \
+            -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -addext 'extendedKeyUsage=serverAuth' \
+            -keyout "$fixture/tls.key" -out "$fixture/tls.crt"
+          docker run -d --name "$name" -p 127.0.0.1:18443:8443 \
+            --mount "type=bind,source=$fixture,target=/etc/certs,readonly" admission-controller-ci:local
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error --max-time 2 --cacert "$fixture/tls.crt" https://127.0.0.1:18443/healthz > "$fixture/health"; then
+              break
+            fi
+            test "$(docker inspect -f '{{.State.Running}}' "$name")" = true
+            sleep 1
+          done
+          test "$(cat "$fixture/health")" = ok
+          echo 'PASS: missing credentials refused; independently provisioned TLS accepted'
