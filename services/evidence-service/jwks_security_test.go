@@ -283,33 +283,40 @@ func TestConfiguredJWKSWithUntrustedTLSFailsStartup(t *testing.T) {
 
 func TestDedicatedJWKSRejectsAmbiguousOrUnauthorizedKeys(t *testing.T) {
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	second, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	x := base64.RawURLEncoding.EncodeToString(pub)
 	y := base64.RawURLEncoding.EncodeToString(second)
 	key := `{"kty":"OKP","crv":"Ed25519","kid":"a","x":"` + x + `"}`
 	other := `{"kty":"OKP","crv":"Ed25519","kid":"b","x":"` + y + `"}`
 	wrap := func(keys string) string { return `{"keys":[` + keys + `]}` }
 	extra := func(field string) string { return strings.TrimSuffix(key, "}") + "," + field + "}" }
-	cases := []struct{ name, body string; valid bool }{
-		{"overlap", wrap(key+","+other), true},
+	cases := []struct {
+		name, body string
+		valid      bool
+	}{
+		{"overlap", wrap(key + "," + other), true},
 		{"verify operations", wrap(extra(`"use":"sig","alg":"EdDSA","key_ops":["verify"]`)), true},
-		{"duplicate top level", `{"keys":[],"keys":[`+key+`]}`, false},
-		{"duplicate x", wrap(extra(`"x":"`+y+`"`)), false},
-		{"duplicate ID", wrap(key+","+strings.Replace(other,`"b"`,`"a"`,1)), false},
-		{"alias material", wrap(key+","+strings.Replace(other,y,x,1)), false},
+		{"duplicate top level", `{"keys":[],"keys":[` + key + `]}`, false},
+		{"duplicate x", wrap(extra(`"x":"` + y + `"`)), false},
+		{"duplicate ID", wrap(key + "," + strings.Replace(other, `"b"`, `"a"`, 1)), false},
+		{"alias material", wrap(key + "," + strings.Replace(other, y, x, 1)), false},
 		{"encryption use", wrap(extra(`"use":"enc"`)), false},
 		{"wrong algorithm", wrap(extra(`"alg":"ES256"`)), false},
 		{"sign operations", wrap(extra(`"key_ops":["sign"]`)), false},
 		{"mixed operations", wrap(extra(`"key_ops":["verify","sign"]`)), false},
 		{"private material", wrap(extra(`"d":"not-public-material"`)), false},
 		{"case alias", wrap(extra(`"KID":"b"`)), false},
-		{"missing ID", wrap(strings.Replace(key,`"kid":"a",`,"",1)), false},
-		{"whitespace ID", wrap(strings.Replace(key,`"a"`,`" a"`,1)), false},
+		{"missing ID", wrap(strings.Replace(key, `"kid":"a",`, "", 1)), false},
+		{"whitespace ID", wrap(strings.Replace(key, `"a"`, `" a"`, 1)), false},
 		{"null algorithm", wrap(extra(`"alg":null`)), false},
-		{"non-string key", wrap(strings.Replace(key,`"`+x+`"`,`{}`,1)), false},
-		{"trailing object", wrap(key)+" {}", false},
+		{"non-string key", wrap(strings.Replace(key, `"`+x+`"`, `{}`, 1)), false},
+		{"trailing object", wrap(key) + " {}", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -319,7 +326,9 @@ func TestDedicatedJWKSRejectsAmbiguousOrUnauthorizedKeys(t *testing.T) {
 			defer server.Close()
 			keys, err := fetchEd25519KeysFromJWKSWithClient(server.Client(), server.URL)
 			if tc.valid {
-				if err != nil || len(keys) == 0 { t.Fatalf("valid JWKS rejected: %v", err) }
+				if err != nil || len(keys) == 0 {
+					t.Fatalf("valid JWKS rejected: %v", err)
+				}
 			} else if err == nil || len(keys) != 0 {
 				t.Fatal("invalid JWKS accepted")
 			}

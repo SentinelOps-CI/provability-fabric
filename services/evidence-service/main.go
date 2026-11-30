@@ -1203,9 +1203,9 @@ func (s *EvidenceService) verifyCertHandler(c *gin.Context) {
 	}
 
 	resp := CertValidationResponse{Details: map[string]string{
-		"schema_scope": "partial_structural_check",
+		"schema_scope":       "partial_structural_check",
 		"proof_verification": "not_performed",
-		"issuance_authority": "not_established",
+		"issuance_authority":  "not_established",
 	}}
 
 	// Schema validation (quick structural check; can be replaced with full jsonschema)
