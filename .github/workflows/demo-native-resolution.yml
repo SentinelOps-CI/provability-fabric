@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Verify exact recovered native lockfile
+      - name: Resolve remaining build-time advisories
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"
@@ -35,10 +35,15 @@ jobs:
           cd "$d/work/demos/verifiable-mcp-fraud"
           cp package.json "$d/evidence/before-package.json"
           cp package-lock.json "$d/evidence/before-lock.json"
+          # Regenerate only in the disposable checkout. The previous lock is
+          # retained as evidence, not treated as the approved final graph.
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          cmp package.json "$d/evidence/before-package.json"
           cp package-lock.json "$d/evidence/package-lock.json"
           (cd "$d/evidence" && sha256sum package-lock.json | tee SHA256SUMS)
-          printf '%s  package-lock.json\n' '0351508c785f289461f41c76b80bf03f8f54fc40e210a58d4cf8fbc64d351de9' > "$d/evidence/expected.sha256"
-          (cd "$d/evidence" && sha256sum -c expected.sha256)
+          echo "BEGIN DEMO LOCK"
+          base64 package-lock.json
+          echo "END DEMO LOCK"
       - name: Check requested version floors and exact local SDK identity
         run: |
           set -euo pipefail
