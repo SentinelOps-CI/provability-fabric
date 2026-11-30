@@ -22,3 +22,5 @@ policy, remote service side effects and arbitrary SSRF resistance are not
 established. The caller must not control the trusted configuration. Neither
 CLI alone is a principal-bound broker. The native tests exercise actual
 Rust file and network operations and actual seccomp-enabled binaries.
+
+The file CLI additionally exposes `--bound-json <path> <sha256>` for an independently approved content snapshot. It uses a 64 KiB limit, validates lowercase SHA-256, hashes the actual read bytes and emits only a typed JSON snapshot when the hash matches. No stdout on digest mismatch, missing configuration, or rejected path. The native filtered binary test observes exact content bytes and negative cases. This is the adapter interface for a future signed resource grant, not a principal authentication or delivered-disclosure receipt.
