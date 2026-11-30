@@ -9,7 +9,7 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
-COPY . .
+COPY main.go ./
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" -o admission-controller .
 
@@ -18,7 +18,6 @@ RUN apk --no-cache add ca-certificates
 WORKDIR /root/
 
 COPY --from=builder /app/admission-controller .
-COPY --from=builder /app/certs /etc/certs
 
 EXPOSE 8443
 
