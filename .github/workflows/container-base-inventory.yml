@@ -27,7 +27,9 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
           docker buildx version
-          python3 scripts/ci/container_base_inventory.py --output "$RUNNER_TEMP/container-base-inventory"
+          python3 scripts/ci/container_base_inventory.py --output "$RUNNER_TEMP/container-base-inventory" \
+            --candidate nvidia/cuda:11.8.0-devel-ubuntu20.04 \
+            --candidate nvidia/cuda:11.8.0-devel-ubuntu22.04
       - name: Retain registry manifest bytes and inventory
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

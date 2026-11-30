@@ -113,6 +113,8 @@ def inspect_reference(root: Path, reference: str, output: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--candidate", action="append", default=[],
+                        help="Separate exploratory registry reference; never replaces tracked bases")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     output = args.output.resolve()
@@ -136,7 +138,21 @@ def main() -> int:
             category = classify_failure(exc)
             failures.append({"reference": reference, "error_type": type(exc).__name__, "category": category})
             print("UNRESOLVED_REGISTRY_MANIFEST", reference, category, flush=True)
-    report = {"source_sha": command(["git", "rev-parse", "HEAD"], root).decode().strip(),
+    candidates = {}
+    for reference in sorted(set(args.candidate)):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9./_:@-]*", reference):
+            raise ValueError("invalid candidate reference")
+        try:
+            candidate = inspect_reference(root, reference, output)
+            candidates[reference] = {"status": "verified_identity", **candidate}
+            print("CANDIDATE_REGISTRY_MANIFEST", reference, candidate["digest"], flush=True)
+            print("CANDIDATE_PLATFORM_DESCRIPTORS", reference,
+                  json.dumps(candidate["platform_descriptors"], sort_keys=True), flush=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            category = classify_failure(exc)
+            candidates[reference] = {"status": "unresolved", "category": category}
+            print("CANDIDATE_UNRESOLVED", reference, category, flush=True)
+    report = {"candidate_probes": candidates, "source_sha": command(["git", "rev-parse", "HEAD"], root).decode().strip(),
               "dockerfile_count": len(dockerfiles), "base_count": len(rows),
               "pinned_count": sum("@" in row["reference"] for row in rows),
               "bases": rows, "resolved": resolved, "failures": failures,
