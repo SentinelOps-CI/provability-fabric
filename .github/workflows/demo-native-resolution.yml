@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Resolve remaining build-time advisories
+      - name: Verify recovered native lock and resolution stability
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"
@@ -35,15 +35,14 @@ jobs:
           cd "$d/work/demos/verifiable-mcp-fraud"
           cp package.json "$d/evidence/before-package.json"
           cp package-lock.json "$d/evidence/before-lock.json"
-          # Regenerate only in the disposable checkout. The previous lock is
-          # retained as evidence, not treated as the approved final graph.
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-          cmp package.json "$d/evidence/before-package.json"
           cp package-lock.json "$d/evidence/package-lock.json"
           (cd "$d/evidence" && sha256sum package-lock.json | tee SHA256SUMS)
-          echo "BEGIN DEMO LOCK"
-          base64 package-lock.json
-          echo "END DEMO LOCK"
+          printf '%s  package-lock.json\n' 'ddabcfd0cee87e1ffef1960c3cfc5d21b486b5520693e0b7f5208f414c243489' > "$d/evidence/expected.sha256"
+          (cd "$d/evidence" && sha256sum -c expected.sha256)
+          # Verify the checked-in resolution is stable under the same native tool.
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          cmp package.json "$d/evidence/before-package.json"
+          cmp package-lock.json "$d/evidence/package-lock.json"
       - name: Check requested version floors and exact local SDK identity
         run: |
           set -euo pipefail
