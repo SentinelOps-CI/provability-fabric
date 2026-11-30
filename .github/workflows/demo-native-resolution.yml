@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Generate native isolated dependency resolution
+      - name: Verify exact recovered native lockfile
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"
@@ -35,15 +35,10 @@ jobs:
           cd "$d/work/demos/verifiable-mcp-fraud"
           cp package.json "$d/evidence/before-package.json"
           cp package-lock.json "$d/evidence/before-lock.json"
-          npm update --package-lock-only --ignore-scripts --no-audit --no-fund \
-            js-yaml browserslist @babel/core brace-expansion handlebars zod ip-address \
-            hono body-parser qs @hono/node-server fast-uri follow-redirects
-          cmp package.json "$d/evidence/before-package.json"
           cp package-lock.json "$d/evidence/package-lock.json"
           (cd "$d/evidence" && sha256sum package-lock.json | tee SHA256SUMS)
-          echo "BEGIN DEMO LOCK"
-          base64 package-lock.json
-          echo "END DEMO LOCK"
+          printf '%s  package-lock.json\n' '0351508c785f289461f41c76b80bf03f8f54fc40e210a58d4cf8fbc64d351de9' > "$d/evidence/expected.sha256"
+          (cd "$d/evidence" && sha256sum -c expected.sha256)
       - name: Check requested version floors and exact local SDK identity
         run: |
           set -euo pipefail
@@ -111,7 +106,7 @@ jobs:
           cd "$d/work"
           docker build --pull --file demos/verifiable-mcp-fraud/Dockerfile --tag demo-locked:local .
           docker image inspect --format '{{.Id}}' demo-locked:local | tee "$d/evidence/image-id.txt"
-          docker run --rm --detach --name demo-locked-ci --publish 127.0.0.1:13001:3001 \
+          docker run --detach --name demo-locked-ci --publish 127.0.0.1:13001:3001 \
             --env MCP_ENABLE_STDIO=false demo-locked:local
           python3 - <<'PY'
           import json, time
@@ -122,7 +117,7 @@ jobs:
                   with urlopen("http://127.0.0.1:13001/health", timeout=2) as response:
                       assert response.status == 200 and response.read() == b"ok"
                   break
-              except (URLError, TimeoutError):
+              except (URLError, TimeoutError, ConnectionError):
                   time.sleep(1)
           else:
               raise RuntimeError("locked image not ready")
@@ -144,11 +139,26 @@ jobs:
           npm audit --json --audit-level=moderate > "$d/evidence/audit-full.json" || full=$?
           npm audit --omit=dev --json --audit-level=moderate > "$d/evidence/audit-production.json" || prod=$?
           printf 'full=%s production=%s\n' "$full" "$prod" | tee "$d/evidence/audit-status.txt"
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          for name in ("audit-full.json", "audit-production.json"):
+              report = json.loads((Path(sys.argv[1]) / name).read_text())
+              assert "error" not in report and isinstance(report.get("vulnerabilities"), dict), name
+              print(name, report.get("metadata", {}).get("vulnerabilities"))
+              for pkg, issue in sorted(report["vulnerabilities"].items()):
+                  print(pkg, issue.get("severity"), issue.get("range"), issue.get("nodes"), issue.get("fixAvailable"))
+                  for via in issue.get("via", []):
+                      if isinstance(via, dict):
+                          print(via.get("source"), via.get("title"), via.get("url"), via.get("range"))
+          PY
           test "$full" -eq 0 && test "$prod" -eq 0
       - name: Clean disposable container
         if: always()
         run: |
           if docker container inspect demo-locked-ci >/dev/null 2>&1; then
+            docker logs demo-locked-ci > "$RUNNER_TEMP/demo-resolution/evidence/container.log" 2>&1
+            docker inspect --format '{{json .State}}' demo-locked-ci > "$RUNNER_TEMP/demo-resolution/evidence/container-state.json"
             docker rm -f demo-locked-ci
           fi
       - name: Retain resolution and qualification evidence
