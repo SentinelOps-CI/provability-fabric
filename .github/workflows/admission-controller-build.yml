@@ -3,6 +3,7 @@ name: Admission Controller Locked Build
 
 on:
   pull_request:
+    branches: [main, security/admission-controller-aligned-k8s-20261130]
     paths:
       - "runtime/admission-controller/**"
       - "charts/pf-enforce/**"
@@ -68,6 +69,14 @@ jobs:
             exit "$status"
           }
           trap cleanup EXIT
+          if timeout 10s docker run --rm admission-controller-ci:local > "$fixture/no-image.log" 2>&1; then
+            echo 'unexpected startup success without immutable watcher identity' >&2
+            exit 1
+          else
+            code=$?
+            test "$code" -ne 124
+            grep -F 'SIDECAR_IMAGE must be an explicit repository@sha256 digest' "$fixture/no-image.log"
+          fi
           if timeout 10s docker run --rm -e SIDECAR_IMAGE=fixture.invalid/watcher@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa admission-controller-ci:local > "$fixture/missing.log" 2>&1; then
             echo 'unexpected startup success without certificate' >&2
             exit 1
