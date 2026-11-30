@@ -11,6 +11,9 @@ on:
     branches: [main]
     paths:
       - 'Makefile'
+      - 'docker-compose.yml'
+      - 'services/evidence-service/**'
+      - 'scripts/db/provision-evidence-role.sh'
       - 'demos/verifiable-mcp-fraud/**'
       - 'runtime/tool-broker/Dockerfile'
       - 'tests/integration/verify_full_profile_demo.py'
@@ -19,6 +22,9 @@ on:
     branches: [main]
     paths:
       - 'Makefile'
+      - 'docker-compose.yml'
+      - 'services/evidence-service/**'
+      - 'scripts/db/provision-evidence-role.sh'
       - 'demos/verifiable-mcp-fraud/**'
       - 'runtime/tool-broker/Dockerfile'
       - 'tests/integration/verify_full_profile_demo.py'
@@ -36,8 +42,9 @@ jobs:
       uses: actions/checkout@v4
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
+        persist-credentials: false
 
-    - name: Provision disposable receipt signer for full-profile smoke
+    - name: Provision disposable receipt signer and evidence access for full-profile smoke
       shell: bash
       run: |
         set -euo pipefail
@@ -50,6 +57,23 @@ jobs:
         test -s "$key_file"
         printf 'PF_RECEIPT_SIGNING_KEY_FILE=%s\n' "$key_file" >> "$GITHUB_ENV"
         printf 'PF_DEMO_RECEIPT_KEY_DIR=%s\n' "$key_dir" >> "$GITHUB_ENV"
+        # Provision the same restricted local role and digest-only credential
+        # file required by Compose. No production credentials are used.
+        python3 - "$key_dir" <<'PY'
+        import base64, hashlib, json, secrets, sys
+        from pathlib import Path
+        root = Path(sys.argv[1])
+        raw = secrets.token_bytes(32)
+        (root / 'evidence-access.json').write_text(json.dumps([{
+            'tenant': 'ci-evidence-smoke', 'token_sha256': hashlib.sha256(raw).hexdigest(),
+            'read': True, 'write': False,
+        }]), encoding='utf-8')
+        (root / 'evidence-token').write_text(base64.urlsafe_b64encode(raw).decode('ascii').rstrip('='), encoding='ascii')
+        PY
+        password="$(openssl rand -hex 32)"
+        echo "::add-mask::$password"
+        printf 'PF_EVIDENCE_RUNTIME_PASSWORD=%s\n' "$password" >> "$GITHUB_ENV"
+        printf 'PF_EVIDENCE_ACCESS_FILE=%s\n' "$key_dir/evidence-access.json" >> "$GITHUB_ENV"
 
     - name: Start actual full-profile services
       shell: bash
@@ -59,6 +83,44 @@ jobs:
         # Startup is separate from proof-backed policy setup. The latter
         # correctly fails with HTTP 422 for generated admitted obligations.
         make demo-up WAIT=180
+
+    - name: Verify evidence service authentication and PostgreSQL connectivity
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - "$PF_DEMO_RECEIPT_KEY_DIR/evidence-token" <<'PY'
+        import json, sys
+        from pathlib import Path
+        from urllib.error import HTTPError
+        from urllib.request import Request, ProxyHandler, HTTPRedirectHandler, build_opener
+        class RejectRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        opener = build_opener(ProxyHandler({}), RejectRedirect())
+        origin = 'http://127.0.0.1:8004/api/v1'
+        token = Path(sys.argv[1]).read_text(encoding='ascii')
+        with opener.open(origin + '/health', timeout=10) as response:
+            health = json.load(response)
+        if health.get('storage_backend') != 'postgres' or health.get('database') != 'connected':
+            raise RuntimeError('Evidence service did not select connected PostgreSQL')
+        def search(tenant, credential, expected):
+            headers = {'Content-Type': 'application/json'}
+            if credential:
+                headers['Authorization'] = 'Bearer ' + credential
+            req = Request(origin + '/evidence/search', data=json.dumps({'tenant_id': tenant, 'limit': 1}).encode(), headers=headers, method='POST')
+            try:
+                with opener.open(req, timeout=10) as response:
+                    status = response.status
+            except HTTPError as error:
+                status = error.code
+                error.close()
+            if status != expected:
+                raise RuntimeError(f'Evidence search returned {status}, expected {expected}')
+        search('ci-evidence-smoke', None, 401)
+        search('ci-other-tenant', token, 403)
+        search('ci-evidence-smoke', token, 200)
+        print('PASS: connected PostgreSQL, missing credential refusal, cross-tenant refusal, authorized search')
+        PY
 
     - name: Check live proof refusal and synthetic demo HTTP contracts
       shell: bash
@@ -99,7 +161,7 @@ jobs:
         echo "Cleaning up demo environment..."
         status=0
         make demo-down || status=$?
-        # The test key is unique to this CI run. Never publish or reuse it.
+        # All fixture credentials are unique to this CI run; never publish or reuse them.
         if [[ -n "${PF_DEMO_RECEIPT_KEY_DIR:-}" ]]; then
           if [[ "$PF_DEMO_RECEIPT_KEY_DIR" == "$RUNNER_TEMP"/pf-demo-receipt-* ]]; then
             rm -rf -- "$PF_DEMO_RECEIPT_KEY_DIR" || status=1
