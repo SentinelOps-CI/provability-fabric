@@ -256,3 +256,51 @@ func testEvidenceHTTPAccess(t *testing.T, db, admin *sql.DB) {
 	service.access = nil
 	call("POST", "/search", tokenA, empty, 503)
 }
+
+func TestUnsignedCertificateIngressRejectsAmbiguousClaims(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	credential, token := evidenceTestCredential(t, "tenant-a", true, true)
+	service := &EvidenceService{storagePath: t.TempDir(), access: []evidenceCredential{credential}}
+	router := gin.New()
+	router.POST("/cert", service.storeCertHandler)
+	router.POST("/search", service.searchCertsHandler)
+	valid := `{"bundle_id":"bundle","policy_hash":"policy","proof_hash":"proof","automata_hash":"automata","labeler_hash":"labeler","ni_claim":"fixture","ni_monitor":"accept","sidecar_build":"fixture","tenant_id":"tenant-a","session_id":"fixture","timestamp":"2026-01-01T00:00:00Z"}`
+	extra := func(field string) string { return strings.TrimSuffix(valid, "}") + "," + field + "}" }
+	call := func(path, body string, status int) []byte {
+		t.Helper()
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", token)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s returned %d, expected %d: %s", path, rec.Code, status, rec.Body.String())
+		}
+		return rec.Body.Bytes()
+	}
+	for _, tc := range []struct{ name, body string }{
+		{"duplicate tenant", extra(`"tenant_id":"tenant-a"`)},
+		{"case alias", extra(`"TENANT_ID":"tenant-a"`)},
+		{"unknown claim", extra(`"trusted":true`)},
+		{"trailing object", valid + " {}"},
+		{"null optional boolean", extra(`"path_witness_ok":null`)},
+		{"extension duplicate", extra(`"extensions":{"x":1,"x":2}`)},
+		{"extension numeric precision loss", extra(`"extensions":{"x":9007199254740993}`)},
+		{"morph alias", extra(`"morph":{"BASE_IMAGE":"fixture"}`)},
+		{"morph null", extra(`"morph":{"base_image":null}`)},
+		{"wrong boolean type", extra(`"path_witness_ok":"true"`)},
+		{"pre-signed assertion", extra(`"sig":"unverified"`)},
+		{"oversized body", strings.Repeat(" ", maxEvidenceJSONBytes+1) + valid},
+	} {
+		t.Run(tc.name, func(t *testing.T) { call("/cert", tc.body, 400) })
+	}
+	var result CertSearchResponse
+	if err := json.Unmarshal(call("/search", "{}", 200), &result); err != nil || result.Total != 0 {
+		t.Fatalf("rejected submissions changed storage: total=%d err=%v", result.Total, err)
+	}
+	call("/cert", extra(`"extensions":{"measurement":1.25},"morph":{"base_image":"fixture"}`), 201)
+	if err := json.Unmarshal(call("/search", "{}", 200), &result); err != nil ||
+		result.Total != 1 || len(result.Certificates) != 1 || result.Certificates[0].Sig != "" {
+		t.Fatalf("valid unsigned submission not preserved: total=%d err=%v", result.Total, err)
+	}
+}

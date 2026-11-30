@@ -89,3 +89,5 @@ mirror must arrange their own export or backup. Production deployment
 requires separate credentials, authenticated TLS, and operator-controlled
 database migration. This test does not migrate the console's clients or
 authenticate actual execution.
+
+Unsigned HTTP certificate storage now uses the same bounded original-byte parser as detached validation. It rejects duplicate keys, trailing JSON, noncanonical numbers outside the supported numeric domain, unknown or case-aliased typed fields, null typed fields, malformed Morph fields, and non-object extensions. Nonempty supplied signatures are explicitly refused with HTTP 400; HTTP issuance with a configured signer remains unavailable. This is structural input containment, not complete CERT-V1 schema conformance or authenticated provenance. Unknown top-level client fields must be migrated explicitly into supported extensions where appropriate.
