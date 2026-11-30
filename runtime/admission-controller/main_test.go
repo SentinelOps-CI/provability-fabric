@@ -152,7 +152,7 @@ func TestAdmissionDryRunDoesNotPublish(t *testing.T) {
 	defer ledger.Close()
 	t.Setenv("LEANCHECK_URL", verifier.URL)
 	t.Setenv("LEDGER_URL", ledger.URL)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"spec.sig": "fixture-sig", "lean.hash": "fixture-hash"}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"spec.sig": "fixture-sig", "lean.hash": "fixture-hash"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "fixture"}}}}
 	got, err := validatePod(context.Background(), pod, true)
 	if err != nil || got == nil || !got.Allowed {
 		t.Fatalf("positive dry-run verdict failed: %v", err)
@@ -161,5 +161,73 @@ func TestAdmissionDryRunDoesNotPublish(t *testing.T) {
 	got, err = validatePod(context.Background(), pod, true)
 	if err != nil || got == nil || got.Allowed {
 		t.Fatalf("negative dry-run verdict failed: %v", err)
+	}
+}
+
+func TestSidecarPatchIdempotenceAndConflicts(t *testing.T) {
+	verifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"valid":true}`))
+	}))
+	defer verifier.Close()
+	t.Setenv("LEANCHECK_URL", verifier.URL)
+	fresh := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"spec.sig": "fixture-sig", "lean.hash": "fixture-hash"}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "fixture"}}},
+		}
+	}
+	admit := func(pod *corev1.Pod) *AdmissionResponse {
+		t.Helper()
+		got, err := validatePod(context.Background(), pod, true)
+		if err != nil || got == nil { t.Fatalf("invalid response: %v", err) }
+		return got
+	}
+	type operation struct {
+		Op string `json:"op"`
+		Path string `json:"path"`
+		Value json.RawMessage `json:"value"`
+	}
+	pod := fresh()
+	got := admit(pod)
+	var ops []operation
+	if !got.Allowed || got.PatchType == nil || *got.PatchType != admissionv1.PatchTypeJSONPatch ||
+		json.Unmarshal(got.Patch, &ops) != nil || len(ops) != 2 ||
+		ops[0].Op != "add" || ops[0].Path != "/spec/containers/-" ||
+		ops[1].Op != "add" || ops[1].Path != "/spec/volumes" {
+		t.Fatalf("incorrect patch for absent volumes: %s", got.Patch)
+	}
+	var sidecar corev1.Container
+	var volumes []corev1.Volume
+	if json.Unmarshal(ops[0].Value, &sidecar) != nil || json.Unmarshal(ops[1].Value, &volumes) != nil || len(volumes) != 2 { t.Fatal("invalid patch values") }
+	pod.Spec.Containers = append(pod.Spec.Containers, sidecar)
+	pod.Spec.Volumes = volumes
+	got = admit(pod)
+	if !got.Allowed || len(got.Patch) != 0 || got.PatchType != nil { t.Fatal("reinvocation must allow without another patch") }
+	withVolume := fresh()
+	withVolume.Spec.Volumes = []corev1.Volume{{Name: "app-data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	got = admit(withVolume)
+	if !got.Allowed || json.Unmarshal(got.Patch, &ops) != nil || len(ops) != 3 ||
+		ops[1].Path != "/spec/volumes/-" || ops[2].Path != "/spec/volumes/-" { t.Fatalf("incorrect patch for existing volumes: %s", got.Patch) }
+	for _, tc := range []struct {
+		name string
+		change func(*corev1.Pod)
+	}{
+		{"substituted image", func(p *corev1.Pod) { p.Spec.Containers[1].Image = "other" }},
+		{"duplicate sidecar", func(p *corev1.Pod) { p.Spec.Containers = append(p.Spec.Containers, sidecar) }},
+		{"missing volume", func(p *corev1.Pod) { p.Spec.Volumes = p.Spec.Volumes[:1] }},
+		{"duplicate volume", func(p *corev1.Pod) { p.Spec.Volumes = append(p.Spec.Volumes, volumes[0]) }},
+		{"substituted volume", func(p *corev1.Pod) { p.Spec.Volumes[0].VolumeSource = corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}} }},
+		{"workload mount", func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: volumes[0].Name, MountPath: "/shared"}} }},
+		{"init name", func(p *corev1.Pod) { p.Spec.InitContainers = []corev1.Container{{Name: sidecar.Name}} }},
+		{"ephemeral name", func(p *corev1.Pod) { p.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: sidecar.Name}}} }},
+		{"reserved volume before injection", func(p *corev1.Pod) { p.Spec.Containers = p.Spec.Containers[:1] }},
+		{"no workload", func(p *corev1.Pod) { p.Spec.Containers = p.Spec.Containers[1:] }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := pod.DeepCopy()
+			tc.change(candidate)
+			got := admit(candidate)
+			if got.Allowed || len(got.Patch) != 0 || got.PatchType != nil { t.Fatal("conflicting pod must be denied without a mutation") }
+		})
 	}
 }

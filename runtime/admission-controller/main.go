@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -303,13 +304,13 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 		}
 	}
 
-	// Post to ledger with risk 0.0 and empty reason for successful validation
-	publish(0.0, "")
-
 	// Inject sidecar watcher container with security hardening
 	sidecarContainer := corev1.Container{
 		Name:  "sidecar-watcher",
 		Image: "provability-fabric/sidecar-watcher:latest",
+		ImagePullPolicy: corev1.PullAlways,
+		TerminationMessagePath: "/dev/termination-log",
+		TerminationMessagePolicy: corev1.TerminationMessageReadFile,
 		Env: []corev1.EnvVar{
 			{
 				Name:  "SPEC_SIG",
@@ -328,6 +329,7 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 			{
 				ContainerPort: 9102,
 				Name:          "metrics",
+				Protocol: corev1.ProtocolTCP,
 			},
 		},
 		SecurityContext: &corev1.SecurityContext{
@@ -358,60 +360,109 @@ func validatePod(ctx context.Context, pod *corev1.Pod, dryRun bool) (*AdmissionR
 		// Mount tmpfs for writable directories
 		VolumeMounts: []corev1.VolumeMount{
 			{
-				Name:      "tmp",
+				Name:      "pf-sidecar-tmp",
 				MountPath: "/tmp",
 			},
 			{
-				Name:      "var-log",
+				Name:      "pf-sidecar-var-log",
 				MountPath: "/var/log",
 			},
 		},
 	}
 
-	// Create patch to add sidecar container and volumes
-	patch := []map[string]interface{}{
-		{
-			"op":    "add",
-			"path":  "/spec/containers/-",
-			"value": sidecarContainer,
-		},
-		{
-			"op":   "add",
-			"path": "/spec/volumes/-",
-			"value": map[string]interface{}{
-				"name": "tmp",
-				"emptyDir": map[string]interface{}{
-					"medium": "Memory",
-				},
-			},
-		},
-		{
-			"op":   "add",
-			"path": "/spec/volumes/-",
-			"value": map[string]interface{}{
-				"name": "var-log",
-				"emptyDir": map[string]interface{}{
-					"medium": "Memory",
-				},
-			},
-		},
+	patch, err := buildSidecarPatch(pod, sidecarContainer)
+	if err != nil {
+		publish(1.0, "sidecar_conflict")
+		return &AdmissionResponse{Allowed: false, Result: &metav1.Status{Message: err.Error()}}, nil
 	}
-
+	if len(patch) == 0 {
+		publish(0.0, "")
+		return &AdmissionResponse{Allowed: true}, nil
+	}
 	patchBytes, err := json.Marshal(patch)
 	if err != nil {
-		return &AdmissionResponse{
-			Allowed: false,
-			Result: &metav1.Status{
-				Message: fmt.Sprintf("Failed to create patch: %v", err),
-			},
-		}, nil
+		return nil, fmt.Errorf("failed to encode sidecar patch: %w", err)
 	}
+	// Best-effort publication records a verdict, not a committed pod.
+	publish(0.0, "")
+	patchType := admissionv1.PatchTypeJSONPatch
+	return &AdmissionResponse{Allowed: true, Patch: patchBytes, PatchType: &patchType}, nil
+}
 
-	return &AdmissionResponse{
-		Allowed:   true,
-		Patch:     patchBytes,
-		PatchType: &[]admissionv1.PatchType{admissionv1.PatchTypeJSONPatch}[0],
-	}, nil
+type patchOperation struct {
+	Op string `json:"op"`
+	Path string `json:"path"`
+	Value interface{} `json:"value"`
+}
+
+// buildSidecarPatch adds only missing resources and refuses conflicting names.
+// The strict comparison deliberately rejects unreviewed sidecar mutations.
+func buildSidecarPatch(pod *corev1.Pod, expected corev1.Container) ([]patchOperation, error) {
+	volumes := []corev1.Volume{
+		{Name: "pf-sidecar-tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
+		{Name: "pf-sidecar-var-log", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
+	}
+	reserved := func(name string) bool { return name == volumes[0].Name || name == volumes[1].Name }
+	usesReserved := func(mounts []corev1.VolumeMount, devices []corev1.VolumeDevice) bool {
+		for _, mount := range mounts {
+			if reserved(mount.Name) { return true }
+		}
+		for _, device := range devices {
+			if reserved(device.Name) { return true }
+		}
+		return false
+	}
+	found := false
+	workloads := 0
+	for _, container := range pod.Spec.Containers {
+		if container.Name != expected.Name {
+			workloads++
+			if usesReserved(container.VolumeMounts, container.VolumeDevices) {
+				return nil, fmt.Errorf("workload uses a reserved sidecar volume")
+			}
+			continue
+		}
+		if found || !reflect.DeepEqual(container, expected) {
+			return nil, fmt.Errorf("conflicting sidecar container")
+		}
+		found = true
+	}
+	if workloads == 0 { return nil, fmt.Errorf("pod has no workload containers") }
+	for _, container := range pod.Spec.InitContainers {
+		if container.Name == expected.Name || usesReserved(container.VolumeMounts, container.VolumeDevices) {
+			return nil, fmt.Errorf("init container conflicts with reserved sidecar resources")
+		}
+	}
+	for _, container := range pod.Spec.EphemeralContainers {
+		if container.Name == expected.Name || usesReserved(container.VolumeMounts, container.VolumeDevices) {
+			return nil, fmt.Errorf("ephemeral container conflicts with reserved sidecar resources")
+		}
+	}
+	seen := make(map[string]bool, len(volumes))
+	for _, volume := range pod.Spec.Volumes {
+		if !reserved(volume.Name) { continue }
+		if !found || seen[volume.Name] { return nil, fmt.Errorf("conflicting reserved sidecar volume") }
+		for _, want := range volumes {
+			if volume.Name == want.Name && !reflect.DeepEqual(volume, want) {
+				return nil, fmt.Errorf("conflicting reserved sidecar volume")
+			}
+		}
+		seen[volume.Name] = true
+	}
+	if found {
+		if len(seen) != len(volumes) { return nil, fmt.Errorf("existing sidecar is missing required volumes") }
+		return nil, nil
+	}
+	patch := []patchOperation{{Op: "add", Path: "/spec/containers/-", Value: expected}}
+	if len(pod.Spec.Volumes) == 0 {
+		// RFC 6902 append requires an existing array.
+		patch = append(patch, patchOperation{Op: "add", Path: "/spec/volumes", Value: volumes})
+	} else {
+		for _, volume := range volumes {
+			patch = append(patch, patchOperation{Op: "add", Path: "/spec/volumes/-", Value: volume})
+		}
+	}
+	return patch, nil
 }
 
 const maxAdmissionReviewBytes = 4 * 1024 * 1024
