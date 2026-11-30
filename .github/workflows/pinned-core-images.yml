@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Pinned core container build qualification
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'runtime/admission-controller/Dockerfile'
+      - 'runtime/retrieval-gateway/Dockerfile'
+      - 'runtime/sidecar-watcher/Dockerfile'
+      - 'services/evidence-service/Dockerfile'
+      - '.github/workflows/pinned-core-images.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: admission
+            dockerfile: runtime/admission-controller/Dockerfile
+            context: runtime/admission-controller
+            binary: /root/admission-controller
+          - name: evidence
+            dockerfile: services/evidence-service/Dockerfile
+            context: services/evidence-service
+            binary: /root/main
+          - name: retrieval
+            dockerfile: runtime/retrieval-gateway/Dockerfile
+            context: .
+            binary: /usr/local/bin/retrieval-gateway
+          - name: watcher
+            dockerfile: runtime/sidecar-watcher/Dockerfile
+            context: .
+            binary: /usr/local/bin/sidecar-watcher
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact immutable registry references and build final image
+        env:
+          DOCKERFILE: ${{ matrix.dockerfile }}
+          CONTEXT: ${{ matrix.context }}
+          NAME: ${{ matrix.name }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          test "$(grep -c '^FROM ' "$DOCKERFILE")" = 2
+          test "$(grep -Ec '^FROM [^ ]+@sha256:[a-f0-9]{64}( AS [^ ]+)?$' "$DOCKERFILE")" = 2
+          docker build --platform linux/amd64 --pull --progress plain -f "$DOCKERFILE" -t "pf-pinned-$NAME:ci" "$CONTEXT"
+          docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "pf-pinned-$NAME:ci"
+          docker run --rm --network none --entrypoint /bin/sh "pf-pinned-$NAME:ci" -ec 'test -x "$1"; sha256sum "$1"' check "$BINARY"
+          if [ "$NAME" = watcher ]; then
+            docker run --rm --network none --entrypoint /bin/sh "pf-pinned-$NAME:ci" -ec 'test "$(id -u)" != 0'
+          fi
+          echo "PASS: immutable-base linux/amd64 final image and executable presence: $NAME"
