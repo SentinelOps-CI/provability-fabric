@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: runtime/admission-controller/go.mod
@@ -37,7 +38,9 @@ jobs:
           go mod download
           go mod verify
           go vet -mod=readonly ./...
-          go test -mod=readonly ./...
+          go test -mod=readonly -race -count=1 -v ./... | tee "$RUNNER_TEMP/admission-tests.txt"
+          grep -F -- '--- PASS: TestAdmissionReviewMalformedEnvelope' "$RUNNER_TEMP/admission-tests.txt"
+          grep -F -- '--- PASS: TestAdmissionReviewCorrelatesDenials' "$RUNNER_TEMP/admission-tests.txt"
           go build -mod=readonly ./...
           git diff --exit-code -- go.mod go.sum
       - name: Build actual admission-controller image

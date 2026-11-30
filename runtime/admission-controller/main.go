@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -363,66 +364,70 @@ func validatePod(pod *corev1.Pod) (*AdmissionResponse, error) {
 	}, nil
 }
 
+const maxAdmissionReviewBytes = 4 * 1024 * 1024
+
 func handleAdmissionReview(w http.ResponseWriter, r *http.Request) {
-	var body []byte
-	if r.Body != nil {
-		if data, err := io.ReadAll(r.Body); err == nil {
-			body = data
-		}
-	}
-
-	if len(body) == 0 {
-		http.Error(w, "Empty body", http.StatusBadRequest)
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
-	var admissionResponse *AdmissionResponse
-	ar := admissionv1.AdmissionReview{}
-	if _, _, err := deserializer.Decode(body, nil, &ar); err != nil {
-		admissionResponse = &AdmissionResponse{
-			Allowed: false,
-			Result: &metav1.Status{
-				Message: fmt.Sprintf("Failed to decode admission review: %v", err),
-			},
-		}
+	if r.Body == nil {
+		http.Error(w, "Admission review required", http.StatusBadRequest)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAdmissionReviewBytes))
+	if err != nil || len(body) == 0 {
+		http.Error(w, "Invalid or oversized admission review", http.StatusBadRequest)
+		return
+	}
+	var ar admissionv1.AdmissionReview
+	_, gvk, err := deserializer.Decode(body, nil, &ar)
+	if err != nil || gvk == nil || gvk.Group != "admission.k8s.io" ||
+		gvk.Version != "v1" || gvk.Kind != "AdmissionReview" ||
+		ar.Request == nil || ar.Request.UID == "" || ar.Response != nil {
+		http.Error(w, "Invalid v1 AdmissionReview request", http.StatusBadRequest)
+		return
+	}
+	req := ar.Request
+	denied := func(message string) *AdmissionResponse {
+		return &AdmissionResponse{Allowed: false, Result: &metav1.Status{Message: message}}
+	}
+	var response *AdmissionResponse
+	if req.Kind.Group != "" || req.Kind.Version != "v1" || req.Kind.Kind != "Pod" ||
+		req.Resource.Group != "" || req.Resource.Version != "v1" || req.Resource.Resource != "pods" ||
+		req.SubResource != "" || (req.Operation != admissionv1.Create && req.Operation != admissionv1.Update) {
+		response = denied("Unsupported admission target")
 	} else {
-		// Extract the pod from the admission review
 		var pod corev1.Pod
-		if err := json.Unmarshal(ar.Request.Object.Raw, &pod); err != nil {
-			admissionResponse = &AdmissionResponse{
-				Allowed: false,
-				Result: &metav1.Status{
-					Message: fmt.Sprintf("Failed to unmarshal pod: %v", err),
-				},
-			}
+		if err := json.Unmarshal(req.Object.Raw, &pod); err != nil ||
+			!strings.HasPrefix(strings.TrimSpace(string(req.Object.Raw)), "{") ||
+			(pod.Kind != "" && pod.Kind != "Pod") ||
+			(pod.APIVersion != "" && pod.APIVersion != "v1") {
+			response = denied("Invalid pod object")
 		} else {
-			admissionResponse, err = validatePod(&pod)
-			if err != nil {
-				admissionResponse = &AdmissionResponse{
-					Allowed: false,
-					Result: &metav1.Status{
-						Message: fmt.Sprintf("Failed to validate pod: %v", err),
-					},
-				}
+			response, err = validatePod(&pod)
+			if err != nil || response == nil {
+				response = denied("Pod validation failed")
 			}
 		}
 	}
-
-	ar.Response = &admissionv1.AdmissionResponse{
-		Allowed:   admissionResponse.Allowed,
-		Result:    admissionResponse.Result,
-		Patch:     admissionResponse.Patch,
-		PatchType: admissionResponse.PatchType,
+	// The API server correlates a response by the request UID. Never echo the
+	// original request object or its annotations in the response envelope.
+	reply := admissionv1.AdmissionReview{
+		TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
+		Response: &admissionv1.AdmissionResponse{
+			UID: req.UID, Allowed: response.Allowed, Result: response.Result,
+			Patch: response.Patch, PatchType: response.PatchType,
+		},
 	}
-
-	resp, err := json.Marshal(ar)
+	payload, err := json.Marshal(reply)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to marshal response: %v", err), http.StatusInternalServerError)
+		http.Error(w, "Admission response unavailable", http.StatusInternalServerError)
 		return
 	}
-
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(resp)
+	w.Write(payload)
 }
 
 func main() {

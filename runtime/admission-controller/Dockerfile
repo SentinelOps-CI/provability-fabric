@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025 Provability-Fabric Contributors
 
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26-alpine AS builder
 ENV GOTOOLCHAIN=local
 
 WORKDIR /app
