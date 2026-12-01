@@ -79,3 +79,20 @@ either store is outside the model. The existing same-user legacy reference
 is retained separately. Tests target concurrent budget exhaustion, independent
 actuator denial of validly signed out-of-policy/over-budget grants, tenant
 isolation, tampered policy and lost-ack recovery. Native qualification pending.
+
+## Independent disposable effect observations
+
+A privileged fixture observer watches the actual provisioned source inodes
+using Linux inotify; each watch is calibrated with a root read and drained
+before serial operations. The observer rejects lost watches or queue overflow.
+Positive operations require observed OPEN and ACCESS masks and an independent
+committed store row. Denied credential, signed principal, registry, assumption,
+spam and budget cases require no observed source access and unchanged actuator
+rows/charges. Replay requires no additional source access or charge.
+The fixture reads both SQLite stores independently, verifies signed receipt
+payloads and exact content commitments, and retains a run/source-bound report.
+This does not count syscalls exactly (inotify coalesces events), authenticate
+an individual syscall's actor, prove absence of effects outside watched inodes,
+or independently establish production provenance. Fixture root, kernel, roles,
+keys and stable inodes remain trusted. No remote ledger or production red-team
+qualification follows. Native qualification pending.
