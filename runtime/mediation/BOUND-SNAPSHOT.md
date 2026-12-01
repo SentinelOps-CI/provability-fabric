@@ -123,3 +123,46 @@ of execution, not an independent observation of the filesystem. Root, roles,
 code, TLS and signing key provisioning, and database administration are
 trusted. No rollback resistance, distributed atomic commit, HA, live
 revocation or production release claim. Native qualification pending.
+
+## Independent live admission extension
+
+An optional separately provisioned Ed25519 monitor key and configuration
+digest bind a further authority into the deployment. New coordinator
+reservations and new actuator effects independently obtain a nonce-bound,
+role-bound observation over a kernel-UID-authenticated local socket. The
+monitor validates the actual signed grant, pinned scope and static policy.
+It reads a bounded root-owned regular state file (no final symlink), checks
+the expected epoch, positive health value and observation freshness, and
+counts distinct admitted operations per tenant over a monotonic sliding
+window in its own durable SQLite store. Same operation is counted once
+within the window, including the two role checks. Boot identity and monotonic
+regression are checked. Admission is conservative: lost responses and
+subsequent execution failure do not refund a monitor admission.
+The monitor signs only after its admission transaction commits. Each role
+verifies the response against its independently generated nonce, grant,
+role, authority and short response deadline, and persists the observation
+atomically with its local reservation or effect. Historical replay checks
+the stored signature, not present health or rate. Pending operations still
+need a fresh actuator observation if the actuator has no committed effect.
+
+This is measured operation-attempt intensity, not a semantic spam score.
+The state file records an external trusted operator's observation; the
+monitor verifies the record, not the underlying truth. Root ancestry,
+operator publication, clock, monitor code and keys, local store integrity
+and the kernel are trusted. There is a time-of-check/use interval between
+monitor approval and the read. No live revocation of historical snapshots,
+rollback protection, remote observation receipt binding, or production
+safety claim. The static policy remains enforced. This extension is
+optional and distinct from the previous reference. Native pending.
+
+The PostgreSQL qualification also exercises a composed four-role fixture.
+It independently observes source access, monitor admission records, both
+local observations/commitments and remote PostgreSQL evidence. An unhealthy
+source prevents new execution; ledger outage after a successful live
+admission and actual read prevents disclosure. Recovery of the already
+committed actuator effect needs its historical monitor evidence and a real
+ledger acknowledgment, but does not create another admission or reread the
+file. After durable acknowledgment, cached disclosure is historical even
+when both services are unavailable. The ledger still does not verify the
+monitor observation itself: this is composition at the coordinator/actuator
+boundary, not a remotely verifiable dynamic-policy proof.

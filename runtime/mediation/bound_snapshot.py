@@ -18,6 +18,7 @@ import subprocess
 from .effect_protocol import ID, canonical, decode, digest
 from .snapshot_policy import charge, decision
 from .snapshot_ledger_protocol import verify_ack
+from .snapshot_monitor_protocol import monitor_binding, obtain, verify_observation
 from .signed_protocol import (
     SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, binding, public_key, sign, verify, validate_public,
 )
@@ -44,7 +45,7 @@ def scope(request):
 
 def identity(deployment, grant_public, receipt_public, allowed, *,
              registry_sha256=None, resource_map_digest=None, policy_digest=None,
-             ledger_public=None):
+             ledger_public=None, monitor_public=None, monitor_config_digest=None):
     # Exact tuples only; no wildcard or unevaluated policy condition.
     rows = tuple(allowed)
     for row in rows:
@@ -72,6 +73,12 @@ def identity(deployment, grant_public, receipt_public, allowed, *,
         if policy_digest is None or ledger_public in (grant_public, receipt_public):
             raise ValueError("distinct ledger authority and pinned policy required")
         result["ledger_public"] = ledger_public.hex()
+    if monitor_public is not None or monitor_config_digest is not None:
+        validate_public(monitor_public)
+        if (policy_digest is None or monitor_public in (grant_public, receipt_public, ledger_public)
+                or type(monitor_config_digest) is not str or not SHA256.fullmatch(monitor_config_digest)):
+            raise ValueError("invalid independent monitor authority")
+        result |= {"monitor_public": monitor_public.hex(), "monitor_config_digest": monitor_config_digest}
     return result
 
 
@@ -175,6 +182,11 @@ def provision(path, authority, role):
                 tenant TEXT NOT NULL, operation TEXT NOT NULL, acknowledgment BLOB NOT NULL,
                 PRIMARY KEY(tenant, operation),
                 FOREIGN KEY(tenant, operation) REFERENCES snapshots(tenant, operation));
+            CREATE TABLE monitor_observations(
+                tenant TEXT NOT NULL, operation TEXT NOT NULL, observation BLOB NOT NULL,
+                PRIMARY KEY(tenant, operation),
+                FOREIGN KEY(tenant, operation) REFERENCES snapshots(tenant, operation)
+                    DEFERRABLE INITIALLY DEFERRED);
         """)
         db.execute("INSERT INTO identity VALUES(1,?,?)", (role, canonical(authority)))
         db.commit()
@@ -213,8 +225,27 @@ def _read_snapshot(binary, root, relative, sha256):
     return content
 
 
+def monitor_record(db, authority, grant, envelope, role, key, transport, *, existing):
+    if ("monitor_public" in authority) != (transport is not None):
+        raise ValueError("monitor transport must match pinned authority")
+    row = db.execute("SELECT observation FROM monitor_observations WHERE tenant=? AND operation=?", key).fetchone()
+    if transport is None:
+        if row is not None:
+            raise ValueError("unexpected observation")
+        return
+    if existing:
+        if row is None:
+            raise ValueError("missing historical observation")
+        verify_observation(authority, grant, role, decode(row[0]))
+        return
+    if row is not None:
+        raise ValueError("orphan monitor observation")
+    observation = obtain(authority, grant, envelope, role, transport)
+    db.execute("INSERT INTO monitor_observations VALUES(?,?,?)", (*key, canonical(observation)))
+
+
 def actuate(path, authority, allowed, receipt_private, resources, binary, root, envelope,
-            *, registry_binary=None, registry_path=None, policy=None):
+            *, registry_binary=None, registry_path=None, policy=None, monitor_transport=None):
     pinned_registry = authority.get("registry_sha256")
     if pinned_registry is not None:
         if registry_binary is None or registry_path is None:
@@ -227,7 +258,7 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
     if identity(authority["deployment"], bytes.fromhex(authority["grant_public"]),
                 public_key(receipt_private), allowed, registry_sha256=pinned_registry,
                 resource_map_digest=actual_map, policy_digest=authority.get("policy_digest"),
-                ledger_public=ledger_key(authority)) != authority:
+                ledger_public=ledger_key(authority), **monitor_binding(authority)) != authority:
         raise ValueError("actuator authority mismatch")
     grant = verify(bytes.fromhex(authority["grant_public"]), SNAPSHOT_GRANT, envelope)
     if type(grant) is not dict or set(grant) != {"authority", "request"}:
@@ -249,8 +280,10 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
             if row[0] != encoded or row[1] is None:
                 raise ValueError("conflicting snapshot operation")
             charge(db, key, approved, existing=True)
+            monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=True)
             return verify_result(authority, grant, (row[1], decode(row[2])))
         charge(db, key, approved, existing=False)
+        monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=False)
         content = _read_snapshot(binary, root, resources[request["resource"]], request["sha256"])
         receipt = sign(receipt_private, SNAPSHOT_RECEIPT, receipt_for(grant, content))
         verify_result(authority, grant, (content, receipt))
@@ -269,7 +302,7 @@ def committed_content(db, authority, grant, row, approved, key):
 
 
 def run(path, authority, allowed, principals, grant_private, token, request, transport,
-        *, policy=None, ledger_transport=None):
+        *, policy=None, ledger_transport=None, monitor_transport=None):
     """Return bytes only after durable acknowledgment; errors leave reservation pending."""
     request = validate_request(request)
     if (identity(authority["deployment"], public_key(grant_private),
@@ -277,7 +310,7 @@ def run(path, authority, allowed, principals, grant_private, token, request, tra
                  registry_sha256=authority.get("registry_sha256"),
                  resource_map_digest=authority.get("resource_map_digest"),
                  policy_digest=authority.get("policy_digest"),
-                 ledger_public=ledger_key(authority)) != authority):
+                 ledger_public=ledger_key(authority), **monitor_binding(authority)) != authority):
         raise ValueError("coordinator authority mismatch")
     if (ledger_key(authority) is None) != (ledger_transport is None):
         raise ValueError("ledger transport must match pinned authority")
@@ -292,18 +325,20 @@ def run(path, authority, allowed, principals, grant_private, token, request, tra
     grant = grant_for(authority, request)
     key = request["tenant"], request["operation"]
     encoded = canonical(grant)
+    envelope = sign(grant_private, SNAPSHOT_GRANT, grant)
     with transaction(path, authority, "coordinator") as db:
         row = db.execute("SELECT grant,content,receipt FROM snapshots WHERE tenant=? AND operation=?", key).fetchone()
         if row is None:
             charge(db, key, approved, existing=False)
+            monitor_record(db, authority, grant, envelope, "coordinator", key, monitor_transport, existing=False)
             db.execute("INSERT INTO snapshots VALUES(?,?,?,NULL,NULL)", (*key, encoded))
         else:
             if row[0] != encoded:
                 raise ValueError("conflicting snapshot operation")
             charge(db, key, approved, existing=True)
+            monitor_record(db, authority, grant, envelope, "coordinator", key, monitor_transport, existing=True)
             if row[1] is not None:
                 return committed_content(db, authority, grant, row, approved, key)
-    envelope = sign(grant_private, SNAPSHOT_GRANT, grant)
     result = transport(envelope)
     content, receipt = verify_result(authority, grant, result)
     ack = None
@@ -315,6 +350,7 @@ def run(path, authority, allowed, principals, grant_private, token, request, tra
         if row is None or row[0] != encoded:
             raise ValueError("missing or conflicting reservation")
         charge(db, key, approved, existing=True)
+        monitor_record(db, authority, grant, envelope, "coordinator", key, monitor_transport, existing=True)
         if row[1] is not None:
             return committed_content(db, authority, grant, row, approved, key)
         if ack is not None:

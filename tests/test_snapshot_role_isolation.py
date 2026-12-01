@@ -91,6 +91,9 @@ class SnapshotFixture:
     def additional_coordinator_config(self):
         return {}
 
+    def additional_actuator_config(self):
+        return {}
+
     def setUp(self):
         self.assertTrue(sys.platform.startswith("linux") and os.geteuid() == 0,
                         "disposable Linux root fixture required")
@@ -186,7 +189,7 @@ class SnapshotFixture:
             "store": str(self.effect), "coordinator_uid": COORD, "receipt_private": str(self.receipt),
             "resources": self.resources, "binary": str(binary), "root": str(self.files),
             "registry_binary": str(registry_binary), "registry_path": str(self.registry)
-        }))
+        } | self.additional_actuator_config()))
         for directory, uid in ((self.cdir, COORD), (self.adir, ACT)):
             for p in directory.iterdir():
                 os.chown(p, uid, uid)

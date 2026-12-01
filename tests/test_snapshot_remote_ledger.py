@@ -18,6 +18,8 @@ if ENABLED:
     from psycopg2 import sql
     from runtime.mediation.snapshot_ledger import SCHEMA, connect
 from test_snapshot_role_isolation import SnapshotFixture, FileAccessObserver, COORD, ACT, OUTSIDER
+from test_snapshot_live_monitor import LiveMonitorFixture
+from runtime.mediation.snapshot_monitor_protocol import verify_observation
 from runtime.mediation.bound_snapshot import grant_for
 from runtime.mediation.effect_protocol import canonical, decode, digest
 from runtime.mediation.signed_protocol import public_key, sign, SNAPSHOT_GRANT, SNAPSHOT_RECEIPT
@@ -27,8 +29,7 @@ from runtime.mediation.snapshot_ledger_transport import exchange
 LEDGER = 65533
 
 
-@unittest.skipUnless(ENABLED, "dedicated disposable PostgreSQL qualification required")
-class RemoteLedgerTests(SnapshotFixture, unittest.TestCase):
+class RemoteLedgerFixture:
     def additional_authority(self):
         self.ldir = self.root / "ledger"
         self.ldir.mkdir(mode=0o700)
@@ -42,7 +43,7 @@ class RemoteLedgerTests(SnapshotFixture, unittest.TestCase):
                         "-keyout", str(self.tls_key), "-out", str(self.cert)],
                        check=True, capture_output=True, timeout=15)
         self.cert.chmod(0o444)
-        return {"ledger_public": public_key(self.ledger_private)}
+        return super().additional_authority() | {"ledger_public": public_key(self.ledger_private)}
 
     def additional_coordinator_config(self):
         self.assertEqual(os.environ.get("PF_SNAPSHOT_LEDGER_DISPOSABLE"), "1")
@@ -85,7 +86,7 @@ class RemoteLedgerTests(SnapshotFixture, unittest.TestCase):
         self.ledger_process = None
         self.addCleanup(self.stop_ledger)
         self.start_ledger()
-        return {"ledger_port": self.port, "ledger_ca": str(self.cert)}
+        return super().additional_coordinator_config() | {"ledger_port": self.port, "ledger_ca": str(self.cert)}
 
     def cleanup_db(self):
         db = connect(self.owner_dsn)
@@ -149,6 +150,8 @@ class RemoteLedgerTests(SnapshotFixture, unittest.TestCase):
         finally:
             db.close()
 
+@unittest.skipUnless(ENABLED, "dedicated disposable PostgreSQL qualification required")
+class RemoteLedgerTests(RemoteLedgerFixture, SnapshotFixture, unittest.TestCase):
     def test_network_commitment_boundary(self):
         code = "import os,sys; assert all(not os.access(p,os.R_OK) and not os.access(p,os.W_OK) for p in sys.argv[1:])"
         for uid in (COORD, ACT, OUTSIDER):
@@ -277,6 +280,80 @@ class RemoteLedgerTests(SnapshotFixture, unittest.TestCase):
         self.assertEqual(observer.drain(), {})
         self.assertEqual(len(self.persisted()), 5)
         print("PASS: actual PostgreSQL commitment, lost/forged acknowledgment, exact replay, pair conflict, restricted role and missing local acknowledgment")
+
+
+@unittest.skipUnless(ENABLED, "dedicated disposable PostgreSQL qualification required")
+class ComposedLedgerMonitorTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, unittest.TestCase):
+    def test_composed_admission_effect_and_ledger_recovery(self):
+        observer = FileAccessObserver({"document": self.document})
+        self.addCleanup(observer.close)
+        with self.document.open("rb") as stream:
+            self.assertEqual(stream.read(1), self.original[:1])
+        self.assertEqual(observer.drain()["document"] & 33, 33)
+        keys = [self.authority[k] for k in ("grant_public", "receipt_public", "ledger_public", "monitor_public")]
+        self.assertEqual(len(set(keys)), 4)
+        self.set_state(healthy=False)
+        request = self.request("composed-first")
+        for result in (self.execute(request), self.direct_grant(request)):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+        self.assertEqual(observer.drain(), {})
+        self.assertEqual(self.rows(self.control), [])
+        self.assertEqual(self.rows(self.effect), [])
+        self.assertEqual(self.admissions(), [])
+        self.assertEqual(self.persisted(), [])
+        self.set_state()
+        self.stop_ledger()
+        result = self.execute(request)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(observer.drain()["document"] & 33, 33)
+        self.assertEqual(len(self.rows(self.effect)), 1)
+        self.assertIsNone(self.rows(self.control)[0][1])
+        self.assertEqual(len(self.admissions()), 1)
+        self.assertEqual(self.persisted(), [])
+        self.assertEqual(self.local_acks(), {})
+        grant = grant_for(self.authority, request)
+        key = ("tenant", "composed-first")
+        for role, store in (("coordinator", self.control), ("actuator", self.effect)):
+            verify_observation(self.authority, grant, role, self.observations(store)[key])
+        self.stop_monitor()
+        self.set_state(healthy=False)
+        self.restart_ledger()
+        result = self.execute(request, drop_ledger_ack=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(observer.drain(), {})
+        self.assertEqual(len(self.persisted()), 1)
+        self.assertEqual(self.local_acks(), {})
+        self.assertIsNone(self.rows(self.control)[0][1])
+        result = self.execute(request)
+        self.assertEqual(result.returncode, 0, result.stderr[:1000])
+        self.assertEqual(result.stdout, self.original)
+        self.assertEqual(observer.drain(), {})
+        self.assertEqual(len(self.persisted()), 1)
+        self.assertEqual(len(self.admissions()), 1)
+        self.assertEqual(self.rows(self.control), self.rows(self.effect))
+        self.assertEqual(self.charges(self.control), self.charges(self.effect))
+        tenant, operation, envelope, receipt, cost = self.persisted()[0]
+        self.assertEqual((tenant, operation, cost), ("tenant", "composed-first", 2))
+        self.assertEqual(envelope["payload"], grant)
+        self.assertEqual(receipt, decode(self.rows(self.effect)[0][2]))
+        verify_ack(self.authority, grant, receipt, cost, self.local_acks()[operation])
+        self.stop_ledger()
+        result = self.execute(request)
+        self.assertEqual(result.returncode, 0, result.stderr[:1000])
+        self.assertEqual(result.stdout, self.original)
+        self.assertEqual(observer.drain(), {})
+        result = self.execute(self.request("composed-new"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(observer.drain(), {})
+        self.assertEqual(len(self.rows(self.control)), 1)
+        self.assertEqual(len(self.rows(self.effect)), 1)
+        self.assertEqual(len(self.admissions()), 1)
+        self.assertEqual(len(self.persisted()), 1)
+        print("PASS: composed monitor admission, actual inode access, durable PostgreSQL commitment and historical recovery")
 
 
 if __name__ == "__main__":
