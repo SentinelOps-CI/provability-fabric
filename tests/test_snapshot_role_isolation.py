@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Disposable Linux root qualification of the actual snapshot trust boundary."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import time
 import unittest
 
 from runtime.mediation.bound_snapshot import identity, provision, grant_for, map_digest, MAX_CONTENT
-from runtime.mediation.effect_protocol import canonical, decode, MAX_MESSAGE
+from runtime.mediation.effect_protocol import canonical, decode, digest, MAX_MESSAGE
 from runtime.mediation.signed_protocol import SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, public_key, sign, verify
 
 COORD, ACT, OUTSIDER = 65530, 65531, 65532
@@ -60,14 +61,26 @@ class SnapshotIsolationTests(unittest.TestCase):
             subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key)],
                            check=True, capture_output=True, timeout=10)
         self.resources = {"document": "allowed.bin", "unregistered": "unregistered.bin",
-                          "constrained": "constrained.bin", "wrong-kind": "wrong-kind.bin"}
+                          "constrained": "constrained.bin", "wrong-kind": "wrong-kind.bin",
+                          "spam": "spam.bin", "drift": "drift.bin", "failed-assumption": "failed-assumption.bin"}
         for resource, relative in self.resources.items():
             if resource != "document":
                 path = self.files / relative
                 path.write_bytes(self.original)
                 os.chown(path, 0, ACT)
                 path.chmod(0o440)
-        self.allowed = tuple(("tenant", "alice", resource, self.sha) for resource in self.resources)
+        self.allowed = tuple(("tenant", "alice", resource, self.sha) for resource in self.resources) + (
+            ("other-tenant", "alice", "document", self.sha),)
+        self.policy = {
+            "accounts": [{"tenant": tenant, "budget": budget, "spam_limit_ppm": 100,
+                          "assumption_epoch": "epoch-1"}
+                         for tenant, budget in (("tenant", 8), ("other-tenant", 2))],
+            "facts": [{"tenant": tenant, "subject": subject, "resource": resource,
+                       "sha256": sha, "cost": 2, "spam_ppm": 101 if resource == "spam" else 100,
+                       "assumption_epoch": "epoch-0" if resource == "drift" else "epoch-1",
+                       "assumption_ok": resource != "failed-assumption"}
+                      for tenant, subject, resource, sha in self.allowed],
+        }
         def entry(resource, kind="FileRead", constrained=False):
             return {"effect_id": resource, "effect_type": kind,
                     "resource": str(self.files / self.resources[resource]),
@@ -78,23 +91,28 @@ class SnapshotIsolationTests(unittest.TestCase):
                     "metadata": {}, "created_at": 0, "expires_at": None}
         self.registry = self.root / "registry.json"
         self.registry_bytes = canonical([entry("document"), entry("constrained", constrained=True),
-                                         entry("wrong-kind", kind="FileWrite")])
+                                         entry("wrong-kind", kind="FileWrite"),
+                                         entry("spam"), entry("drift"), entry("failed-assumption")])
         self.registry.write_bytes(self.registry_bytes)
         self.registry.chmod(0o444)
         self.authority = identity("snapshot-isolation", public_key(self.grant),
                                   public_key(self.receipt), self.allowed,
                                   registry_sha256=hashlib.sha256(self.registry_bytes).hexdigest(),
-                                  resource_map_digest=map_digest(self.files, self.resources))
+                                  resource_map_digest=map_digest(self.files, self.resources),
+                                  policy_digest=digest(self.policy))
         self.control, self.effect = self.cdir / "control.sqlite", self.adir / "effect.sqlite"
         provision(self.control, self.authority, "coordinator")
         provision(self.effect, self.authority, "actuator")
         self.sock = self.sockdir / "snapshot.sock"
         self.token = secrets.token_urlsafe(32)
-        common = {"socket": str(self.sock), "authority": self.authority, "allowed": self.allowed}
+        self.other_token = secrets.token_urlsafe(32)
+        common = {"socket": str(self.sock), "authority": self.authority,
+                  "allowed": self.allowed, "policy": self.policy}
         self.ccfg, self.acfg = self.cdir / "config.json", self.adir / "config.json"
         self.ccfg.write_bytes(canonical(common | {
             "store": str(self.control), "actuator_uid": ACT, "grant_private": str(self.grant),
-            "principals": [["tenant", "alice", hashlib.sha256(self.token.encode()).hexdigest()]]
+            "principals": [["tenant", "alice", hashlib.sha256(self.token.encode()).hexdigest()],
+                           ["other-tenant", "alice", hashlib.sha256(self.other_token.encode()).hexdigest()]]
         }))
         self.acfg.write_bytes(canonical(common | {
             "store": str(self.effect), "coordinator_uid": COORD, "receipt_private": str(self.receipt),
@@ -156,6 +174,67 @@ class SnapshotIsolationTests(unittest.TestCase):
         finally:
             db.close()
 
+    def charges(self, path):
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+        try:
+            return db.execute("SELECT tenant,operation,cost FROM policy_charges ORDER BY tenant,operation").fetchall()
+        finally:
+            db.close()
+
+    def direct_grant(self, request):
+        envelope = sign(self.grant, SNAPSHOT_GRANT, grant_for(self.authority, request))
+        code = ("import sys; from runtime.mediation.effect_protocol import decode; "
+                "from runtime.mediation.snapshot_socket import exchange; "
+                "exchange(sys.argv[1],int(sys.argv[2]),decode(sys.stdin.buffer.read()))")
+        return self.as_user(COORD, ["-c", code, str(self.sock), str(ACT)], canonical(envelope))
+
+    def test_policy_refusals_before_reservation_and_at_actuator(self):
+        for resource in ("spam", "drift", "failed-assumption"):
+            request = self.request(resource, resource=resource)
+            result = self.execute(request)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+            # Valid grant signer and peer UID, but policy independently denies.
+            result = self.direct_grant(request)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+        # The caller cannot supply its own cost or classification.
+        self.assertNotEqual(self.execute(self.request(cost=0, spam_ppm=0)).returncode, 0)
+        for path in (self.control, self.effect):
+            self.assertEqual(self.rows(path), [])
+            self.assertEqual(self.charges(path), [])
+
+    def test_concurrent_budget_isolation_and_replay(self):
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(lambda i: self.execute(self.request(f"op-{i}")), range(7)))
+        successes = [i for i, result in enumerate(outcomes) if result.returncode == 0]
+        self.assertEqual(len(successes), 4)
+        self.assertTrue(all(result.stdout == (self.original if i in successes else b"")
+                            for i, result in enumerate(outcomes)))
+        self.assertEqual(self.charges(self.control), self.charges(self.effect))
+        self.assertEqual(sum(row[2] for row in self.charges(self.control)), 8)
+        self.assertEqual(self.execute(self.request(f"op-{successes[0]}")).stdout, self.original)
+        self.assertNotEqual(self.direct_grant(self.request("over-budget")).returncode, 0)
+        self.assertEqual(len(self.charges(self.effect)), 4)
+        other = self.request("op-0", tenant="other-tenant")
+        self.assertNotEqual(self.execute(other).returncode, 0)
+        self.assertEqual(self.execute(other, token=self.other_token).stdout, self.original)
+        self.assertNotEqual(self.execute(self.request("over", tenant="other-tenant"),
+                                         token=self.other_token).returncode, 0)
+        self.assertEqual(self.charges(self.control), self.charges(self.effect))
+
+    def test_policy_digest_tampering_refuses_before_dispatch(self):
+        cfg = decode(self.ccfg.read_bytes())
+        cfg["policy"]["accounts"][0]["budget"] = 100
+        self.ccfg.write_bytes(canonical(cfg))
+        result = self.execute(self.request())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(self.rows(self.control), [])
+        self.assertEqual(self.rows(self.effect), [])
+        self.assertEqual(self.charges(self.control), [])
+        self.assertEqual(self.charges(self.effect), [])
+
     def test_distinct_roles_and_full_size_snapshot(self):
         probe = ("import os,sys; assert os.getuid()==int(sys.argv[1]); "
                  "assert os.getgroups()==[]; "
@@ -201,11 +280,15 @@ class SnapshotIsolationTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertIsNone(self.rows(self.control)[0][1])
         self.assertEqual(self.rows(self.effect)[0][1], self.original)
+        self.assertEqual(self.charges(self.control), [("tenant", "read", 2)])
+        self.assertEqual(self.charges(self.control), self.charges(self.effect))
         self.document.unlink()
         result = self.execute(request)
         self.assertEqual(result.returncode, 0, result.stderr[:1000])
         self.assertEqual(result.stdout, self.original)
         self.assertEqual(self.rows(self.control), self.rows(self.effect))
+        self.assertEqual(self.charges(self.control), [("tenant", "read", 2)])
+        self.assertEqual(self.charges(self.control), self.charges(self.effect))
 
     def test_rust_registry_is_independent_of_signed_scope(self):
         # All three are validly scoped and point to real files of the right digest.
