@@ -91,3 +91,14 @@ The composition executes detached statement verification first, then authenticat
 ### Redacted retrieval diagnostics
 
 Transport and decoding failures expose only one fixed stage label (`metadata_transport`, `metadata_decode`, `redirect_transport`, `archive_transport`, or `archive_read`). HTTP framing errors, including incomplete reads, fail closed under the same diagnostic contract. Exception text, headers, URLs, body bytes and bearer credentials are not copied into the reported error. No automatic retries or release-approval paths are introduced; a failed attempt remains failed. Stage labels distinguish the failing boundary but do not establish its root cause.
+
+### Attempt-level job freshness and diagnostic boundary
+
+Run freshness alone is insufficient: a recent metadata update does not establish
+that a required job completed recently. Every required job must have an ordered
+start and completion time, with completion no later than the run update and
+inside the trusted freshness window. This checks provider metadata, not actual
+execution timing or independent measurement. Run and attempt-job retrieval
+fail closed on HTTP framing, transport and parser failures, with fixed `run`,
+`run_decode`, `jobs` or `jobs_decode` diagnostics and suppressed exception chains.
+No production approval path is introduced.
