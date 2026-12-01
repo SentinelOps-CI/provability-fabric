@@ -47,8 +47,15 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --release -p sidecar-watcher --example queue_spin_candidate_qualification
+          ulimit -c 0
           target/release/examples/queue_spin_candidate_qualification 2>"$RUNNER_TEMP/fifo-spin/diagnostics.txt" | tee "$RUNNER_TEMP/fifo-spin/paired.csv"
           git diff --exit-code -- Cargo.lock
+      - name: Print experiment diagnostics even on rejection
+        if: ${{ !cancelled() }}
+        run: |
+          if test -f "$RUNNER_TEMP/fifo-spin/diagnostics.txt"; then
+            cat "$RUNNER_TEMP/fifo-spin/diagnostics.txt"
+          fi
       - name: Retain all experimental evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

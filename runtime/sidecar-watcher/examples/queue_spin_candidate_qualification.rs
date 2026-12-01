@@ -247,5 +247,8 @@ fn main() {
     eprintln!("Candidate fresh samples meeting original threshold: {fresh_candidate_pass}/{ROUNDS}");
     // Do not substitute the production gate: qualification of the candidate
     // is deliberately stringent, and this independent job fails on any miss.
-    assert_eq!(fresh_candidate_pass,ROUNDS,"candidate not consistently below original threshold");
+    if fresh_candidate_pass != ROUNDS {
+        eprintln!("REJECT: candidate not consistently below original threshold");
+        std::process::exit(1);
+    }
 }
