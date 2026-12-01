@@ -22,7 +22,7 @@ from test_snapshot_live_monitor import LiveMonitorFixture
 from runtime.mediation.snapshot_monitor_protocol import verify_observation
 from runtime.mediation.bound_snapshot import grant_for
 from runtime.mediation.effect_protocol import canonical, decode, digest
-from runtime.mediation.signed_protocol import public_key, sign, SNAPSHOT_GRANT, SNAPSHOT_RECEIPT
+from runtime.mediation.signed_protocol import public_key, sign, SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, SNAPSHOT_OBSERVATION
 from runtime.mediation.snapshot_ledger_protocol import verify_ack
 from runtime.mediation.snapshot_ledger_transport import exchange
 
@@ -78,6 +78,7 @@ class RemoteLedgerFixture:
             "authority": self.authority, "allowed": self.allowed, "policy": self.policy,
             "ledger_private": str(self.ledger_private), "dsn": self.dsn,
             "tls_cert": str(self.cert), "tls_key": str(self.tls_key), "ready": str(self.ready),
+            "monitor_config": self.config if "monitor_public" in self.authority else None,
         }))
         for path in self.ldir.iterdir():
             os.chown(path, LEDGER, LEDGER)
@@ -139,6 +140,15 @@ class RemoteLedgerFixture:
                 cur.execute("""SELECT tenant,operation,grant_envelope,receipt_envelope,cost
                     FROM pf_snapshot_ledger.entries ORDER BY tenant,operation""")
                 return [(t,o,decode(bytes(g)),decode(bytes(r)),c) for t,o,g,r,c in cur.fetchall()]
+        finally:
+            db.close()
+
+    def persisted_observations(self):
+        db = connect(self.owner_dsn)
+        try:
+            with db.cursor() as cur:
+                cur.execute("SELECT tenant,operation,coordinator_observation FROM pf_snapshot_ledger.entries")
+                return {(t,o):decode(bytes(value)) for t,o,value in cur.fetchall()}
         finally:
             db.close()
 
@@ -320,6 +330,30 @@ class ComposedLedgerMonitorTests(RemoteLedgerFixture, LiveMonitorFixture, Snapsh
         self.stop_monitor()
         self.set_state(healthy=False)
         self.restart_ledger()
+        co = self.observations(self.control)[key]
+        ac = self.observations(self.effect)[key]
+        envelope = sign(self.grant, SNAPSHOT_GRANT, grant)
+        receipt = decode(self.rows(self.effect)[0][2])
+        self.assertEqual(receipt["payload"]["actuator_observation"], ac)
+        # These are deliberately invalid evidence submissions, not effects.
+        # Even a valid actuator signature cannot replace independent monitor evidence.
+        missing = dict(receipt["payload"])
+        del missing["actuator_observation"]
+        swapped = dict(receipt["payload"], actuator_observation=co)
+        forged = dict(ac, signature="0"*128)
+        wrong_epoch = sign(self.mkey, SNAPSHOT_OBSERVATION, dict(ac["payload"], epoch="wrong"))
+        wrong_limit = sign(self.mkey, SNAPSHOT_OBSERVATION, dict(ac["payload"], limit=128))
+        wrong_grant = sign(self.mkey, SNAPSHOT_OBSERVATION, dict(ac["payload"], grant_digest="0"*64))
+        same_nonce = sign(self.mkey, SNAPSHOT_OBSERVATION, dict(ac["payload"], nonce=co["payload"]["nonce"]))
+        for invalid in (missing, swapped, *(dict(receipt["payload"], actuator_observation=o)
+                         for o in (forged,wrong_epoch,wrong_limit,wrong_grant,same_nonce))):
+            with self.assertRaises((OSError, ValueError)):
+                exchange(self.port, self.cert, envelope, sign(self.receipt, SNAPSHOT_RECEIPT, invalid), co)
+        for invalid_co in (None, ac, dict(co, signature="0"*128)):
+            with self.assertRaises((OSError, ValueError)):
+                exchange(self.port,self.cert,envelope,receipt,invalid_co)
+        self.assertEqual(self.persisted(), [])
+        self.assertEqual(observer.drain(), {})
         result = self.execute(request, drop_ledger_ack=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
@@ -339,7 +373,18 @@ class ComposedLedgerMonitorTests(RemoteLedgerFixture, LiveMonitorFixture, Snapsh
         self.assertEqual((tenant, operation, cost), ("tenant", "composed-first", 2))
         self.assertEqual(envelope["payload"], grant)
         self.assertEqual(receipt, decode(self.rows(self.effect)[0][2]))
-        verify_ack(self.authority, grant, receipt, cost, self.local_acks()[operation])
+        ack = self.local_acks()[operation]
+        verify_ack(self.authority, grant, receipt, cost, ack, observation=co)
+        self.assertEqual(self.persisted_observations(), {key:co})
+        self.assertEqual(ack["payload"]["coordinator_observation_digest"], digest(co))
+        # An alternate valid monitor envelope for this same grant conflicts
+        # with the exact previously committed coordinator observation.
+        alt = sign(self.mkey, SNAPSHOT_OBSERVATION, dict(co["payload"], nonce="f"*64))
+        with self.assertRaises((OSError, ValueError)):
+            exchange(self.port,self.cert,envelope,receipt,alt)
+        self.assertEqual(self.persisted_observations(), {key:co})
+        exact = exchange(self.port,self.cert,envelope,receipt,co)
+        verify_ack(self.authority,grant,receipt,cost,exact,observation=co)
         self.stop_ledger()
         result = self.execute(request)
         self.assertEqual(result.returncode, 0, result.stderr[:1000])

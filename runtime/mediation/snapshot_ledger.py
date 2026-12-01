@@ -19,7 +19,7 @@ from .bound_snapshot import MAX_CONTENT, grant_for, identity, ledger_key, scope,
 from .effect_protocol import canonical, decode, digest, MAX_MESSAGE
 from .signed_protocol import SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, SNAPSHOT_LEDGER_ACK, public_key, sign, verify
 from .snapshot_ledger_protocol import ack_payload
-from .snapshot_monitor_protocol import monitor_binding
+from .snapshot_monitor_protocol import monitor_binding, validate_config, verify_observation
 from .snapshot_policy import decision, validate_policy
 from .snapshot_socket import read_frame, write_frame
 
@@ -32,6 +32,7 @@ CREATE TABLE pf_snapshot_ledger.identity(
 CREATE TABLE pf_snapshot_ledger.entries(
     tenant text NOT NULL, operation text NOT NULL,
     grant_envelope bytea NOT NULL, receipt_envelope bytea NOT NULL,
+    coordinator_observation bytea NOT NULL,
     cost bigint NOT NULL CHECK(cost BETWEEN 1 AND 1000000000000),
     PRIMARY KEY(tenant, operation)
 );
@@ -80,8 +81,20 @@ def check_role(cursor):
         raise ValueError("ledger role grants mismatch")
 
 
-def validate_pair(authority, allowed, policy, pair):
-    if type(pair) is not dict or set(pair) != {"grant", "receipt"}:
+def check_monitor_config(authority, config):
+    enabled = "monitor_public" in authority
+    if enabled:
+        if digest(validate_config(config)) != authority["monitor_config_digest"]:
+            raise ValueError("ledger monitor configuration mismatch")
+    elif config is not None:
+        raise ValueError("unexpected ledger monitor configuration")
+    return enabled
+
+
+def validate_pair(authority, allowed, policy, pair, monitor_config=None):
+    enabled = check_monitor_config(authority, monitor_config)
+    expected_pair = {"grant", "receipt"} | ({"coordinator_observation"} if enabled else set())
+    if type(pair) is not dict or set(pair) != expected_pair:
         raise ValueError("invalid ledger pair")
     grant = verify(bytes.fromhex(authority["grant_public"]), SNAPSHOT_GRANT, pair["grant"])
     if type(grant) is not dict or set(grant) != {"authority", "request"}:
@@ -90,18 +103,32 @@ def validate_pair(authority, allowed, policy, pair):
     if grant != grant_for(authority, request) or scope(request) not in allowed:
         raise PermissionError("ledger scope refused")
     receipt = verify(bytes.fromhex(authority["receipt_public"]), SNAPSHOT_RECEIPT, pair["receipt"])
-    if (type(receipt) is not dict or set(receipt) != {"grant_digest", "sha256", "size", "status"}
+    expected_receipt = {"grant_digest", "sha256", "size", "status"} | ({"actuator_observation"} if enabled else set())
+    if (type(receipt) is not dict or set(receipt) != expected_receipt
             or receipt["grant_digest"] != digest(grant)
             or receipt["sha256"] != request["sha256"]
             or type(receipt["size"]) is not int or not 0 <= receipt["size"] <= MAX_CONTENT
             or receipt["status"] != "snapshot_committed"):
         raise ValueError("ledger receipt mismatch")
+    observation = None
+    if enabled:
+        observation = verify_observation(authority, grant, "coordinator", pair["coordinator_observation"])
+        act = verify_observation(authority, grant, "actuator", receipt["actuator_observation"])
+        co, ac = observation["payload"], act["payload"]
+        for item in (co, ac):
+            if (item["epoch"] != monitor_config["epoch"] or item["limit"] != monitor_config["limit"]
+                    or not 0 <= item["issued_at"] - item["source_time"] <= monitor_config["max_age_seconds"]
+                    or item["issued_at"] > int(time.time())):
+                raise PermissionError("ledger observation violates pinned policy")
+        if co["nonce"] == ac["nonce"] or co["issued_at"] > ac["issued_at"]:
+            raise PermissionError("ledger observation order or challenge mismatch")
     approved = decision(policy, allowed, request, authority["policy_digest"])
-    return grant, request, approved
+    return grant, request, approved, observation
 
 
-def record(dsn, authority, allowed, policy, pair):
-    grant, request, (cost, budget) = validate_pair(authority, allowed, policy, pair)
+def record(dsn, authority, allowed, policy, pair, monitor_config=None):
+    grant, request, (cost, budget), observation = validate_pair(authority, allowed, policy, pair, monitor_config)
+    encoded_observation = canonical(observation)
     tenant, operation = request["tenant"], request["operation"]
     encoded_grant, encoded_receipt = canonical(pair["grant"]), canonical(pair["receipt"])
     # Serialize account admission among cooperating ledger processes. The
@@ -116,7 +143,7 @@ def record(dsn, authority, allowed, policy, pair):
                 check_role(cursor)
                 check_store(cursor, authority)
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", (lock_id,))
-                cursor.execute("""SELECT grant_envelope,receipt_envelope,cost
+                cursor.execute("""SELECT grant_envelope,receipt_envelope,cost,coordinator_observation
                     FROM pf_snapshot_ledger.entries WHERE tenant=%s AND operation=%s""",
                     (tenant, operation))
                 previous = cursor.fetchone()
@@ -125,17 +152,17 @@ def record(dsn, authority, allowed, policy, pair):
                 if not 0 <= used <= budget:
                     raise ValueError("inconsistent ledger budget")
                 if previous is not None:
-                    if (bytes(previous[0]), bytes(previous[1]), previous[2]) != (encoded_grant, encoded_receipt, cost):
+                    if (bytes(previous[0]), bytes(previous[1]), previous[2], bytes(previous[3])) != (encoded_grant, encoded_receipt, cost, encoded_observation):
                         raise ValueError("conflicting ledger operation")
                 else:
                     if cost > budget - used:
                         raise PermissionError("ledger budget refused")
                     cursor.execute("""INSERT INTO pf_snapshot_ledger.entries
-                        (tenant,operation,grant_envelope,receipt_envelope,cost) VALUES(%s,%s,%s,%s,%s)""",
-                        (tenant, operation, encoded_grant, encoded_receipt, cost))
+                        (tenant,operation,grant_envelope,receipt_envelope,cost,coordinator_observation) VALUES(%s,%s,%s,%s,%s,%s)""",
+                        (tenant, operation, encoded_grant, encoded_receipt, cost, encoded_observation))
         # The transaction context has successfully committed before this
         # payload is returned to the signer.
-        return ack_payload(authority, grant, pair["receipt"], cost)
+        return ack_payload(authority, grant, pair["receipt"], cost, observation=observation)
     finally:
         db.close()
 
@@ -154,6 +181,8 @@ def serve(cfg):
     validate_policy(policy, allowed)
     if digest(policy) != authority["policy_digest"] or ledger_key(authority) is None:
         raise ValueError("ledger policy mismatch")
+    monitor_config = cfg.get("monitor_config")
+    check_monitor_config(authority, monitor_config)
     dsn = cfg["dsn"]
     db = connect(dsn)
     try:
@@ -180,7 +209,7 @@ def serve(cfg):
                         pair = decode(read_frame(peer, MAX_MESSAGE, time.monotonic() + 5))
                         if public_key(private) != ledger_key(authority):
                             raise ValueError("ledger signing key changed")
-                        payload = record(dsn, authority, allowed, policy, pair)
+                        payload = record(dsn, authority, allowed, policy, pair, monitor_config)
                         ack = sign(private, SNAPSHOT_LEDGER_ACK, payload)
                         write_frame(peer, canonical(ack), MAX_MESSAGE)
                 except (OSError, ValueError, KeyError, TypeError, RecursionError,

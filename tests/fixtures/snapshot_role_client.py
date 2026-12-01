@@ -18,8 +18,8 @@ def main():
         if data.get("drop_ack") is True:
             raise OSError("fixture dropped acknowledgment")
         return result
-    def ledger_transport(grant, receipt):
-        ack = ledger_exchange(cfg["ledger_port"], cfg["ledger_ca"], grant, receipt)
+    def ledger_transport(grant, receipt, observation=None):
+        ack = ledger_exchange(cfg["ledger_port"], cfg["ledger_ca"], grant, receipt, observation)
         if data.get("drop_ledger_ack") is True:
             raise OSError("fixture dropped ledger acknowledgment")
         if data.get("mutate_ledger_ack") is True:
