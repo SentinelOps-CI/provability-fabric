@@ -14,7 +14,7 @@ provisioned, is not the migration owner, and must lack privileged roles and
 RLS bypass. The migration owner connection is used only for migrations.
 
 The active migration
-[runtime/ledger/prisma/migrations/20261129121000_tenant_row_policies/migration.sql](../../runtime/ledger/prisma/migrations/20261129121000_tenant_row_policies/migration.sql)
+[runtime/ledger/prisma/migrations/20261129121000_tenant_row_policies/migration.sql](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/runtime/ledger/prisma/migrations/20261129121000_tenant_row_policies/migration.sql)
 enables RLS on Tenant, Capsule, PremiumQuote, UsageEvent and TenantInvoice.
 A separate active migration protects RetrievalReceipt. Trusted application
 code establishes tenant context transaction-locally on the same connection
@@ -45,8 +45,8 @@ authorization of all workload service accounts.
 
 ## Qualification
 
-Use the [Ledger native GraphQL entrypoints workflow](../../.github/workflows/ledger-native-graphql-entrypoints.yml)
-and [RBAC Test workflow](../../.github/workflows/rbac-test.yaml). These
+Use the [Ledger native GraphQL entrypoints workflow](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/.github/workflows/ledger-native-graphql-entrypoints.yml)
+and [RBAC Test workflow](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/.github/workflows/rbac-test.yaml). These
 exercise actual deployment migrations, restricted PostgreSQL login, real
 signed credentials from an independent disposable issuer, seeded positive
 and negative tenant controls, native and default-image production entrypoints,
@@ -55,9 +55,9 @@ disables RLS only on the disposable fixture table, observes the foreign row,
 restores RLS, and confirms denial again.
 
 The native scripts are
-[qualify-tenant-rls.mjs](../../runtime/ledger/tests/qualify-tenant-rls.mjs),
-[qualify-native-graphql-entrypoints.mjs](../../runtime/ledger/tests/qualify-native-graphql-entrypoints.mjs)
-and [qualify_admission_rbac.sh](../../tools/ci/qualify_admission_rbac.sh).
+[qualify-tenant-rls.mjs](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/runtime/ledger/tests/qualify-tenant-rls.mjs),
+[qualify-native-graphql-entrypoints.mjs](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/runtime/ledger/tests/qualify-native-graphql-entrypoints.mjs)
+and [qualify_admission_rbac.sh](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/tools/ci/qualify_admission_rbac.sh).
 Run them through their provisioning workflows, not against live tenant data.
 The old simulated-JWT script is retired because generic authentication
 failure does not establish tenant isolation or SQL injection prevention.
