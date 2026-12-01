@@ -7,6 +7,8 @@ on:
       - 'runtime/mediation/**'
       - 'adapters/**'
       - 'tests/test_bound_snapshot.py'
+      - 'tests/test_snapshot_role_isolation.py'
+      - 'tests/fixtures/snapshot_role_client.py'
       - '.github/workflows/bound-snapshot-reference.yml'
       - 'Cargo.lock'
       - 'Cargo.toml'
@@ -39,3 +41,7 @@ jobs:
           set -euo pipefail
           python3 -m unittest discover -s tests -p test_bound_snapshot.py -v
           python3 -m unittest discover -s tests -p test_signed_effect.py -v
+      - name: Qualify actual snapshot under distinct Linux UIDs
+        run: |
+          set -euo pipefail
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" python3 -m unittest discover -s tests -p test_snapshot_role_isolation.py -v
