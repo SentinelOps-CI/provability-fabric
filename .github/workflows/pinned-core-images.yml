@@ -13,7 +13,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -23,18 +23,50 @@ jobs:
             dockerfile: runtime/admission-controller/Dockerfile
             context: runtime/admission-controller
             binary: /root/admission-controller
+            arch: amd64
+            runner: ubuntu-latest
           - name: evidence
             dockerfile: services/evidence-service/Dockerfile
             context: services/evidence-service
             binary: /root/main
+            arch: amd64
+            runner: ubuntu-latest
           - name: retrieval
             dockerfile: runtime/retrieval-gateway/Dockerfile
             context: .
             binary: /usr/local/bin/retrieval-gateway
+            arch: amd64
+            runner: ubuntu-latest
           - name: watcher
             dockerfile: runtime/sidecar-watcher/Dockerfile
             context: .
             binary: /usr/local/bin/sidecar-watcher
+            arch: amd64
+            runner: ubuntu-latest
+          - name: admission
+            dockerfile: runtime/admission-controller/Dockerfile
+            context: runtime/admission-controller
+            binary: /root/admission-controller
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - name: evidence
+            dockerfile: services/evidence-service/Dockerfile
+            context: services/evidence-service
+            binary: /root/main
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - name: retrieval
+            dockerfile: runtime/retrieval-gateway/Dockerfile
+            context: .
+            binary: /usr/local/bin/retrieval-gateway
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - name: watcher
+            dockerfile: runtime/sidecar-watcher/Dockerfile
+            context: .
+            binary: /usr/local/bin/sidecar-watcher
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,15 +78,43 @@ jobs:
           CONTEXT: ${{ matrix.context }}
           NAME: ${{ matrix.name }}
           BINARY: ${{ matrix.binary }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           test "$(grep -c '^FROM ' "$DOCKERFILE")" = 2
           test "$(grep -Ec '^FROM [^ ]+@sha256:[a-f0-9]{64}( AS [^ ]+)?$' "$DOCKERFILE")" = 2
-          docker build --platform linux/amd64 --pull --progress plain -f "$DOCKERFILE" -t "pf-pinned-$NAME:ci" "$CONTEXT"
-          docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "pf-pinned-$NAME:ci"
+          case "$ARCH" in
+            amd64) test "$(uname -m)" = x86_64 ;;
+            arm64) test "$(uname -m)" = aarch64 ;;
+            *) exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/pinned-core"
+          { git rev-parse HEAD; uname -m; docker version; grep '^FROM ' "$DOCKERFILE"; } > "$RUNNER_TEMP/pinned-core/environment.txt"
+          docker build --platform "linux/$ARCH" --pull --progress plain -f "$DOCKERFILE" -t "pf-pinned-$NAME:ci" "$CONTEXT" 2>&1 | tee "$RUNNER_TEMP/pinned-core/build.log"
+          docker image inspect "pf-pinned-$NAME:ci" > "$RUNNER_TEMP/pinned-core/image-inspect.json"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "pf-pinned-$NAME:ci")" = "linux/$ARCH"
+          cid="$(docker create "pf-pinned-$NAME:ci")"
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker cp "$cid:$BINARY" "$RUNNER_TEMP/pinned-core/executable"
+          python3 - "$RUNNER_TEMP/pinned-core/executable" "$ARCH" <<'PY'
+          import pathlib, struct, sys
+          p = pathlib.Path(sys.argv[1])
+          with p.open("rb") as stream:
+              head = stream.read(20)
+          assert len(head) == 20 and head[:6] == b"\x7fELF\x02\x01", "not a 64-bit little-endian ELF"
+          assert struct.unpack_from("<H", head, 18)[0] == {"amd64": 62, "arm64": 183}[sys.argv[2]], "wrong ELF architecture"
+          PY
+          sha256sum "$RUNNER_TEMP/pinned-core/executable" | tee "$RUNNER_TEMP/pinned-core/executable.sha256"
+          rm "$RUNNER_TEMP/pinned-core/executable"
           docker run --rm --network none --entrypoint /bin/sh "pf-pinned-$NAME:ci" -ec 'test -x "$1"; sha256sum "$1"' check "$BINARY"
           if [ "$NAME" = watcher ]; then
             docker run --rm --network none --entrypoint /bin/sh "pf-pinned-$NAME:ci" -ec 'test "$(id -u)" != 0'
           fi
-          echo "PASS: immutable-base linux/amd64 final image and executable presence: $NAME"
+          echo "PASS: immutable-base linux/$ARCH final image and executable architecture: $NAME"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: pinned-core-${{ matrix.name }}-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pinned-core/
+          if-no-files-found: error
