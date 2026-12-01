@@ -8,6 +8,7 @@ on:
     paths:
       - "runtime/sidecar-watcher/**"
       - "runtime/attestor/**"
+      - "runtime/shared/heartbeat.rs"
       - ".github/workflows/heartbeat-test.yaml"
       - "tools/ci/install_kube_ci_tools.sh"
   workflow_dispatch:
@@ -20,6 +21,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -62,6 +66,12 @@ jobs:
 
       - name: Deploy attestor service
         run: |
+          set -euo pipefail
+          key="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$key"
+          keys="$(printf '[{"capsule_hash":"test-capsule-hash","key":"%s"}]' "$key")"
+          kubectl create secret generic heartbeat-attestor-keys --from-literal=keys="$keys"
+          kubectl create secret generic heartbeat-sidecar-key --from-literal=key="$key"
           cat <<EOF | kubectl apply -f -
           apiVersion: apps/v1
           kind: Deployment
@@ -86,6 +96,11 @@ jobs:
                   env:
                   - name: REDIS_URL
                     value: "redis://redis-master:6379"
+                  - name: PF_ATTESTOR_CAPSULE_KEYS
+                    valueFrom:
+                      secretKeyRef:
+                        name: heartbeat-attestor-keys
+                        key: keys
                   resources:
                     requests:
                       memory: "64Mi"
@@ -131,6 +146,11 @@ jobs:
                 value: "test-capsule-hash"
               - name: ENABLE_HEARTBEAT
                 value: "true"
+              - name: PF_HEARTBEAT_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: heartbeat-sidecar-key
+                    key: key
               - name: BUDGET_LIMIT
                 value: "100.0"
               - name: SPAM_SCORE_LIMIT

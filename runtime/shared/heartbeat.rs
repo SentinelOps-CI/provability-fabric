@@ -55,6 +55,9 @@ impl Signal {
         Some(message)
     }
 
+    // The producer uses signing; the verifier binary uses only verification
+    // outside its tests.
+    #[allow(dead_code)]
     pub fn sign(kind: Kind, capsule_hash: String, timestamp: i64, reason: Option<String>,
                 key: &[u8;32]) -> Option<Self> {
         let mut signal = Self { contract: CONTRACT.to_owned(), kind, capsule_hash, timestamp,

@@ -116,7 +116,7 @@ class RetentionProbe:
 
             # Check for any content older than max TTL by checking creation time
             # (This requires timestamp tracking in keys or separate metadata)
-            heartbeat_keys = await redis.keys("heartbeat:*")
+            heartbeat_keys = await redis.keys("heartbeat:v1:*")
             current_time = time.time()
 
             for key in heartbeat_keys:
