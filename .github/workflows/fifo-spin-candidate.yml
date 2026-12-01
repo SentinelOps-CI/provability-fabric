@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Experimental serialized FIFO qualification
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'runtime/sidecar-watcher/examples/queue_spin_candidate/**'
+      - 'runtime/sidecar-watcher/examples/queue_spin_candidate_qualification.rs'
+      - 'runtime/sidecar-watcher/src/concurrency.rs'
+      - 'Cargo.lock'
+      - '.github/workflows/fifo-spin-candidate.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - name: Capture source and environment
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          mkdir -p "$RUNNER_TEMP/fifo-spin"
+          {
+            git rev-parse HEAD
+            rustc --version --verbose
+            cargo --version
+            uname -a
+            lscpu
+            grep -E '^(Cpus_allowed_list|Mems_allowed_list):' /proc/self/status
+            for p in /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat; do
+              if test -r "$p"; then cat "$p"; fi
+            done
+          } | tee "$RUNNER_TEMP/fifo-spin/environment.txt"
+      - name: Run correctness and paired performance experiment
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p sidecar-watcher --example queue_spin_candidate_qualification
+          target/release/examples/queue_spin_candidate_qualification 2>"$RUNNER_TEMP/fifo-spin/diagnostics.txt" | tee "$RUNNER_TEMP/fifo-spin/paired.csv"
+          git diff --exit-code -- Cargo.lock
+      - name: Retain all experimental evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fifo-spin-${{ matrix.replica }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fifo-spin/
+          if-no-files-found: error
