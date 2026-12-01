@@ -9,19 +9,25 @@ import sys
 import time
 import unittest
 
-import psycopg2
-from psycopg2 import sql
+# The general test collector does not provision this disposable PostgreSQL
+# fixture. Its dedicated native workflow explicitly enables it and fails if
+# the driver or database is missing.
+ENABLED = os.environ.get("PF_SNAPSHOT_LEDGER_DISPOSABLE") == "1"
+if ENABLED:
+    import psycopg2
+    from psycopg2 import sql
+    from runtime.mediation.snapshot_ledger import SCHEMA, connect
 from test_snapshot_role_isolation import SnapshotFixture, FileAccessObserver, COORD, ACT, OUTSIDER
 from runtime.mediation.bound_snapshot import grant_for
-from runtime.mediation.effect_protocol import canonical, decode
+from runtime.mediation.effect_protocol import canonical, decode, digest
 from runtime.mediation.signed_protocol import public_key, sign, SNAPSHOT_GRANT, SNAPSHOT_RECEIPT
-from runtime.mediation.snapshot_ledger import SCHEMA, connect
 from runtime.mediation.snapshot_ledger_protocol import verify_ack
 from runtime.mediation.snapshot_ledger_transport import exchange
 
 LEDGER = 65533
 
 
+@unittest.skipUnless(ENABLED, "dedicated disposable PostgreSQL qualification required")
 class RemoteLedgerTests(SnapshotFixture, unittest.TestCase):
     def additional_authority(self):
         self.ldir = self.root / "ledger"
@@ -209,15 +215,53 @@ class RemoteLedgerTests(SnapshotFixture, unittest.TestCase):
         self.assertEqual(observer.drain()["document"] & 33, 33)
         self.assertEqual(len(self.persisted()), 2)
         self.assertEqual(len(self.local_acks()), 2)
+        # Fill the remaining account budget through real adapter commitments.
+        for operation in ("remote-third", "remote-fourth"):
+            result = self.execute(self.request(operation))
+            self.assertEqual(result.returncode, 0, result.stderr[:1000])
+            self.assertEqual(result.stdout, self.original)
+            self.assertEqual(observer.drain()["document"] & 33, 33)
+        self.assertEqual(len(self.persisted()), 4)
+        self.assertEqual(sum(row[4] for row in self.persisted()), 8)
+        # Privileged fixture signs a hypothetical pair solely as a negative
+        # control for ledger-local enforcement. It is NOT an observed effect.
+        def signed_pair(request):
+            grant = grant_for(self.authority, request)
+            return (sign(self.grant, SNAPSHOT_GRANT, grant),
+                    sign(self.receipt, SNAPSHOT_RECEIPT,
+                         {"grant_digest": digest(grant), "sha256": request["sha256"],
+                          "size": len(self.original), "status": "snapshot_committed"}))
+        for request in (self.request("remote-over-budget"), self.request("remote-spam", resource="spam"),
+                        self.request("remote-drift", resource="drift"), self.request("remote-wrong", subject="bob")):
+            with self.assertRaises((OSError, ValueError)):
+                exchange(self.port, self.cert, *signed_pair(request))
+        with self.assertRaises((OSError, ValueError)):
+            exchange(self.port, "/etc/ssl/certs/ca-certificates.crt", grant, receipt)
+        self.assertEqual(len(self.persisted()), 4)
+        self.assertEqual(observer.drain(), {})
+        # Independent account, real effect and distinct signed tenant.
+        other = self.execute(self.request("remote-other", tenant="other-tenant"), token=self.other_token)
+        self.assertEqual(other.returncode, 0, other.stderr[:1000])
+        self.assertEqual(other.stdout, self.original)
+        self.assertEqual(observer.drain()["document"] & 33, 33)
+        self.assertEqual(len(self.persisted()), 5)
+        self.assertEqual(len(self.local_acks()), 5)
+        self.assertEqual(sum(row[4] for row in self.persisted() if row[0] == "other-tenant"), 2)
+        self.assertEqual(self.rows(self.control), self.rows(self.effect))
+        self.assertEqual(self.charges(self.control), self.charges(self.effect))
         db = connect(self.dsn)
         try:
-            with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
-                with db:
-                    with db.cursor() as cur:
-                        cur.execute("DELETE FROM pf_snapshot_ledger.entries")
+            for statement in ("DELETE FROM pf_snapshot_ledger.entries",
+                              "UPDATE pf_snapshot_ledger.entries SET cost=1",
+                              "TRUNCATE pf_snapshot_ledger.entries",
+                              "INSERT INTO pf_snapshot_ledger.identity VALUES(true,'x'::bytea)"):
+                with self.assertRaises(psycopg2.errors.InsufficientPrivilege):
+                    with db:
+                        with db.cursor() as cur:
+                            cur.execute(statement)
         finally:
             db.close()
-        self.assertEqual(len(self.persisted()), 2)
+        self.assertEqual(len(self.persisted()), 5)
         self.stop_ledger()
         self.assertEqual(self.execute(first).stdout, self.original)
         self.assertEqual(observer.drain(), {})
@@ -231,7 +275,7 @@ class RemoteLedgerTests(SnapshotFixture, unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, b"")
         self.assertEqual(observer.drain(), {})
-        self.assertEqual(len(self.persisted()), 2)
+        self.assertEqual(len(self.persisted()), 5)
         print("PASS: actual PostgreSQL commitment, lost/forged acknowledgment, exact replay, pair conflict, restricted role and missing local acknowledgment")
 
 

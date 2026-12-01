@@ -61,7 +61,8 @@ def check_role(cursor):
     cursor.execute("""
         SELECT count(*)=2 AND bool_and(NOT pg_has_role(c.relowner,'MEMBER')
             AND has_table_privilege(c.oid,'SELECT')
-            AND NOT has_table_privilege(c.oid,'UPDATE,DELETE,TRUNCATE,TRIGGER'))
+            AND NOT has_table_privilege(c.oid,'UPDATE,DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_any_column_privilege(c.oid,'UPDATE'))
         FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid
         WHERE n.nspname='pf_snapshot_ledger' AND c.relname IN ('identity','entries')
     """)
@@ -69,8 +70,10 @@ def check_role(cursor):
         raise ValueError("ledger role owns or can mutate tables")
     cursor.execute("""
         SELECT has_table_privilege('pf_snapshot_ledger.entries','INSERT')
-            AND NOT has_table_privilege('pf_snapshot_ledger.identity','INSERT')
+            AND NOT has_any_column_privilege('pf_snapshot_ledger.identity','INSERT')
             AND NOT has_schema_privilege('pf_snapshot_ledger','CREATE')
+            AND NOT pg_has_role((SELECT datdba FROM pg_database WHERE datname=current_database()),'MEMBER')
+            AND NOT pg_has_role((SELECT nspowner FROM pg_namespace WHERE nspname='pf_snapshot_ledger'),'MEMBER')
     """)
     if cursor.fetchone() != (True,):
         raise ValueError("ledger role grants mismatch")
@@ -107,6 +110,7 @@ def record(dsn, authority, allowed, policy, pair):
     try:
         with db:
             with db.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 cursor.execute("SET LOCAL synchronous_commit=on")
                 check_role(cursor)
                 check_store(cursor, authority)
@@ -172,6 +176,8 @@ def serve(cfg):
                     raw.settimeout(5)
                     with context.wrap_socket(raw, server_side=True) as peer:
                         pair = decode(read_frame(peer, MAX_MESSAGE, time.monotonic() + 5))
+                        if public_key(private) != ledger_key(authority):
+                            raise ValueError("ledger signing key changed")
                         payload = record(dsn, authority, allowed, policy, pair)
                         ack = sign(private, SNAPSHOT_LEDGER_ACK, payload)
                         write_frame(peer, canonical(ack), MAX_MESSAGE)
