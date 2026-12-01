@@ -148,7 +148,18 @@ def retrieve(policy, token, *, now=None):
                 data = response.read(MAX_BYTES + 1)
                 _check(len(data) <= MAX_BYTES, "API response exceeds limit")
                 stage += "_decode"
-                return json.loads(data, object_pairs_hook=_json_object)
+                obj = json.loads(data, object_pairs_hook=_json_object)
+                _check(type(obj) is dict, "invalid API object")
+                # Bound structural depth independently of the Python decoder.
+                stack = [(obj, 1)]
+                while stack:
+                    value, depth = stack.pop()
+                    if type(value) in (dict, list):
+                        _check(depth <= 32, "API response exceeds nesting limit")
+                        children = value.values() if type(value) is dict else value
+                        stack.extend((child, depth + 1) for child in children
+                                     if type(child) in (dict, list))
+                return obj
         except EvidenceError:
             raise
         except (URLError, OSError, HTTPException, ValueError, RecursionError):

@@ -88,7 +88,6 @@ class GitHubEvidenceTests(unittest.TestCase):
             ("run", [URLError(secret)]),
             ("run", [Broken()]),
             ("run_decode", [Response(b'{"secret-response-body":')]),
-            ("run_decode", [Response(b"[" * 2000 + b"]" * 2000)]),
             ("jobs", [Response(json.dumps(run).encode()), Broken()]),
             ("jobs_decode", [Response(json.dumps(run).encode()), Response(b"{")]),
         ):
@@ -106,6 +105,23 @@ class GitHubEvidenceTests(unittest.TestCase):
                     else:
                         self.fail("invalid transport accepted")
                 self.assertEqual(opener.open.call_count, len(results))
+
+    def test_nonobject_and_excessive_nesting_rejected_before_jobs_request(self):
+        class Response(io.BytesIO):
+            status = 200
+
+        for raw, reason in (
+            (b"[]", "invalid API object"),
+            (b'{"nested":' + b"[" * 40 + b"0" + b"]" * 40 + b"}",
+             "API response exceeds nesting limit"),
+        ):
+            with self.subTest(reason=reason):
+                opener = Mock()
+                opener.open.return_value = Response(raw)
+                with patch("tools.ci.github_run_evidence.build_opener", return_value=opener):
+                    with self.assertRaisesRegex(EvidenceError, reason):
+                        retrieve(POLICY, "fixture-token", now=NOW)
+                opener.open.assert_called_once()
 
     def test_retrieve_exact_attempt_paths(self):
         class Response(io.BytesIO):
