@@ -14,6 +14,8 @@ from .effect_protocol import canonical, digest, valid_request, ID, MAX_MESSAGE
 ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
 GRANT = b"pf-reference-ed25519-grant-v2"
 RECEIPT = b"pf-reference-ed25519-receipt-v2"
+SNAPSHOT_GRANT = b"pf-reference-snapshot-grant-v1"
+SNAPSHOT_RECEIPT = b"pf-reference-snapshot-receipt-v1"
 
 
 def openssl(args):
@@ -48,7 +50,7 @@ def binding(deployment, grant_public, receipt_public):
 
 
 def signed_bytes(domain, payload):
-    if domain not in (GRANT, RECEIPT):
+    if domain not in (GRANT, RECEIPT, SNAPSHOT_GRANT, SNAPSHOT_RECEIPT):
         raise ValueError("invalid signature domain")
     data = domain + b"\0" + canonical(payload)
     if len(data) > MAX_MESSAGE:

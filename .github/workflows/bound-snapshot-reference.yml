@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Principal-bound actual file snapshot (reference only)
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'runtime/mediation/**'
+      - 'adapters/**'
+      - 'tests/test_bound_snapshot.py'
+      - '.github/workflows/bound-snapshot-reference.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - name: Build actual seccomp adapter from locked source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          sudo apt-get update
+          sudo apt-get install -y libseccomp-dev pkg-config
+          cargo build --locked -p fileread-adapter --features seccomp
+          git diff --exit-code -- Cargo.lock
+      - name: Qualify actual snapshot and prior signed reference
+        env:
+          PF_TEST_FILEREAD_BINARY: ${{ github.workspace }}/target/debug/fileread-adapter
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p test_bound_snapshot.py -v
+          python3 -m unittest discover -s tests -p test_signed_effect.py -v
