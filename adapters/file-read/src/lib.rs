@@ -451,7 +451,9 @@ impl FileReadAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::fs::write;
+    #[cfg(target_os = "linux")]
     use tempfile::tempdir;
 
     #[test]
@@ -494,6 +496,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_file_read_with_metadata() {
         let temp_dir = tempdir().unwrap();
@@ -524,6 +527,16 @@ mod tests {
         assert!(!response.checksum.is_empty());
         assert!(!response.witness_validation.valid);
         assert!(!response.resource_access.label_derivation_ok);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn unsupported_platform_refuses_descriptor_confined_open() {
+        // Test the platform boundary directly; lexical Windows path parsing
+        // must not accidentally obscure the unsupported implementation.
+        let adapter = FileReadAdapter::new(FileReadEffect::default()).unwrap();
+        let error = adapter.open_confined(Path::new("unused.txt")).unwrap_err();
+        assert_eq!(error.to_string(), "Descriptor-confined file reads require Linux");
     }
 
     #[cfg(target_os = "linux")]

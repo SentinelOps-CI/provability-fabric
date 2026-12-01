@@ -282,7 +282,7 @@ impl HttpGetAdapter {
             certificate_fingerprint: None, // Would be extracted from TLS connection
             ip_address: "0.0.0.0".to_string(), // Would be resolved from DNS
             geolocation: None, // Would be looked up from IP
-            request_timestamp: request_timestamp,
+            request_timestamp,
             response_timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
         };
 
