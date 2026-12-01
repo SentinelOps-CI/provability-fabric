@@ -17,6 +17,7 @@ import subprocess
 
 from .effect_protocol import ID, canonical, decode, digest
 from .snapshot_policy import charge, decision
+from .snapshot_refusal import PolicyRefusal
 from .snapshot_ledger_protocol import verify_ack
 from .snapshot_monitor_protocol import monitor_binding, obtain, verify_observation
 from .signed_protocol import (
@@ -326,12 +327,12 @@ def run(path, authority, allowed, principals, grant_private, token, request, tra
     if (ledger_key(authority) is None) != (ledger_transport is None):
         raise ValueError("ledger transport must match pinned authority")
     if type(token) is not str or not token.isascii() or not 32 <= len(token) <= 256:
-        raise PermissionError("invalid credential")
+        raise PolicyRefusal("credential")
     token_hash = hashlib.sha256(token.encode("ascii")).digest()
     matches = [(tenant, subject) for tenant, subject, expected in principals
                if hmac.compare_digest(expected, token_hash)]
     if matches != [(request["tenant"], request["subject"])] or scope(request) not in allowed:
-        raise PermissionError("snapshot scope refused")
+        raise PolicyRefusal("scope")
     approved = decision(policy, allowed, request, authority.get("policy_digest"))
     grant = grant_for(authority, request)
     key = request["tenant"], request["operation"]
