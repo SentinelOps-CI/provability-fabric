@@ -9,6 +9,7 @@ on:
       - 'runtime/sidecar-watcher/examples/snapshot_registry_gate.rs'
       - 'runtime/sidecar-watcher/src/effects.rs'
       - 'tests/test_snapshot_remote_ledger.py'
+      - 'tests/test_snapshot_ingress.py'
       - 'tests/test_snapshot_live_monitor.py'
       - 'tests/test_snapshot_role_isolation.py'
       - 'tests/fixtures/snapshot_role_client.py'
@@ -59,3 +60,24 @@ jobs:
             PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
             PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
             /usr/bin/python3 -m unittest discover -s tests -p test_snapshot_remote_ledger.py -v
+      - name: Qualify actual authenticated workload ingress and preserve observations
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/snapshot-ingress"
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
+            PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            PF_INGRESS_REPORT="$RUNNER_TEMP/snapshot-ingress/report.json" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" \
+            PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_snapshot_ingress.py -v
+          test -s "$RUNNER_TEMP/snapshot-ingress/report.json"
+          sha256sum "$RUNNER_TEMP/snapshot-ingress/report.json"
+      - name: Retain actual ingress observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-ingress-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/snapshot-ingress/report.json
+          if-no-files-found: error

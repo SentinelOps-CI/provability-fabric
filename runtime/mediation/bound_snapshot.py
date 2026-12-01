@@ -331,7 +331,9 @@ def run(path, authority, allowed, principals, grant_private, token, request, tra
     token_hash = hashlib.sha256(token.encode("ascii")).digest()
     matches = [(tenant, subject) for tenant, subject, expected in principals
                if hmac.compare_digest(expected, token_hash)]
-    if matches != [(request["tenant"], request["subject"])] or scope(request) not in allowed:
+    if matches != [(request["tenant"], request["subject"])]:
+        raise PolicyRefusal("credential")
+    if scope(request) not in allowed:
         raise PolicyRefusal("scope")
     approved = decision(policy, allowed, request, authority.get("policy_digest"))
     grant = grant_for(authority, request)

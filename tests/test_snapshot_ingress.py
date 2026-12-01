@@ -1,0 +1,204 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Actual unprivileged workload -> ingress -> monitor/actuator/ledger qualification.
+
+No fabricated outcomes, generic connection failures, or expected-result fallback.
+The dedicated CI service is disposable; not an arbitrary Kubernetes workload test.
+"""
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+import unittest
+
+from test_snapshot_role_isolation import SnapshotFixture, FileAccessObserver, COORD, ACT, OUTSIDER
+from test_snapshot_live_monitor import LiveMonitorFixture
+from test_snapshot_remote_ledger import RemoteLedgerFixture, ENABLED
+from runtime.mediation.bound_snapshot import grant_for
+from runtime.mediation.effect_protocol import canonical, decode, digest
+from runtime.mediation.snapshot_ingress import CONTRACT
+from runtime.mediation.snapshot_ledger_protocol import verify_ack
+from runtime.mediation.snapshot_monitor_protocol import verify_observation
+
+WORKLOAD = 65529
+OTHER = 65528
+CLIENT = """import sys
+from runtime.mediation.effect_protocol import canonical,decode
+from runtime.mediation.snapshot_ingress import exchange
+metadata,content=exchange(sys.argv[1],int(sys.argv[2]),decode(sys.stdin.buffer.read()))
+sys.stdout.buffer.write(canonical(metadata)+b'\\n')
+if content is not None: sys.stdout.buffer.write(content)
+"""
+
+
+@unittest.skipUnless(ENABLED, "dedicated disposable PostgreSQL qualification required")
+class IngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, unittest.TestCase):
+    def start_ingress(self):
+        self.ingress_path.unlink(missing_ok=True)
+        cfg = decode(self.ccfg.read_bytes()) | {
+            "ingress_socket": str(self.ingress_path),
+            "peer_principals": [[WORKLOAD,"tenant","alice"],[OTHER,"other-tenant","alice"]],
+        }
+        self.ingress_cfg.write_bytes(canonical(cfg))
+        os.chown(self.ingress_cfg,0,COORD)
+        self.ingress_cfg.chmod(0o440)
+        self.ingress = subprocess.Popen(
+            [sys.executable,"-m","runtime.mediation.snapshot_ingress",str(self.ingress_cfg)],
+            cwd=self.root,env=self.env,user=COORD,group=COORD,extra_groups=[],umask=0o077,
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            self.assertIsNone(self.ingress.poll(),"ingress startup refused")
+            if self.ingress_path.exists():
+                return
+            time.sleep(0.05)
+        self.fail("ingress startup timeout")
+
+    def stop_ingress(self):
+        if self.ingress is not None and self.ingress.poll() is None:
+            self.ingress.terminate()
+            try:
+                self.ingress.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.ingress.kill()
+                self.ingress.wait(timeout=5)
+
+    def workload(self, request, *, uid=WORKLOAD, token=None, extra=None):
+        data = {"contract":CONTRACT,"token":self.token if token is None else token,"request":request}
+        if extra:
+            data.update(extra)
+        result = self.as_user(uid,["-c",CLIENT,str(self.ingress_path),str(COORD)],canonical(data))
+        self.assertEqual(result.returncode,0,result.stderr[:1000])
+        header,sep,content = result.stdout.partition(b"\n")
+        self.assertEqual(sep,b"\n")
+        return decode(header),content
+
+    def test_authenticated_workload_and_independent_effect_ledger_evidence(self):
+        self.ingress_dir = self.root / "ingress"
+        self.ingress_dir.mkdir(mode=0o755)
+        os.chown(self.ingress_dir,COORD,COORD)
+        self.ingress_path = self.ingress_dir / "request.sock"
+        self.ingress_cfg = self.root / "ingress.json"
+        self.ingress = None
+        self.addCleanup(self.stop_ingress)
+        self.start_ingress()
+        observer = FileAccessObserver({key:self.files/value for key,value in self.resources.items()})
+        self.addCleanup(observer.close)
+        for key,value in self.resources.items():
+            with (self.files/value).open("rb") as stream:
+                self.assertEqual(stream.read(1),self.original[:1])
+            self.assertEqual(set(observer.drain()),{key})
+        # Workload cannot access the effect source or private authority state.
+        check = "import os,sys; assert all(not os.access(p,os.R_OK) and not os.access(p,os.W_OK) for p in sys.argv[1:])"
+        for uid in (WORKLOAD,OTHER,OUTSIDER):
+            result = self.as_user(uid,["-c",check,*map(str,(self.document,self.grant,self.receipt,self.control,
+                                      self.effect,self.mstore,self.ledger_private,self.ingress_cfg))])
+            self.assertEqual(result.returncode,0,result.stderr[:1000])
+        # A signed grant cannot bypass the gateway's role separation.
+        from runtime.mediation.signed_protocol import sign,SNAPSHOT_GRANT
+        env = sign(self.grant,SNAPSHOT_GRANT,grant_for(self.authority,self.request("direct-bypass")))
+        direct = ("import sys; from runtime.mediation.effect_protocol import decode; "
+                  "from runtime.mediation.snapshot_socket import exchange; "
+                  "exchange(sys.argv[1],int(sys.argv[2]),decode(sys.stdin.buffer.read()))")
+        result = self.as_user(WORKLOAD,["-c",direct,str(self.sock),str(ACT)],canonical(env))
+        self.assertNotEqual(result.returncode,0)
+        self.assertEqual(observer.drain(),{})
+        self.assertEqual(self.rows(self.effect),[])
+        self.assertEqual(self.persisted(),[])
+
+        cases = []
+        def observe(label,request,status,reason=None,*,reads=(),effect_delta=0,ledger_delta=0,**kwargs):
+            before = (len(self.rows(self.control)),len(self.rows(self.effect)),len(self.persisted()))
+            metadata,content = self.workload(request,**kwargs)
+            self.assertEqual(metadata["status"],status,label)
+            self.assertEqual(metadata.get("reason"),reason,label)
+            self.assertEqual(metadata["request_digest"],None if status=="invalid" else digest(request),label)
+            self.assertEqual(content,self.original if status=="committed" else b"",label)
+            masks = observer.drain()
+            self.assertEqual(set(masks),set(reads),label)
+            for name in reads:
+                self.assertEqual(masks[name] & 33,33,label)
+            after = (len(self.rows(self.control)),len(self.rows(self.effect)),len(self.persisted()))
+            self.assertEqual(after[1]-before[1],effect_delta,label)
+            self.assertEqual(after[2]-before[2],ledger_delta,label)
+            self.assertIsNone(self.ingress.poll(),label)
+            cases.append({"case":label,"request":request,"outcome":metadata,"observed_masks":masks,
+                          "before":{"coordinator":before[0],"actuator":before[1],"ledger":before[2]},
+                          "after":{"coordinator":after[0],"actuator":after[1],"ledger":after[2]}})
+
+        observe("invalid_extra",self.request("invalid_extra"),"invalid","request",extra={"cost":0})
+        observe("caller_cost",self.request("caller_cost",usd_amount=-1),"invalid","request")
+        observe("wrong_token",self.request("wrong_token"),"denied","credential",token="x"*32)
+        observe("outsider",self.request("outsider"),"denied","credential",uid=OUTSIDER)
+        observe("cross_tenant",self.request("cross_tenant",tenant="other-tenant"),"denied","credential",token=self.other_token)
+        observe("scope",self.request("scope",resource="absent"),"denied","scope")
+        observe("static_spam",self.request("static_spam",resource="spam"),"denied","static_spam")
+        observe("static_assumption",self.request("static_assumption",resource="drift"),"denied","static_assumption")
+        self.set_state(healthy=False)
+        observe("unhealthy",self.request("unhealthy"),"denied","live_unhealthy")
+        self.set_state(epoch="wrong")
+        observe("epoch",self.request("epoch"),"denied","live_epoch")
+        self.set_state(observed_at=int(time.time())-120)
+        observe("stale",self.request("stale"),"denied","live_stale")
+        self.state.unlink()
+        observe("missing_state",self.request("missing_state"),"unavailable","unconfirmed")
+        self.assertEqual(self.rows(self.control),[])
+        self.assertEqual(self.admissions(),[])
+        self.set_state()
+        first=self.request("first")
+        observe("first",first,"committed",reads=("document",),effect_delta=1,ledger_delta=1)
+        other=self.request("other",tenant="other-tenant")
+        observe("other",other,"committed",uid=OTHER,token=self.other_token,reads=("document",),effect_delta=1,ledger_delta=1)
+        observe("budget",self.request("budget",tenant="other-tenant"),"denied","budget",uid=OTHER,token=self.other_token)
+        self.stop_ledger()
+        second=self.request("second")
+        observe("ledger_outage",second,"unavailable","unconfirmed",reads=("document",),effect_delta=1)
+        self.assertEqual(len(self.persisted()),2)
+        self.assertEqual(len(self.local_acks()),2)
+        self.stop_ingress()
+        self.restart_ledger()
+        self.start_ingress()
+        observe("ledger_recovery",second,"committed",ledger_delta=1)
+        observe("live_rate",self.request("live_rate"),"denied","live_rate")
+        self.stop_monitor()
+        self.stop_ledger()
+        observe("historical_replay",first,"committed")
+        observe("offline_new",self.request("offline_new"),"unavailable","unconfirmed")
+
+        self.assertEqual(self.rows(self.control),self.rows(self.effect))
+        self.assertEqual(self.charges(self.control),self.charges(self.effect))
+        self.assertEqual(len(self.persisted()),3)
+        self.assertEqual(len(self.admissions()),3)
+        committed=[]
+        observations=self.persisted_observations()
+        for tenant,operation,grant,receipt,cost in self.persisted():
+            key=(tenant,operation)
+            co=self.observations(self.control)[key]
+            ac=self.observations(self.effect)[key]
+            self.assertEqual(observations[key],co)
+            self.assertEqual(receipt["payload"]["actuator_observation"],ac)
+            verify_observation(self.authority,grant["payload"],"coordinator",co)
+            verify_observation(self.authority,grant["payload"],"actuator",ac)
+            ack=self.local_acks()[operation]
+            verify_ack(self.authority,grant["payload"],receipt,cost,ack,observation=co)
+            committed.append({"tenant":tenant,"operation":operation,"grant":grant,
+                              "receipt":receipt,"coordinator_observation":co,"ack":ack,"cost":cost})
+        self.assertEqual({(r["tenant"],r["operation"]) for r in committed},
+                         {("tenant","first"),("tenant","second"),("other-tenant","other")})
+        self.assertEqual(len(cases),20)
+        self.assertEqual(sum(c["outcome"]["status"]=="committed" for c in cases),4)
+        output=os.environ.get("PF_INGRESS_REPORT")
+        if output:
+            report={"contract":"pf-disposable-ingress-observation-v1",
+                    "source":os.environ["PF_OBSERVATION_SOURCE"],"run_id":os.environ["PF_OBSERVATION_RUN"],
+                    "run_attempt":os.environ["PF_OBSERVATION_ATTEMPT"],"authority":self.authority,
+                    "cases":cases,"committed":committed,"charges":self.charges(self.effect),
+                    "boundary":"actual local Linux workload ingress and loopback TLS PostgreSQL; not general production red-team"}
+            with Path(output).open("xb") as stream:
+                stream.write(canonical(report)+b"\n")
+            Path(output).chmod(0o644)
+        print("PASS: actual workload ingress, explicit policy denial, unavailable distinction, independent access and remote commitments")
+
+
+if __name__=="__main__":
+    unittest.main()

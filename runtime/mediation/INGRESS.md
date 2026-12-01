@@ -1,0 +1,68 @@
+# Bounded authenticated snapshot ingress — deployment candidate
+
+The existing Rust watcher log polling path is observational and is not a
+pre-effect enforcement boundary. This separate Linux service exposes one
+specific authenticated file-snapshot operation through a Unix-domain socket.
+It invokes the composed coordinator with mandatory registry, static policy,
+independent live monitor and remote ledger evidence. It does not mediate
+arbitrary filesystem, process, network or model effects.
+
+## Wire and outcome contract
+
+One 4-byte big-endian length followed by bounded JSON:
+{contract:"pf-snapshot-ingress-v1",token,request}. The request contains exactly
+tenant, subject, operation, resource and sha256. No path, cost, risk score,
+authority, executable, endpoint or configuration selector is accepted.
+The operator maps Linux peer UIDs to exact tenant/subject identities;
+the coordinator independently validates the bearer token and allowed scope.
+The client verifies the coordinator's kernel UID, response request digest,
+content size and digest.
+
+A committed response has the metadata frame and a raw content frame
+(possibly empty). Invalid requests and denied requests return metadata only.
+A denial is a specific evaluated policy refusal. Live monitor denials are
+signed under a separate refusal domain, bound to the grant, role, configuration
+and fresh challenge. Missing or invalid observations, backend faults, an
+unavailable ledger and ambiguous outcomes are returned as unavailable,
+not counted as successful security denials. No content is returned for
+these outcomes. A failed response does not imply no earlier actuator effect.
+
+## Operator deployment contract
+
+The illustrative systemd unit is not installed or activated by this change.
+Install the exact reviewed runtime source in /opt/pf-snapshot, root-owned and
+not writable by workloads; install Python 3, OpenSSL 3 and the separately
+provisioned ledger/actuator dependencies. Create a dedicated non-root
+pf-snapshot-coordinator account, separate actuator, monitor and ledger
+accounts, and separate workload UIDs. Provision existing stores using the
+exact four-authority identity, with role-private files and trusted ancestry.
+The actuator alone gets source read access. Give workloads no alternate
+mount, credential, executable or raw path granting access to those sources.
+Provision the ledger independently and pin its TLS trust anchor.
+Provision the root-owned ingress configuration at /etc/pf-snapshot/ingress.json
+(mode 0440, group pf-snapshot-coordinator). Use the exact coordinator
+configuration fields from the qualified reference plus ingress_socket
+(/run/pf-snapshot-ingress/request.sock) and peer_principals (list of
+[uid,tenant,subject]). Store and key paths must match the dedicated
+coordinator directory. The service does not create or reset a store.
+Never reuse privileged workload UIDs or give workloads the coordinator key.
+The ingress intentionally does not remove an existing socket. Operator or
+systemd runtime-directory lifecycle must remove a stopped service's socket.
+The unit is a starting deployment specification; systemd installation,
+cluster packaging, UID mapping, workload confinement and service supervision
+must be independently qualified.
+
+The single-threaded service has bounded framing and individual backend
+timeouts; it has no global availability or fairness guarantee. Existing
+historical snapshot recovery remains authorized by verified durable evidence,
+not by current health. This is not a live revocation, rollback-resistance,
+distributed atomicity or production red-team guarantee.
+
+## Native qualification
+
+The dedicated PostgreSQL workflow builds the actual Rust adapter and registry,
+starts separated roles, runs external processes under distinct workload UIDs,
+observes protected source inodes independently, and reads actual PostgreSQL
+and local stores. It retains source/run-bound metadata, all case outcomes
+and signed committed evidence. Unavailable results are separate from denial.
+The original production red-team gate remains intentionally blocking.
