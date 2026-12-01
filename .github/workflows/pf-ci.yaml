@@ -58,6 +58,8 @@ env:
   GO_VERSION: "1.23"
   RUST_VERSION: "1.98.1"
   KIND_VERSION: "v0.20.0"
+  KUBECTL_VERSION: "v1.27.3"
+  KIND_NODE_IMAGE: "kindest/node:v1.27.3@sha256:3966ac761ae0136263ffdb6cfd4db23ef8a83cba8a463690e98317add2c9ba72"
   HELM_VERSION: "v3.13.0"
 
 jobs:
@@ -142,14 +144,52 @@ jobs:
           sudo apt-get install -y curl jq
           docker version
 
-          curl -Lo ./kind https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64
-          chmod +x ./kind && sudo mv ./kind /usr/local/bin/kind
-
-          curl -Lo kubectl "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-          chmod +x kubectl && sudo mv kubectl /usr/local/bin/kubectl
-
-          curl -sSL https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz | tar xz
-          sudo mv linux-amd64/helm /usr/local/bin/helm
+          # Fail on HTTP errors, malformed checksums and byte mismatches before
+          # installing or extracting anything. Publisher checksums are fetched
+          # from the official versioned endpoints, not an independent signature.
+          d="$(mktemp -d "$RUNNER_TEMP/pf-clis.XXXXXX")"
+          trap 'rm -rf "$d"' EXIT
+          cd "$d"
+          fetch() {
+            curl --fail --location --silent --show-error --retry 3 --max-time 120 \
+              --proto '=https' --proto-redir '=https' --output "$2" "$1"
+          }
+          verify_checksum() {
+            python3 - "$1" "$2" <<'PY'
+          import hashlib, hmac, pathlib, re, sys
+          target, checksum = map(pathlib.Path, sys.argv[1:])
+          with checksum.open("rb") as stream:
+              raw = stream.read(1025)
+          match = re.fullmatch(rb"([0-9a-fA-F]{64})(?:[ \t]+\*?" + re.escape(target.name.encode()) + rb")?\r?\n?", raw)
+          if match is None:
+              raise SystemExit("invalid publisher checksum format")
+          with target.open("rb") as stream:
+              observed = hashlib.file_digest(stream, "sha256").hexdigest()
+          if not hmac.compare_digest(observed, match.group(1).decode().lower()):
+              raise SystemExit("publisher checksum mismatch")
+          print(target.name, observed)
+          PY
+          }
+          kind_url="https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          fetch "$kind_url" kind-linux-amd64
+          fetch "$kind_url.sha256sum" kind-linux-amd64.sha256sum
+          verify_checksum kind-linux-amd64 kind-linux-amd64.sha256sum
+          kubectl_url="https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          fetch "$kubectl_url" kubectl
+          fetch "$kubectl_url.sha256" kubectl.sha256
+          verify_checksum kubectl kubectl.sha256
+          helm_archive="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          fetch "https://get.helm.sh/$helm_archive" "$helm_archive"
+          fetch "https://get.helm.sh/$helm_archive.sha256sum" "$helm_archive.sha256sum"
+          verify_checksum "$helm_archive" "$helm_archive.sha256sum"
+          # All three downloads are verified before any installation.
+          tar -xzf "$helm_archive" linux-amd64/helm
+          sudo install -m 0755 kind-linux-amd64 /usr/local/bin/kind
+          sudo install -m 0755 kubectl /usr/local/bin/kubectl
+          sudo install -m 0755 linux-amd64/helm /usr/local/bin/helm
+          kind version
+          kubectl version --client
+          helm version
 
       - name: Install Python dependencies
         run: |
@@ -171,7 +211,7 @@ jobs:
           - role: worker
           - role: worker
           EOF
-          kind create cluster --name "${{ inputs.kind_cluster_name }}" --config kind-config.yaml
+          kind create cluster --name "${{ inputs.kind_cluster_name }}" --config kind-config.yaml --image "$KIND_NODE_IMAGE"
           kubectl wait --for=condition=Ready node --all --timeout=300s
 
       - name: Build runtime images
