@@ -43,8 +43,13 @@ encodings of raw 32-byte Ed25519 *public* keys. Set `RETRIEVAL_JWT_ISSUER`
 to the trusted issuer identifier. Missing or malformed configuration
 prevents the process from starting. The private signing keys must remain
 under issuer control, outside this repository and its build images.
-Overlapping trusted key identifiers support controlled rotation, and
-removing a key revokes tokens signed by it.
+Overlapping distinct trusted keys support controlled rotation, and
+removing a key revokes tokens signed by it. The trust map is bounded to
+16 KiB and 32 keys; decoded duplicate IDs (including JSON escape aliases),
+duplicate public material, weak keys, noncanonical encodings, and IDs with
+whitespace/control characters or more than 128 bytes are rejected.
+The issuer is bounded to 512 bytes and must not contain control characters.
+These are explicit configuration restrictions, not a key-governance proof.
 
 **No compatible deployed issuer, key distribution, or rollback plan has yet
 been established.** This candidate must not be merged or deployed until

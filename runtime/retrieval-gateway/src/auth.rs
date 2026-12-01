@@ -8,7 +8,8 @@
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::{Deserialize, Serialize};
+use serde::{de::{self, MapAccess, Visitor}, Deserialize, Deserializer, Serialize};
+use std::fmt;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,6 +17,38 @@ const AUDIENCE: &str = "pf-retrieval-gateway";
 const MAX_TOKEN_BYTES: usize = 8192;
 const MAX_LIFETIME_SECONDS: u64 = 3600;
 const MAX_FUTURE_IAT_SECONDS: u64 = 30;
+const MAX_TRUSTED_KEYS: usize = 32;
+const MAX_KEY_MAP_BYTES: usize = 16 * 1024;
+const MAX_KEY_ID_BYTES: usize = 128;
+const MAX_ISSUER_BYTES: usize = 512;
+
+// A normal HashMap deserializer overwrites duplicate keys. Detect them at
+// the parser boundary, including escaped spellings of the same JSON key.
+struct UniqueKeyMap(HashMap<String, String>);
+
+impl<'de> Deserialize<'de> for UniqueKeyMap {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueVisitor;
+        impl<'de> Visitor<'de> for UniqueVisitor {
+            type Value = UniqueKeyMap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a bounded object of unique verifier keys")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut keys = HashMap::new();
+                while let Some((kid, encoded)) = map.next_entry::<String, String>()? {
+                    if keys.len() >= MAX_TRUSTED_KEYS || keys.insert(kid, encoded).is_some() {
+                        return Err(de::Error::custom("duplicate or excessive verifier keys"));
+                    }
+                }
+                Ok(UniqueKeyMap(keys))
+            }
+        }
+        deserializer.deserialize_map(UniqueVisitor)
+    }
+}
 
 /// Bound claims from a successfully authenticated token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,20 +91,27 @@ impl TokenVerifier {
             .context("RETRIEVAL_JWT_VERIFY_KEYS_JSON is mandatory")?;
         let issuer = std::env::var("RETRIEVAL_JWT_ISSUER")
             .context("RETRIEVAL_JWT_ISSUER is mandatory")?;
-        let encoded: HashMap<String, String> =
-            serde_json::from_str(&json).context("Invalid verifier key map")?;
-        if encoded.is_empty() {
-            bail!("At least one trusted verifier key is mandatory");
+        Self::from_config(&json, issuer)
+    }
+
+    fn from_config(json: &str, issuer: String) -> Result<Self> {
+        if json.len() > MAX_KEY_MAP_BYTES {
+            bail!("Oversized verifier key map");
         }
+        let UniqueKeyMap(encoded) =
+            serde_json::from_str(json).map_err(|_| anyhow::anyhow!("Invalid verifier key map"))?;
         let mut keys = HashMap::with_capacity(encoded.len());
         for (kid, key_b64) in encoded {
-            if kid.trim().is_empty() {
-                bail!("Verifier key ID must be nonempty");
+            if key_b64.len() != 43 {
+                bail!("Verifier keys must be canonical 32-byte encodings");
             }
             let raw = URL_SAFE_NO_PAD.decode(key_b64.as_bytes())
                 .context("Invalid base64url verifier key")?;
             let bytes: [u8; 32] = raw.try_into()
                 .map_err(|_| anyhow::anyhow!("Verifier keys must be 32 bytes"))?;
+            if URL_SAFE_NO_PAD.encode(bytes) != key_b64 {
+                bail!("Noncanonical verifier key encoding");
+            }
             keys.insert(
                 kid,
                 VerifyingKey::from_bytes(&bytes).context("Invalid Ed25519 public key")?,
@@ -81,8 +121,20 @@ impl TokenVerifier {
     }
 
     pub(crate) fn from_keys(keys: HashMap<String, VerifyingKey>, issuer: String) -> Result<Self> {
-        if keys.is_empty() || issuer.trim().is_empty() {
-            bail!("Trusted keys and nonempty issuer are mandatory");
+        if keys.is_empty() || keys.len() > MAX_TRUSTED_KEYS
+            || issuer.trim().is_empty() || issuer.len() > MAX_ISSUER_BYTES
+            || issuer.chars().any(char::is_control)
+        {
+            bail!("Invalid trusted key set or issuer");
+        }
+        let mut seen = HashSet::new();
+        for (kid, key) in &keys {
+            if kid.is_empty() || kid.len() > MAX_KEY_ID_BYTES
+                || kid.chars().any(|c| c.is_whitespace() || c.is_control())
+                || key.is_weak() || !seen.insert(key.to_bytes())
+            {
+                bail!("Invalid key identity or duplicate public key material");
+            }
         }
         Ok(Self { keys, issuer })
     }
@@ -336,6 +388,36 @@ mod tests {
         assert!(TokenVerifier::from_keys(HashMap::from([(
             "a".into(), key(4).verifying_key(),
         )]), "".into()).is_err());
+    }
+
+    #[test]
+    fn trust_configuration_rejects_ambiguous_or_weak_keys() {
+        let public = URL_SAFE_NO_PAD.encode(key(3).verifying_key().to_bytes());
+        let other = URL_SAFE_NO_PAD.encode(key(4).verifying_key().to_bytes());
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let weak = URL_SAFE_NO_PAD.encode(identity);
+        let valid = format!(r#"{{"old":"{public}","new":"{other}"}}"#);
+        assert!(TokenVerifier::from_config(&valid, "issuer".into()).is_ok());
+        for invalid in [
+            format!(r#"{{"old":"{public}","old":"{other}"}}"#),
+            format!(r#"{{"old":"{public}","\u006fld":"{other}"}}"#),
+            format!(r#"{{"old":"{public}","new":"{public}"}}"#),
+            format!(r#"{{"weak":"{weak}"}}"#),
+            format!(r#"{{" bad":"{public}"}}"#),
+            format!(r#"{{"bad":"{public}="}}"#),
+            format!(r#"{{"{}":"{public}"}}"#, "x".repeat(MAX_KEY_ID_BYTES + 1)),
+            "{}".into(),
+            " ".repeat(MAX_KEY_MAP_BYTES + 1),
+        ] {
+            assert!(TokenVerifier::from_config(&invalid, "issuer".into()).is_err());
+        }
+        let oversized = (0..=MAX_TRUSTED_KEYS)
+            .map(|i| (format!("key-{i}"), URL_SAFE_NO_PAD.encode(key(i as u8).verifying_key().to_bytes())))
+            .collect::<HashMap<_, _>>();
+        assert!(TokenVerifier::from_config(
+            &serde_json::to_string(&oversized).unwrap(), "issuer".into()
+        ).is_err());
     }
 
     #[test]
