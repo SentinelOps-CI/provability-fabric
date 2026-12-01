@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Dalek native resolution experiment
+on:
+  pull_request:
+    branches: [security/main-rust-consolidation-20261129]
+    paths:
+      - scripts/resolve_dalek_candidate.py
+      - .github/workflows/dalek-native-resolution.yml
+permissions:
+  contents: read
+jobs:
+  native-resolution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve exact candidate and retain diagnostics
+        id: resolution
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dalek-evidence"
+          git rev-parse HEAD > "$RUNNER_TEMP/dalek-evidence/source-sha.txt"
+          rustc --version --verbose > "$RUNNER_TEMP/dalek-evidence/rustc.txt"
+          python3 scripts/resolve_dalek_candidate.py > "$RUNNER_TEMP/dalek-evidence/metadata.json" 2> "$RUNNER_TEMP/dalek-evidence/resolver.log"
+      - name: Compile all affected targets (API migration probe)
+        run: |
+          set -euo pipefail
+          cargo check --locked --all-targets --all-features -p pf-dsse -p kms-proxy -p retrieval-gateway -p sidecar-watcher -p tool-broker -p provability-fabric-bench 2>&1 | tee "$RUNNER_TEMP/dalek-evidence/check.log"
+      - name: Test affected native libraries and binaries
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-features -p pf-dsse -p kms-proxy -p retrieval-gateway -p sidecar-watcher -p tool-broker --lib --bins --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/dalek-evidence/tests.log"
+      - name: Audit entire candidate graph
+        if: ${{ !cancelled() && steps.resolution.outcome == 'success' }}
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+          arguments: --all-features
+          rust-version: stable
+      - name: Preserve exact experimental diff and lock
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          git diff --binary > "$RUNNER_TEMP/dalek-evidence/candidate.patch"
+          cp Cargo.lock "$RUNNER_TEMP/dalek-evidence/Cargo.lock"
+          sha256sum Cargo.lock > "$RUNNER_TEMP/dalek-evidence/lock.sha256"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: dalek-native-resolution-evidence
+          path: ${{ runner.temp }}/dalek-evidence/
+          if-no-files-found: error
