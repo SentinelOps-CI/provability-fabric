@@ -47,4 +47,18 @@ jobs:
       - name: Qualify actual snapshot under distinct Linux UIDs
         run: |
           set -euo pipefail
-          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" python3 -m unittest discover -s tests -p test_snapshot_role_isolation.py -v
+          mkdir -p "$RUNNER_TEMP/snapshot-observation"
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_OBSERVATION_REPORT="$RUNNER_TEMP/snapshot-observation/report.json" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" \
+            PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            python3 -m unittest discover -s tests -p test_snapshot_role_isolation.py -v
+          test -s "$RUNNER_TEMP/snapshot-observation/report.json"
+          sha256sum "$RUNNER_TEMP/snapshot-observation/report.json"
+      - name: Preserve independently observed disposable snapshot evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-observation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/snapshot-observation/report.json
+          if-no-files-found: error

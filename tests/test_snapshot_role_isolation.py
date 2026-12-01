@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Disposable Linux root qualification of the actual snapshot trust boundary."""
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import hashlib
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +22,66 @@ from runtime.mediation.signed_protocol import SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, 
 
 COORD, ACT, OUTSIDER = 65530, 65531, 65532
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class FileAccessObserver:
+    """Independent Linux kernel observer of the provisioned source inodes.
+
+    Events may coalesce; this detects observed access, not exact syscall counts.
+    Any lost/invalidated watch or overflow fails the experiment.
+    """
+    ACCESS = 0x00000001
+    OPEN = 0x00000020
+    CLOSE_NOWRITE = 0x00000010
+    INVALID = 0x00000400 | 0x00000800 | 0x00004000 | 0x00008000
+    EVENT = struct.Struct("=iIII")
+
+    def __init__(self, paths):
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.inotify_init1.argtypes = [ctypes.c_int]
+        libc.inotify_init1.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libc.inotify_add_watch.restype = ctypes.c_int
+        self.fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        self.watches = {}
+        try:
+            for resource, path in paths.items():
+                wd = libc.inotify_add_watch(self.fd, os.fsencode(path),
+                    self.ACCESS | self.OPEN | self.CLOSE_NOWRITE | self.INVALID)
+                if wd < 0 or wd in self.watches:
+                    raise OSError(ctypes.get_errno(), "inotify_add_watch or duplicate inode")
+                self.watches[wd] = resource
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def drain(self):
+        observed = {}
+        while True:
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                break
+            if not data:
+                raise ValueError("unexpected observer EOF")
+            offset = 0
+            while offset < len(data):
+                if len(data) - offset < self.EVENT.size:
+                    raise ValueError("truncated inotify event")
+                wd, mask, _, name_len = self.EVENT.unpack_from(data, offset)
+                offset += self.EVENT.size + name_len
+                if offset > len(data) or mask & self.INVALID or wd not in self.watches:
+                    raise ValueError("invalid, lost or overflowed inotify watch")
+                resource = self.watches[wd]
+                observed[resource] = observed.get(resource, 0) | mask
+        return observed
 
 
 class SnapshotIsolationTests(unittest.TestCase):
@@ -234,6 +296,94 @@ class SnapshotIsolationTests(unittest.TestCase):
         self.assertEqual(self.rows(self.effect), [])
         self.assertEqual(self.charges(self.control), [])
         self.assertEqual(self.charges(self.effect), [])
+
+    def test_independent_access_and_commit_observation(self):
+        observer = FileAccessObserver({key: self.files / value for key, value in self.resources.items()})
+        self.addCleanup(observer.close)
+        # Calibrate every inode watch via an independent root read, then drain.
+        for resource, relative in self.resources.items():
+            with (self.files / relative).open("rb") as stream:
+                self.assertEqual(stream.read(1), self.original[:1])
+            masks = observer.drain()
+            self.assertEqual(set(masks), {resource})
+            self.assertEqual(masks[resource] & (observer.OPEN | observer.ACCESS),
+                             observer.OPEN | observer.ACCESS)
+        self.assertEqual(observer.drain(), {})
+        cases = []
+
+        def denied(label, request, direct=False, token=None):
+            before = self.rows(self.effect)
+            charges = self.charges(self.effect)
+            result = self.direct_grant(request) if direct else self.execute(request, token=token)
+            self.assertNotEqual(result.returncode, 0, label)
+            self.assertEqual(result.stdout, b"", label)
+            observed = observer.drain()
+            self.assertEqual(observed, {}, label)
+            self.assertEqual(self.rows(self.effect), before, label)
+            self.assertEqual(self.charges(self.effect), charges, label)
+            cases.append({"case": label, "request": request,
+                          "observed_masks": observed, "actuator_rows_before": len(before),
+                          "actuator_rows_after": len(before), "outcome": "denied"})
+
+        denied("wrong-credential", self.request("wrong-credential"), token="x" * 32)
+        denied("wrong-principal", self.request("wrong-principal", subject="bob"), direct=True)
+        for resource in ("unregistered", "constrained", "wrong-kind", "spam", "drift", "failed-assumption"):
+            denied(resource, self.request(resource, resource=resource), direct=True)
+        for index in range(4):
+            request = self.request(f"observed-{index}")
+            result = self.execute(request)
+            self.assertEqual(result.returncode, 0, result.stderr[:1000])
+            self.assertEqual(result.stdout, self.original)
+            masks = observer.drain()
+            self.assertEqual(set(masks), {"document"})
+            self.assertEqual(masks["document"] & (observer.OPEN | observer.ACCESS),
+                             observer.OPEN | observer.ACCESS)
+            self.assertEqual(len(self.rows(self.effect)), index + 1)
+            cases.append({"case": request["operation"], "request": request,
+                          "observed_masks": masks, "actuator_rows_before": index,
+                          "actuator_rows_after": index + 1, "outcome": "committed"})
+        denied("over-budget", self.request("over-budget"), direct=True)
+        replay = self.request("observed-0")
+        result = self.execute(replay)
+        self.assertEqual(result.returncode, 0, result.stderr[:1000])
+        self.assertEqual(result.stdout, self.original)
+        self.assertEqual(observer.drain(), {})
+        self.assertEqual(len(self.rows(self.effect)), 4)
+        cases.append({"case": "replay", "request": replay, "observed_masks": {},
+                      "actuator_rows_before": 4, "actuator_rows_after": 4, "outcome": "replayed"})
+        self.assertEqual(self.rows(self.control), self.rows(self.effect))
+        self.assertEqual(self.charges(self.control), self.charges(self.effect))
+        self.assertEqual(sum(row[2] for row in self.charges(self.effect)), 8)
+
+        # Read independent committed stores, not a workload-supplied verdict.
+        receipts = []
+        for encoded_grant, content, encoded_receipt in self.rows(self.effect):
+            grant, receipt = decode(encoded_grant), decode(encoded_receipt)
+            self.assertEqual(grant, grant_for(self.authority, grant["request"]))
+            observed = verify(bytes.fromhex(self.authority["receipt_public"]), SNAPSHOT_RECEIPT, receipt)
+            self.assertEqual(observed, {"grant_digest": digest(grant), "sha256": self.sha,
+                                        "size": MAX_CONTENT, "status": "snapshot_committed"})
+            self.assertEqual(hashlib.sha256(content).hexdigest(), observed["sha256"])
+            receipts.append({"grant": grant, "receipt": receipt, "content_sha256": observed["sha256"]})
+        self.assertEqual({r["grant"]["request"]["operation"] for r in receipts},
+                         {f"observed-{i}" for i in range(4)})
+        output = os.environ.get("PF_SNAPSHOT_OBSERVATION_REPORT")
+        if output:
+            report = {
+                "contract": "pf-disposable-snapshot-observation-v1",
+                "source": os.environ["PF_OBSERVATION_SOURCE"],
+                "run_id": os.environ["PF_OBSERVATION_RUN"],
+                "run_attempt": os.environ["PF_OBSERVATION_ATTEMPT"],
+                "authority": self.authority,
+                "cases": cases,
+                "actuator_charges": self.charges(self.effect),
+                "coordinator_charges": self.charges(self.control),
+                "committed_receipts": receipts,
+                "boundary": "Linux inode access masks and local durable SQLite stores; not production runtime or remote ledger",
+            }
+            with Path(output).open("xb") as stream:
+                stream.write(canonical(report) + b"\n")
+            Path(output).chmod(0o644)
 
     def test_distinct_roles_and_full_size_snapshot(self):
         probe = ("import os,sys; assert os.getuid()==int(sys.argv[1]); "
