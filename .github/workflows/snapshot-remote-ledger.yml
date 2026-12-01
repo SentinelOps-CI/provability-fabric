@@ -10,6 +10,7 @@ on:
       - 'runtime/sidecar-watcher/src/effects.rs'
       - 'tests/test_snapshot_remote_ledger.py'
       - 'tests/test_snapshot_ingress.py'
+      - 'tools/ci/verify_snapshot_ingress_evidence.py'
       - 'tests/test_snapshot_live_monitor.py'
       - 'tests/test_snapshot_role_isolation.py'
       - 'tests/fixtures/snapshot_role_client.py'
@@ -48,7 +49,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           sudo apt-get update
-          sudo apt-get install -y libseccomp-dev pkg-config python3-psycopg2
+          sudo apt-get install -y libseccomp-dev pkg-config python3-psycopg2 python3-cryptography
           cargo build --locked -p fileread-adapter --features seccomp
           cargo build --locked -p sidecar-watcher --example snapshot_registry_gate
           git diff --exit-code -- Cargo.lock
@@ -74,10 +75,18 @@ jobs:
             /usr/bin/python3 -m unittest discover -s tests -p test_snapshot_ingress.py -v
           test -s "$RUNNER_TEMP/snapshot-ingress/report.json"
           sha256sum "$RUNNER_TEMP/snapshot-ingress/report.json"
+      - name: Independently verify ingress evidence and mutation sensitivity
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tools/ci/verify_snapshot_ingress_evidence.py \
+            "$RUNNER_TEMP/snapshot-ingress/report.json" \
+            --source "${{ github.event.pull_request.head.sha }}" --run "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" --mutation-controls \
+            | tee "$RUNNER_TEMP/snapshot-ingress/verification.txt"
       - name: Retain actual ingress observations
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: snapshot-ingress-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/snapshot-ingress/report.json
+          path: ${{ runner.temp }}/snapshot-ingress/
           if-no-files-found: error

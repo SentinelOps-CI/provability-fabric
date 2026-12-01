@@ -66,3 +66,20 @@ observes protected source inodes independently, and reads actual PostgreSQL
 and local stores. It retains source/run-bound metadata, all case outcomes
 and signed committed evidence. Unavailable results are separate from denial.
 The original production red-team gate remains intentionally blocking.
+
+## Independent evidence consumer
+
+Live policy refusals also return the monitor's verified signed refusal
+envelope to the authenticated workload. The client trusts the coordinator's
+kernel identity; the independent evidence consumer separately verifies the
+monitor signature. The native workflow invokes a standalone Python
+cryptography-based consumer (no imports from the runtime or fixture), with
+externally supplied source/run/attempt identifiers. It validates the exact
+case plan, operation bindings, observed inode masks, local/remote row
+transitions, charge totals, all retained signatures and historical
+configuration bindings. Mutation controls must reject missing cases, changed
+outcomes, forged signatures, changed observation bindings and conflicting
+acknowledgments. The fixture's own public keys and policy configuration are
+evidence consistency anchors, not an independently provisioned production
+trust root. This is not a proof of complete syscall coverage or an
+authentication of the observation artifact producer.

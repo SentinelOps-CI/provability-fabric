@@ -23,7 +23,7 @@ from .snapshot_ledger_transport import exchange as ledger_exchange
 from .snapshot_monitor import exchange as monitor_exchange
 from .snapshot_monitor_protocol import monitor_binding
 from .snapshot_policy import validate_policy
-from .snapshot_refusal import PolicyRefusal, REASONS
+from .snapshot_refusal import LIVE_REASONS, PolicyRefusal, REASONS
 from .snapshot_socket import check_peer, exchange as actuator_exchange, read_frame, write_frame
 from .signed_socket import PEER
 
@@ -98,7 +98,7 @@ def validate_config(cfg):
     return allowed, tuple(tokens), peers
 
 
-def response(status, request_digest, reason=None, content=None):
+def response(status, request_digest, reason=None, content=None, proof=None):
     result = {"contract": CONTRACT, "status": status, "request_digest": request_digest}
     if status == "committed":
         if type(content) is not bytes:
@@ -106,6 +106,10 @@ def response(status, request_digest, reason=None, content=None):
         result |= {"sha256": hashlib.sha256(content).hexdigest(), "size": len(content)}
     elif reason is not None:
         result["reason"] = reason
+        if proof is not None:
+            if status != "denied" or reason not in LIVE_REASONS or type(proof) is not dict:
+                raise ValueError("unexpected refusal proof")
+            result["monitor_refusal"] = proof
     return result
 
 
@@ -132,7 +136,9 @@ def handle(cfg, allowed, tokens, peers, peer):
                           cfg["ledger_port"],cfg["ledger_ca"],grant,receipt,observation))
         return response("committed",request_digest,content=content),content
     except PolicyRefusal as exc:
-        return response("denied",request_digest,exc.reason),None
+        if exc.reason in LIVE_REASONS and exc.proof is None:
+            return response("unavailable",request_digest,"unconfirmed"),None
+        return response("denied",request_digest,exc.reason,proof=exc.proof),None
     except (OSError, ValueError, TypeError, KeyError, RecursionError, sqlite3.Error, subprocess.SubprocessError):
         # A missing reply, signature failure, crash, unavailable ledger or
         # other ambiguous result is not evidence of an intentional denial.
@@ -184,7 +190,12 @@ def exchange(path, coordinator_uid, data):
             if metadata != response("committed",binding,content=content) or metadata["sha256"] != request["sha256"]:
                 raise ValueError("committed content mismatch")
             return metadata,content
-        if status == "denied" and metadata.get("reason") in REASONS and metadata == response(status,binding,metadata["reason"]):
+        if status == "denied" and metadata.get("reason") in REASONS:
+            reason = metadata["reason"]
+            proof = metadata.get("monitor_refusal")
+            if ((reason in LIVE_REASONS) != (type(proof) is dict)
+                    or metadata != response(status,binding,reason,proof=proof)):
+                raise ValueError("invalid denial response")
             return metadata,None
         if status == "unavailable" and metadata == response(status,binding,"unconfirmed"):
             return metadata,None

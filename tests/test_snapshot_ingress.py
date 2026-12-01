@@ -112,6 +112,10 @@ class IngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, uni
             metadata,content = self.workload(request,**kwargs)
             self.assertEqual(metadata["status"],status,label)
             self.assertEqual(metadata.get("reason"),reason,label)
+            if reason and reason.startswith("live_"):
+                self.assertIsInstance(metadata.get("monitor_refusal"),dict,label)
+            else:
+                self.assertNotIn("monitor_refusal",metadata,label)
             self.assertEqual(metadata["request_digest"],None if status=="invalid" else digest(request),label)
             self.assertEqual(content,self.original if status=="committed" else b"",label)
             masks = observer.drain()
@@ -193,6 +197,7 @@ class IngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, uni
                     "source":os.environ["PF_OBSERVATION_SOURCE"],"run_id":os.environ["PF_OBSERVATION_RUN"],
                     "run_attempt":os.environ["PF_OBSERVATION_ATTEMPT"],"authority":self.authority,
                     "cases":cases,"committed":committed,"charges":self.charges(self.effect),
+                    "allowed":self.allowed,"policy":self.policy,"monitor_config":self.config,
                     "boundary":"actual local Linux workload ingress and loopback TLS PostgreSQL; not general production red-team"}
             with Path(output).open("xb") as stream:
                 stream.write(canonical(report)+b"\n")

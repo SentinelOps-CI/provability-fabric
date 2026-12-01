@@ -71,5 +71,5 @@ def obtain(authority, grant, envelope, role, transport):
         expected = refusal_payload(authority, grant, role, nonce, payload.get("reason"), payload.get("issued_at"))
         if payload != expected or not 0 <= now - payload["issued_at"] <= 5:
             raise ValueError("unrelated or stale monitor refusal")
-        raise PolicyRefusal(payload["reason"])
+        raise PolicyRefusal(payload["reason"], observation)
     return verify_observation(authority, grant, role, observation, nonce=nonce, now=now)

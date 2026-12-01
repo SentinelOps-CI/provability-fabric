@@ -7,8 +7,9 @@ LIVE_REASONS = frozenset({"live_unhealthy", "live_epoch", "live_stale", "live_ra
 
 
 class PolicyRefusal(PermissionError):
-    def __init__(self, reason):
-        if reason not in REASONS:
-            raise ValueError("unknown policy refusal reason")
+    def __init__(self, reason, proof=None):
+        if reason not in REASONS or (proof is not None and reason not in LIVE_REASONS):
+            raise ValueError("invalid policy refusal")
         self.reason = reason
+        self.proof = proof
         super().__init__(reason)
