@@ -3,7 +3,7 @@ name: npm Installation Parity
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
     paths:
       - 'package*.json'
       - 'runtime/ledger/package*.json'
