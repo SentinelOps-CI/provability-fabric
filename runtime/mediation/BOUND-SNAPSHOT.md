@@ -166,3 +166,26 @@ file. After durable acknowledgment, cached disclosure is historical even
 when both services are unavailable. The ledger still does not verify the
 monitor observation itself: this is composition at the coordinator/actuator
 boundary, not a remotely verifiable dynamic-policy proof.
+
+## Remote verification of dynamic evidence
+
+The monitor-enabled deployment identity now includes an explicit
+bound-observations-v1 evidence contract. Fresh stores must be provisioned;
+old monitor identities and receipts are not silently accepted. The actuator
+signs its exact independently authenticated observation inside its receipt.
+The coordinator sends its separately stored signed observation to the ledger
+alongside that receipt and grant. The ledger independently provisions and
+validates the monitor configuration, verifies both monitor signatures, exact
+grant, role, configuration, epoch, rate limit, historical freshness interval,
+challenge distinction and issue order. PostgreSQL retains the full coordinator
+envelope and the full actuator envelope inside the receipt. Conflicting
+evidence for an already committed operation refuses. The signed acknowledgment
+binds the coordinator envelope digest and receipt digest (therefore both
+observations); cached local disclosure verifies that binding. No monitor-free
+reference is forced to supply observations.
+
+Historical validation does not establish current policy health or independent
+truth of the original observation. The remote ledger trusts the monitor's
+signed admitted count and the actuator's signed commitment; it does not
+recompute the monotonic history or establish atomicity with the external
+source. Native qualification pending.

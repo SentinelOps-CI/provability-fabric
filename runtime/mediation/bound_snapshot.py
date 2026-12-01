@@ -78,7 +78,8 @@ def identity(deployment, grant_public, receipt_public, allowed, *,
         if (policy_digest is None or monitor_public in (grant_public, receipt_public, ledger_public)
                 or type(monitor_config_digest) is not str or not SHA256.fullmatch(monitor_config_digest)):
             raise ValueError("invalid independent monitor authority")
-        result |= {"monitor_public": monitor_public.hex(), "monitor_config_digest": monitor_config_digest}
+        result |= {"monitor_public": monitor_public.hex(), "monitor_config_digest": monitor_config_digest,
+                   "monitor_evidence_contract": "bound-observations-v1"}
     return result
 
 
@@ -117,21 +118,28 @@ def grant_for(authority, request):
     return {"authority": digest(authority), "request": validate_request(request)}
 
 
-def receipt_for(grant, content):
+def receipt_for(grant, content, observation=None):
     expected = grant["request"]["sha256"]
     if (type(content) is not bytes or len(content) > MAX_CONTENT
             or not hmac.compare_digest(hashlib.sha256(content).hexdigest(), expected)):
         raise ValueError("snapshot bytes mismatch")
-    return {"grant_digest": digest(grant), "sha256": expected,
-            "size": len(content), "status": "snapshot_committed"}
+    payload = {"grant_digest": digest(grant), "sha256": expected,
+               "size": len(content), "status": "snapshot_committed"}
+    if observation is not None:
+        payload["actuator_observation"] = observation
+    return payload
 
 
 def verify_result(authority, grant, result):
     if type(result) is not tuple or len(result) != 2:
         raise ValueError("invalid snapshot response")
     content, receipt = result
-    expected = receipt_for(grant, content)
-    if verify(bytes.fromhex(authority["receipt_public"]), SNAPSHOT_RECEIPT, receipt) != expected:
+    payload = verify(bytes.fromhex(authority["receipt_public"]), SNAPSHOT_RECEIPT, receipt)
+    observation = None
+    if "monitor_public" in authority:
+        observation = verify_observation(authority, grant, "actuator", payload["actuator_observation"])
+    expected = receipt_for(grant, content, observation)
+    if payload != expected:
         raise ValueError("wrong signed snapshot receipt")
     return content, receipt
 
@@ -236,12 +244,12 @@ def monitor_record(db, authority, grant, envelope, role, key, transport, *, exis
     if existing:
         if row is None:
             raise ValueError("missing historical observation")
-        verify_observation(authority, grant, role, decode(row[0]))
-        return
+        return verify_observation(authority, grant, role, decode(row[0]))
     if row is not None:
         raise ValueError("orphan monitor observation")
     observation = obtain(authority, grant, envelope, role, transport)
     db.execute("INSERT INTO monitor_observations VALUES(?,?,?)", (*key, canonical(observation)))
+    return observation
 
 
 def actuate(path, authority, allowed, receipt_private, resources, binary, root, envelope,
@@ -280,24 +288,27 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
             if row[0] != encoded or row[1] is None:
                 raise ValueError("conflicting snapshot operation")
             charge(db, key, approved, existing=True)
-            monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=True)
-            return verify_result(authority, grant, (row[1], decode(row[2])))
+            observation = monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=True)
+            result = verify_result(authority, grant, (row[1], decode(row[2])))
+            if result[1]["payload"].get("actuator_observation") != observation:
+                raise ValueError("actuator observation disagrees with committed receipt")
+            return result
         charge(db, key, approved, existing=False)
-        monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=False)
+        observation = monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=False)
         content = _read_snapshot(binary, root, resources[request["resource"]], request["sha256"])
-        receipt = sign(receipt_private, SNAPSHOT_RECEIPT, receipt_for(grant, content))
+        receipt = sign(receipt_private, SNAPSHOT_RECEIPT, receipt_for(grant, content, observation))
         verify_result(authority, grant, (content, receipt))
         db.execute("INSERT INTO snapshots VALUES(?,?,?,?,?)", (*key, encoded, content, canonical(receipt)))
         return content, receipt
 
 
-def committed_content(db, authority, grant, row, approved, key):
+def committed_content(db, authority, grant, row, approved, key, observation):
     content, receipt = verify_result(authority, grant, (row[1], decode(row[2])))
     if ledger_key(authority) is not None:
         ack = db.execute("SELECT acknowledgment FROM ledger_acks WHERE tenant=? AND operation=?", key).fetchone()
         if ack is None:
             raise ValueError("missing durable ledger acknowledgment")
-        verify_ack(authority, grant, receipt, approved[0], decode(ack[0]))
+        verify_ack(authority, grant, receipt, approved[0], decode(ack[0]), observation=observation)
     return content
 
 
@@ -330,29 +341,32 @@ def run(path, authority, allowed, principals, grant_private, token, request, tra
         row = db.execute("SELECT grant,content,receipt FROM snapshots WHERE tenant=? AND operation=?", key).fetchone()
         if row is None:
             charge(db, key, approved, existing=False)
-            monitor_record(db, authority, grant, envelope, "coordinator", key, monitor_transport, existing=False)
+            observation = monitor_record(db, authority, grant, envelope, "coordinator", key, monitor_transport, existing=False)
             db.execute("INSERT INTO snapshots VALUES(?,?,?,NULL,NULL)", (*key, encoded))
         else:
             if row[0] != encoded:
                 raise ValueError("conflicting snapshot operation")
             charge(db, key, approved, existing=True)
-            monitor_record(db, authority, grant, envelope, "coordinator", key, monitor_transport, existing=True)
+            observation = monitor_record(db, authority, grant, envelope, "coordinator", key, monitor_transport, existing=True)
             if row[1] is not None:
-                return committed_content(db, authority, grant, row, approved, key)
+                return committed_content(db, authority, grant, row, approved, key, observation)
     result = transport(envelope)
     content, receipt = verify_result(authority, grant, result)
     ack = None
     if ledger_transport is not None:
-        ack = verify_ack(authority, grant, receipt, approved[0],
-                         ledger_transport(envelope, receipt))
+        response = (ledger_transport(envelope, receipt, observation) if observation is not None
+                    else ledger_transport(envelope, receipt))
+        ack = verify_ack(authority, grant, receipt, approved[0], response, observation=observation)
     with transaction(path, authority, "coordinator") as db:
         row = db.execute("SELECT grant,content,receipt FROM snapshots WHERE tenant=? AND operation=?", key).fetchone()
         if row is None or row[0] != encoded:
             raise ValueError("missing or conflicting reservation")
         charge(db, key, approved, existing=True)
-        monitor_record(db, authority, grant, envelope, "coordinator", key, monitor_transport, existing=True)
+        stored_observation = monitor_record(db, authority, grant, envelope, "coordinator", key, monitor_transport, existing=True)
+        if stored_observation != observation:
+            raise ValueError("coordinator observation changed during execution")
         if row[1] is not None:
-            return committed_content(db, authority, grant, row, approved, key)
+            return committed_content(db, authority, grant, row, approved, key, observation)
         if ack is not None:
             db.execute("INSERT INTO ledger_acks VALUES(?,?,?)", (*key, canonical(ack)))
         db.execute("UPDATE snapshots SET content=?,receipt=? WHERE tenant=? AND operation=?",
