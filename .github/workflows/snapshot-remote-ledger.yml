@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Independent snapshot PostgreSQL ledger (reference only)
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'runtime/mediation/**'
+      - 'adapters/**'
+      - 'runtime/sidecar-watcher/examples/snapshot_registry_gate.rs'
+      - 'runtime/sidecar-watcher/src/effects.rs'
+      - 'tests/test_snapshot_remote_ledger.py'
+      - 'tests/test_snapshot_role_isolation.py'
+      - 'tests/fixtures/snapshot_role_client.py'
+      - '.github/workflows/snapshot-remote-ledger.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+permissions:
+  contents: read
+jobs:
+  ledger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: pf_snapshot_owner
+          POSTGRES_PASSWORD: disposable
+          POSTGRES_DB: pf_snapshot_fixture
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U pf_snapshot_owner -d pf_snapshot_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - name: Build actual locked adapter and registry
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          sudo apt-get update
+          sudo apt-get install -y libseccomp-dev pkg-config python3-psycopg2
+          cargo build --locked -p fileread-adapter --features seccomp
+          cargo build --locked -p sidecar-watcher --example snapshot_registry_gate
+          git diff --exit-code -- Cargo.lock
+      - name: Qualify separated network and PostgreSQL authority
+        run: |
+          set -euo pipefail
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
+            PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_snapshot_remote_ledger.py -v

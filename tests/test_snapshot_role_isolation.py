@@ -84,7 +84,13 @@ class FileAccessObserver:
         return observed
 
 
-class SnapshotIsolationTests(unittest.TestCase):
+class SnapshotFixture:
+    def additional_authority(self):
+        return {}
+
+    def additional_coordinator_config(self):
+        return {}
+
     def setUp(self):
         self.assertTrue(sys.platform.startswith("linux") and os.geteuid() == 0,
                         "disposable Linux root fixture required")
@@ -161,7 +167,7 @@ class SnapshotIsolationTests(unittest.TestCase):
                                   public_key(self.receipt), self.allowed,
                                   registry_sha256=hashlib.sha256(self.registry_bytes).hexdigest(),
                                   resource_map_digest=map_digest(self.files, self.resources),
-                                  policy_digest=digest(self.policy))
+                                  policy_digest=digest(self.policy), **self.additional_authority())
         self.control, self.effect = self.cdir / "control.sqlite", self.adir / "effect.sqlite"
         provision(self.control, self.authority, "coordinator")
         provision(self.effect, self.authority, "actuator")
@@ -175,7 +181,7 @@ class SnapshotIsolationTests(unittest.TestCase):
             "store": str(self.control), "actuator_uid": ACT, "grant_private": str(self.grant),
             "principals": [["tenant", "alice", hashlib.sha256(self.token.encode()).hexdigest()],
                            ["other-tenant", "alice", hashlib.sha256(self.other_token.encode()).hexdigest()]]
-        }))
+        } | self.additional_coordinator_config()))
         self.acfg.write_bytes(canonical(common | {
             "store": str(self.effect), "coordinator_uid": COORD, "receipt_private": str(self.receipt),
             "resources": self.resources, "binary": str(binary), "root": str(self.files),
@@ -224,10 +230,10 @@ class SnapshotIsolationTests(unittest.TestCase):
         return dict(tenant="tenant", subject="alice", operation=operation,
                     resource="document", sha256=self.sha) | overrides
 
-    def execute(self, request, *, drop=False, token=None):
+    def execute(self, request, *, drop=False, token=None, **controls):
         return self.as_user(COORD, [str(self.client), str(self.ccfg)], canonical({
             "token": self.token if token is None else token, "request": request, "drop_ack": drop
-        }))
+        } | controls))
 
     def rows(self, path):
         db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
@@ -250,6 +256,7 @@ class SnapshotIsolationTests(unittest.TestCase):
                 "exchange(sys.argv[1],int(sys.argv[2]),decode(sys.stdin.buffer.read()))")
         return self.as_user(COORD, ["-c", code, str(self.sock), str(ACT)], canonical(envelope))
 
+class SnapshotIsolationTests(SnapshotFixture, unittest.TestCase):
     def test_policy_refusals_before_reservation_and_at_actuator(self):
         for resource in ("spam", "drift", "failed-assumption"):
             request = self.request(resource, resource=resource)
