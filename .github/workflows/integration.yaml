@@ -76,33 +76,8 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # Kind/Helm only when admission/helm paths change; compose-smoke is the default signal.
-      - name: Install Kind
-        if: needs.changes.outputs.kind == 'true'
-        run: |
-          set -euo pipefail
-          curl -Lo ./kind "https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64"
-          chmod +x ./kind
-          sudo mv ./kind /usr/local/bin/kind
-          kind version
-
-      - name: Set up Helm
-        if: needs.changes.outputs.kind == 'true'
-        uses: azure/setup-helm@v3
-        with:
-          version: v3.12.0
-
-      - name: Cache Kind images
-        if: needs.changes.outputs.kind == 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.kind
-            /tmp/kind
-          key: ${{ runner.os }}-kind-${{ hashFiles('**/Dockerfile') }}
-          restore-keys: |
-            ${{ runner.os }}-kind-
-
+      # This workflow executes Compose integration/smoke tests only.
+      # The independent admission/Kind qualification remains in its own workflows.
       - name: Run integration tests (compose/F06; no Kind required)
         env:
           PF_SHADOW_MODE: "1"
@@ -129,12 +104,6 @@ jobs:
         run: |
           chmod +x scripts/docker-compose-smoke.sh
           bash scripts/docker-compose-smoke.sh full
-
-      - name: Cleanup Kind cluster
-        if: always() && needs.changes.outputs.kind == 'true'
-        run: |
-          # ci-honesty: justified F06 optional Kind teardown when cluster may not exist
-          kind delete cluster --name provability-fabric-test || true
 
       - name: Prune Docker images
         if: always()
