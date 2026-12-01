@@ -96,3 +96,30 @@ an individual syscall's actor, prove absence of effects outside watched inodes,
 or independently establish production provenance. Fixture root, kernel, roles,
 keys and stable inodes remain trusted. No remote ledger or production red-team
 qualification follows. Native qualification pending.
+
+## Separate network ledger reference
+
+An optional ledger public key binds a third signing authority into the
+deployment and both SQLite identities. Ledger-bound coordinator disclosure
+requires a durable, independently signed acknowledgment of the exact grant,
+actuator receipt envelope and provisioned cost. The coordinator atomically
+stores the verified acknowledgment with its local committed snapshot. On
+recovery it verifies the stored acknowledgment before returning content.
+
+The reference ledger process listens on loopback TLS/TCP, verifies paired
+Ed25519 grant/receipt signatures against operator-provisioned keys, validates
+scope and static policy, and checks its own database identity. It uses a
+restricted PostgreSQL login and parameterized queries, append-only entries,
+per-tenant transaction advisory locking and synchronous_commit=on. It signs
+only after a successful database commit. Exact replay is idempotent; conflicting
+replay refuses. Lost or forged acknowledgments leave coordinator reservations
+pending. The actuator can have committed before the ledger is available.
+
+This is an isolated experimental PostgreSQL ledger service, not the existing
+production ledger API. TLS authenticates the server; paired envelopes
+authenticate evidence, not a unique network client. Metadata only, no
+snapshot bytes are sent. The ledger trusts the actuator receipt as an assertion
+of execution, not an independent observation of the filesystem. Root, roles,
+code, TLS and signing key provisioning, and database administration are
+trusted. No rollback resistance, distributed atomic commit, HA, live
+revocation or production release claim. Native qualification pending.
