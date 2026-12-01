@@ -18,7 +18,7 @@ def main():
         return result
     content = run(Path(cfg["store"]), cfg["authority"], tuple(map(tuple, cfg["allowed"])),
                   tuple((t, s, bytes.fromhex(h)) for t, s, h in cfg["principals"]),
-                  Path(cfg["grant_private"]), data["token"], data["request"], transport)
+                  Path(cfg["grant_private"]), data["token"], data["request"], transport, policy=cfg["policy"])
     sys.stdout.buffer.write(content)
     return 0
 

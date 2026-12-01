@@ -57,3 +57,25 @@ trusted and operator-provisioned. The logical resource map is pinned, not a
 general mount-identity or filesystem confinement proof. No budget/spam/
 assumption integration, remote ledger, rollback resistance, or production
 red-team claim. Native qualification pending.
+
+## Static policy-state and independent accounting extension
+
+The isolated transport also requires an immutable policy digest in its
+deployment authority. Exact operator-provisioned scope facts specify an
+integer cost, spam score in ppm, assumption epoch and assumption validity.
+The client supplies none of these fields. Both roles independently validate
+complete policy coverage, digest, assumption state and spam threshold.
+Each role uses its own SQLite BEGIN IMMEDIATE transaction and charge table:
+coordinator charges pending and committed operations, actuator charges only
+committed snapshots. A failed adapter transaction rolls back its actuator
+charge; an uncertain coordinator reservation is never automatically refunded.
+Identical operation replay does not charge again; conflicts refuse.
+
+This is a static, finite reference policy, not a production classifier,
+live assumption monitor, monetary accounting system or revocation mechanism.
+A trusted operator must independently establish the facts and bind them to
+the authority. Both role stores, keys and code are trusted; rollback of
+either store is outside the model. The existing same-user legacy reference
+is retained separately. Tests target concurrent budget exhaustion, independent
+actuator denial of validly signed out-of-policy/over-budget grants, tenant
+isolation, tampered policy and lost-ack recovery. Native qualification pending.

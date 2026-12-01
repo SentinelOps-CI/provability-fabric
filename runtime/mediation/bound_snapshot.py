@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 
 from .effect_protocol import ID, canonical, decode, digest
+from .snapshot_policy import charge, decision
 from .signed_protocol import (
     SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, binding, public_key, sign, verify,
 )
@@ -41,7 +42,7 @@ def scope(request):
 
 
 def identity(deployment, grant_public, receipt_public, allowed, *,
-             registry_sha256=None, resource_map_digest=None):
+             registry_sha256=None, resource_map_digest=None, policy_digest=None):
     # Exact tuples only; no wildcard or unevaluated policy condition.
     rows = tuple(allowed)
     for row in rows:
@@ -60,6 +61,10 @@ def identity(deployment, grant_public, receipt_public, allowed, *,
             raise ValueError("invalid registry or resource map binding")
         result |= {"registry_sha256": registry_sha256,
                    "resource_map_digest": resource_map_digest}
+    if policy_digest is not None:
+        if type(policy_digest) is not str or not SHA256.fullmatch(policy_digest) or registry_sha256 is None:
+            raise ValueError("invalid snapshot policy binding")
+        result["policy_digest"] = policy_digest
     return result
 
 
@@ -119,6 +124,7 @@ def transaction(path, authority, role):
                          uri=True, timeout=10, isolation_level=None)
     try:
         db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT role, binding FROM identity WHERE id=1").fetchone() != (
                 role, canonical(authority)):
@@ -148,6 +154,12 @@ def provision(path, authority, role):
                 content BLOB, receipt BLOB,
                 PRIMARY KEY(tenant, operation),
                 CHECK((content IS NULL) = (receipt IS NULL)));
+            CREATE TABLE policy_charges(
+                tenant TEXT NOT NULL, operation TEXT NOT NULL,
+                cost INTEGER NOT NULL CHECK(typeof(cost)='integer' AND cost BETWEEN 1 AND 1000000000000),
+                PRIMARY KEY(tenant, operation),
+                FOREIGN KEY(tenant, operation) REFERENCES snapshots(tenant, operation)
+                    DEFERRABLE INITIALLY DEFERRED);
         """)
         db.execute("INSERT INTO identity VALUES(1,?,?)", (role, canonical(authority)))
         db.commit()
@@ -187,7 +199,7 @@ def _read_snapshot(binary, root, relative, sha256):
 
 
 def actuate(path, authority, allowed, receipt_private, resources, binary, root, envelope,
-            *, registry_binary=None, registry_path=None):
+            *, registry_binary=None, registry_path=None, policy=None):
     pinned_registry = authority.get("registry_sha256")
     if pinned_registry is not None:
         if registry_binary is None or registry_path is None:
@@ -199,7 +211,7 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
         actual_map = None
     if identity(authority["deployment"], bytes.fromhex(authority["grant_public"]),
                 public_key(receipt_private), allowed, registry_sha256=pinned_registry,
-                resource_map_digest=actual_map) != authority:
+                resource_map_digest=actual_map, policy_digest=authority.get("policy_digest")) != authority:
         raise ValueError("actuator authority mismatch")
     grant = verify(bytes.fromhex(authority["grant_public"]), SNAPSHOT_GRANT, envelope)
     if type(grant) is not dict or set(grant) != {"authority", "request"}:
@@ -207,6 +219,7 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
     request = validate_request(grant["request"])
     if grant != grant_for(authority, request) or scope(request) not in allowed:
         raise PermissionError("snapshot scope refused")
+    approved = decision(policy, allowed, request, authority.get("policy_digest"))
     if request["resource"] not in resources:
         raise PermissionError("unprovisioned resource")
     if pinned_registry is not None:
@@ -219,7 +232,9 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
         if row is not None:
             if row[0] != encoded or row[1] is None:
                 raise ValueError("conflicting snapshot operation")
+            charge(db, key, approved, existing=True)
             return verify_result(authority, grant, (row[1], decode(row[2])))
+        charge(db, key, approved, existing=False)
         content = _read_snapshot(binary, root, resources[request["resource"]], request["sha256"])
         receipt = sign(receipt_private, SNAPSHOT_RECEIPT, receipt_for(grant, content))
         verify_result(authority, grant, (content, receipt))
@@ -227,13 +242,14 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
         return content, receipt
 
 
-def run(path, authority, allowed, principals, grant_private, token, request, transport):
+def run(path, authority, allowed, principals, grant_private, token, request, transport, *, policy=None):
     """Return bytes only after durable acknowledgment; errors leave reservation pending."""
     request = validate_request(request)
     if (identity(authority["deployment"], public_key(grant_private),
                  bytes.fromhex(authority["receipt_public"]), allowed,
                  registry_sha256=authority.get("registry_sha256"),
-                 resource_map_digest=authority.get("resource_map_digest")) != authority):
+                 resource_map_digest=authority.get("resource_map_digest"),
+                 policy_digest=authority.get("policy_digest")) != authority):
         raise ValueError("coordinator authority mismatch")
     if type(token) is not str or not token.isascii() or not 32 <= len(token) <= 256:
         raise PermissionError("invalid credential")
@@ -242,23 +258,28 @@ def run(path, authority, allowed, principals, grant_private, token, request, tra
                if hmac.compare_digest(expected, token_hash)]
     if matches != [(request["tenant"], request["subject"])] or scope(request) not in allowed:
         raise PermissionError("snapshot scope refused")
+    approved = decision(policy, allowed, request, authority.get("policy_digest"))
     grant = grant_for(authority, request)
     key = request["tenant"], request["operation"]
     encoded = canonical(grant)
     with transaction(path, authority, "coordinator") as db:
         row = db.execute("SELECT grant,content,receipt FROM snapshots WHERE tenant=? AND operation=?", key).fetchone()
         if row is None:
+            charge(db, key, approved, existing=False)
             db.execute("INSERT INTO snapshots VALUES(?,?,?,NULL,NULL)", (*key, encoded))
-        elif row[0] != encoded:
-            raise ValueError("conflicting snapshot operation")
-        elif row[1] is not None:
-            return verify_result(authority, grant, (row[1], decode(row[2])))[0]
+        else:
+            if row[0] != encoded:
+                raise ValueError("conflicting snapshot operation")
+            charge(db, key, approved, existing=True)
+            if row[1] is not None:
+                return verify_result(authority, grant, (row[1], decode(row[2])))[0]
     result = transport(sign(grant_private, SNAPSHOT_GRANT, grant))
     content, receipt = verify_result(authority, grant, result)
     with transaction(path, authority, "coordinator") as db:
         row = db.execute("SELECT grant,content,receipt FROM snapshots WHERE tenant=? AND operation=?", key).fetchone()
         if row is None or row[0] != encoded:
             raise ValueError("missing or conflicting reservation")
+        charge(db, key, approved, existing=True)
         if row[1] is not None:
             return verify_result(authority, grant, (row[1], decode(row[2])))[0]
         db.execute("UPDATE snapshots SET content=?,receipt=? WHERE tenant=? AND operation=?",
