@@ -90,7 +90,7 @@ The composition executes detached statement verification first, then authenticat
 
 ### Redacted retrieval diagnostics
 
-Transport and decoding failures expose only one fixed stage label (`metadata_transport`, `metadata_decode`, `redirect_transport`, `archive_transport`, or `archive_read`). HTTP framing errors, including incomplete reads, fail closed under the same diagnostic contract. Exception text, headers, URLs, body bytes and bearer credentials are not copied into the reported error. No automatic retries or release-approval paths are introduced; a failed attempt remains failed. Stage labels distinguish the failing boundary but do not establish its root cause.
+Transport and decoding failures expose only one fixed stage label (`metadata_transport`, `metadata_decode`, `redirect_transport`, `archive_transport`, or `archive_read`). HTTP framing errors, including incomplete reads, fail closed under the same diagnostic contract. Exception text, headers, URLs, body bytes and bearer credentials are not copied into the reported error. No automatic retries or release-approval paths are introduced; a failed attempt remains failed. Stage labels distinguish the failing boundary but do not establish its root cause. An HTTP failure also exposes its bounded numeric status (or `unknown`); HTTP errors are closed, not retried. This distinguishes missing metadata from access or server errors without exposing headers or URLs.
 
 ### Attempt-level job freshness and diagnostic boundary
 
@@ -102,3 +102,10 @@ execution timing or independent measurement. Run and attempt-job retrieval
 fail closed on HTTP framing, transport and parser failures, with fixed `run`,
 `run_decode`, `jobs` or `jobs_decode` diagnostics and suppressed exception chains.
 No production approval path is introduced.
+
+The PR archive smoke now measures the actual Git checkout against the provider's
+PR merge revision (`github.sha`), requires a clean worktree, and embeds that
+measurement in its synthetic fixture before upload. PR run metadata separately
+binds the source head, which is not the merge revision. This is a local checkout
+measurement in the same trust domain, not an independently authenticated
+production checkout attestation. No source-head/merge-SHA equivalence is assumed.

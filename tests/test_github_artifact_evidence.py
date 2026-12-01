@@ -110,6 +110,33 @@ class ArtifactEvidenceTests(unittest.TestCase):
                 retrieve(POLICY, "fixture-token")
         self.assertEqual(api.open.call_count, 1)
 
+    def test_http_status_is_redacted_and_does_not_retry(self):
+        from unittest.mock import Mock, patch
+        from urllib.error import HTTPError
+        import traceback
+
+        for status in (403, 404, 429, 503):
+            with self.subTest(status=status):
+                api = Mock()
+                body = io.BytesIO(b"secret-response-body")
+                api.open.side_effect = HTTPError(
+                    "https://api.github.com/secret-url", status,
+                    "secret-message", {"X-Private": "secret-header"}, body,
+                )
+                with patch("tools.ci.github_artifact_evidence.build_opener", return_value=api):
+                    try:
+                        retrieve(POLICY, "secret-token")
+                    except EvidenceError as error:
+                        self.assertEqual(str(error), f"artifact retrieval failed: metadata_transport HTTP {status}")
+                        rendered = "".join(traceback.format_exception(error))
+                        for value in ("secret-url", "secret-message", "secret-header",
+                                      "secret-response-body", "secret-token"):
+                            self.assertNotIn(value, rendered)
+                    else:
+                        self.fail("HTTP failure accepted")
+                api.open.assert_called_once()
+                self.assertTrue(body.closed)
+
     def test_redacted_transport_stage_diagnostics(self):
         from http.client import IncompleteRead
         from unittest.mock import Mock, patch

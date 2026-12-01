@@ -148,7 +148,16 @@ def retrieve(policy, token):
             _check(response.status == 200, "unexpected archive status")
             stage = "archive_read"
             return verify_archive(policy, size, response)
-    except (URLError, OSError, HTTPException, UnicodeError, json.JSONDecodeError):
+    except HTTPError as exc:
+        # The numeric status is useful for distinguishing access, missing
+        # metadata and server errors. No header or URL crosses this boundary.
+        code = exc.code
+        exc.close()
+        status = str(code) if type(code) is int and 100 <= code <= 599 else "unknown"
+        raise EvidenceError("artifact retrieval failed: " + stage + " HTTP " + status) from None
+    except EvidenceError:
+        raise
+    except (URLError, OSError, HTTPException, ValueError, RecursionError):
         # Only fixed stage labels are exposed. Never interpolate the exception,
         # headers, response body, URL, or credentials into diagnostic messages.
         raise EvidenceError("artifact retrieval failed: " + stage) from None
