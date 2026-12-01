@@ -16,3 +16,16 @@ separate review and exact-head qualification, including cross-language
 DSSE/COSE, signature negative controls, and production images.
 
 Source: https://rustsec.org/advisories/RUSTSEC-2026-0620
+
+## First native observation
+
+Run 46772371377 resolved the two exact requested registry packages and
+passed advisories, bans, licenses and sources. Compilation rejected seven
+fixture RNG calls (one Criterion benchmark and six sidecar test calls),
+because Dalek 3 uses a different rand_core trait version. This follow-up
+uses the existing rand 0.8 OS RNG to generate 32-byte fixture seeds and
+constructs signing keys through the existing byte-based API. It modifies
+only those seven observed call sites in the disposable checkout, verifies
+their counts, and fails if the inventory changes. No production entropy
+source or cryptographic operation is changed. Fresh native tests and
+full policy qualification are mandatory before lock import.

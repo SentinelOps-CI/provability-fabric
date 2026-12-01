@@ -12,6 +12,38 @@ EXPECTED = {
     "runtime/sidecar-watcher/Cargo.toml",
 }
 
+def migrate_fixture_rng():
+    # Keep the existing OS randomness source. Dalek v3 uses a different
+    # rand_core trait version; importing random seed bytes avoids an
+    # incompatible trait call. Only observed test/benchmark sites change.
+    for name, expected in (
+        ("bench/performance_benchmarks.rs", 1),
+        ("runtime/sidecar-watcher/src/crypto.rs", 6),
+    ):
+        path = pathlib.Path(name)
+        original = path.read_text()
+        if original.count("use rand::rngs::OsRng;") != 1:
+            raise SystemExit(f"unexpected RNG import: {name}")
+        updated = original.replace("use rand::rngs::OsRng;", "use rand::{rngs::OsRng, RngCore};")
+        updated, first = re.subn(
+            r'(?m)^( +)let mut rng = OsRng;\n\1let signing_key = SigningKey::generate\(&mut rng\);',
+            lambda m: m[1] + "let mut seed = [0u8; 32];\n"
+            + m[1] + 'OsRng.try_fill_bytes(&mut seed).expect("fixture OS RNG unavailable");\n'
+            + m[1] + "let signing_key = SigningKey::from_bytes(&seed);",
+            updated,
+        )
+        updated, second = re.subn(
+            r'(?m)^( +)let signing_key = SigningKey::generate\(&mut OsRng\);',
+            lambda m: m[1] + "let mut seed = [0u8; 32];\n"
+            + m[1] + 'OsRng.try_fill_bytes(&mut seed).expect("fixture OS RNG unavailable");\n'
+            + m[1] + "let signing_key = SigningKey::from_bytes(&seed);",
+            updated,
+        )
+        if first + second != expected:
+            raise SystemExit(f"unexpected RNG call inventory: {name}")
+        path.write_text(updated)
+
+
 def main():
     import os
     os.chdir(ROOT)
@@ -33,6 +65,7 @@ def main():
             path.write_text(updated)
     if found != EXPECTED:
         raise SystemExit(f"unexpected direct dependency inventory: {sorted(found)}")
+    migrate_fixture_rng()
     subprocess.run(["cargo", "update", "-p", "ed25519-dalek", "--precise", "3.0.0"], check=True)
     subprocess.run(["cargo", "update", "-p", "curve25519-dalek", "--precise", "5.1.0"], check=True)
     packages = tomllib.loads(pathlib.Path("Cargo.lock").read_text())["package"]
