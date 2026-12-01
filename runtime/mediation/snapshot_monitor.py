@@ -61,6 +61,8 @@ def observe_state(path, config, now):
 
 
 def admit(path, authority, config, request, grant, now_ns):
+    if digest(validate_config(config)) != authority["monitor_config_digest"]:
+        raise ValueError("monitor admission configuration mismatch")
     db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True,
                          timeout=2, isolation_level=None)
     try:

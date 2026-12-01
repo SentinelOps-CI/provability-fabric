@@ -19,8 +19,7 @@ MONITOR = 65534
 ENABLED = os.environ.get("PF_SNAPSHOT_MONITOR_DISPOSABLE") == "1"
 
 
-@unittest.skipUnless(ENABLED, "dedicated disposable Linux monitor fixture required")
-class LiveMonitorTests(SnapshotFixture, unittest.TestCase):
+class LiveMonitorFixture:
     def additional_authority(self):
         self.mdir = self.root / "monitor"
         self.mdir.mkdir(mode=0o700)
@@ -35,7 +34,7 @@ class LiveMonitorTests(SnapshotFixture, unittest.TestCase):
         self.config = {"epoch": "live-epoch-1", "max_age_seconds": 60,
                        "window_seconds": 3600, "limit": 2}
         self.set_state()
-        return {"monitor_public": public_key(self.mkey),
+        return super().additional_authority() | {"monitor_public": public_key(self.mkey),
                 "monitor_config_digest": digest(self.config)}
 
     def set_state(self, **changes):
@@ -65,10 +64,10 @@ class LiveMonitorTests(SnapshotFixture, unittest.TestCase):
         self.monitor = None
         self.addCleanup(self.stop_monitor)
         self.start_monitor()
-        return {"monitor_socket": str(self.msock), "monitor_uid": MONITOR}
+        return super().additional_coordinator_config() | {"monitor_socket": str(self.msock), "monitor_uid": MONITOR}
 
     def additional_actuator_config(self):
-        return {"monitor_socket": str(self.msock), "monitor_uid": MONITOR}
+        return super().additional_actuator_config() | {"monitor_socket": str(self.msock), "monitor_uid": MONITOR}
 
     def start_monitor(self):
         # Only this trusted fixture removes its own stopped server's socket.
@@ -110,6 +109,8 @@ class LiveMonitorTests(SnapshotFixture, unittest.TestCase):
         finally:
             db.close()
 
+@unittest.skipUnless(ENABLED, "dedicated disposable Linux monitor fixture required")
+class LiveMonitorTests(LiveMonitorFixture, SnapshotFixture, unittest.TestCase):
     def test_fresh_state_rate_and_historical_recovery(self):
         code = "import os,sys; assert all(not os.access(p,os.R_OK) and not os.access(p,os.W_OK) for p in sys.argv[1:])"
         for uid in (COORD, ACT, OUTSIDER):
@@ -229,18 +230,22 @@ class LiveMonitorTests(SnapshotFixture, unittest.TestCase):
         # this is not an elapsed-time performance or real-clock measurement.
         path = self.root / "transition.sqlite"
         provision(path,self.authority)
-        cfg = dict(self.config, window_seconds=1)
+        cfg = self.config
         a,b,c = [self.request(f"transition-{i}") for i in range(3)]
+        start = 1_000_000_000
+        expiry = start + cfg["window_seconds"] * 10**9
         def record(request, ns):
             return admit(path,self.authority,cfg,request,grant_for(self.authority,request),ns)
-        self.assertEqual(record(a,1_000_000_000),1)
-        self.assertEqual(record(a,1_100_000_000),1)
-        self.assertEqual(record(b,1_200_000_000),2)
+        self.assertEqual(record(a,start),1)
+        self.assertEqual(record(a,start+1),1)
+        self.assertEqual(record(b,start+2),2)
         with self.assertRaises(PermissionError):
-            record(c,1_300_000_000)
-        self.assertEqual(record(c,2_000_000_000),2)
+            record(c,expiry-1)
+        self.assertEqual(record(c,expiry),2)
         with self.assertRaises(ValueError):
-            record(c,1_999_999_999)
+            record(c,expiry-1)
+        with self.assertRaises(ValueError):
+            admit(path,self.authority,dict(cfg,limit=3),c,grant_for(self.authority,c),expiry+1)
 
 
 if __name__ == "__main__":

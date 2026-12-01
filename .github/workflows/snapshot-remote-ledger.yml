@@ -9,6 +9,7 @@ on:
       - 'runtime/sidecar-watcher/examples/snapshot_registry_gate.rs'
       - 'runtime/sidecar-watcher/src/effects.rs'
       - 'tests/test_snapshot_remote_ledger.py'
+      - 'tests/test_snapshot_live_monitor.py'
       - 'tests/test_snapshot_role_isolation.py'
       - 'tests/fixtures/snapshot_role_client.py'
       - '.github/workflows/snapshot-remote-ledger.yml'

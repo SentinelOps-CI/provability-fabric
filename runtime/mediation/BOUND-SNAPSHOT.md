@@ -154,3 +154,15 @@ monitor approval and the read. No live revocation of historical snapshots,
 rollback protection, remote observation receipt binding, or production
 safety claim. The static policy remains enforced. This extension is
 optional and distinct from the previous reference. Native pending.
+
+The PostgreSQL qualification also exercises a composed four-role fixture.
+It independently observes source access, monitor admission records, both
+local observations/commitments and remote PostgreSQL evidence. An unhealthy
+source prevents new execution; ledger outage after a successful live
+admission and actual read prevents disclosure. Recovery of the already
+committed actuator effect needs its historical monitor evidence and a real
+ledger acknowledgment, but does not create another admission or reread the
+file. After durable acknowledgment, cached disclosure is historical even
+when both services are unavailable. The ledger still does not verify the
+monitor observation itself: this is composition at the coordinator/actuator
+boundary, not a remotely verifiable dynamic-policy proof.
