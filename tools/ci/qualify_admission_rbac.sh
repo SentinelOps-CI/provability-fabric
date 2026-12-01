@@ -29,8 +29,18 @@ kubectl create --dry-run=client -f "$d/rendered.yaml" -n "$ns" -o json > "$d/ren
 python3 - "$d/rendered.json" "$d/account.json" "$account" <<'PY'
 import json, pathlib, sys
 source, out, account = sys.argv[1:]
-value = json.loads(pathlib.Path(source).read_text())
-items = value["items"]
+# kubectl may print a List or multiple consecutive JSON objects.
+raw = pathlib.Path(source).read_text()
+decoder = json.JSONDecoder()
+items = []
+while raw.strip():
+    raw = raw.lstrip()
+    value, end = decoder.raw_decode(raw)
+    raw = raw[end:]
+    if value.get("kind") == "List":
+        items.extend(value["items"])
+    else:
+        items.append(value)
 sa = [item for item in items if item["kind"] == "ServiceAccount"]
 deploy = [item for item in items if item["kind"] == "Deployment"]
 assert len(sa) == len(deploy) == 1
