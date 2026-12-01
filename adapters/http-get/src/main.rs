@@ -58,7 +58,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     
     // Create effect signature
     let effect_signature = HttpGetEffect {
-        url: url.to_string(),
+        url: env::var("PF_HTTP_GET_URL").map_err(|_| "Explicit PF_HTTP_GET_URL required")?,
         method: "GET".to_string(),
         max_redirects: 0, // No redirects for security
         timeout_ms: 30000,
