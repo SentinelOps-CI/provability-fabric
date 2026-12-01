@@ -51,7 +51,9 @@ def exchange(path, actuator_uid, envelope):
 
 
 def serve(path, coordinator_uid, store, authority, allowed, receipt_private,
-          resources, binary, root):
+          resources, binary, root, registry_binary, registry_path):
+    if not authority.get("registry_sha256"):
+        raise ValueError("isolated snapshot requires pinned registry")
     if os.getuid() == coordinator_uid:
         raise ValueError("distinct snapshot roles required")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
@@ -65,7 +67,9 @@ def serve(path, coordinator_uid, store, authority, allowed, receipt_private,
                     check_peer(peer, coordinator_uid)
                     envelope = decode(read_frame(peer, MAX_MESSAGE, time.monotonic() + 5))
                     content, receipt = actuate(store, authority, allowed, receipt_private,
-                                               resources, binary, root, envelope)
+                                               resources, binary, root, envelope,
+                                               registry_binary=registry_binary,
+                                               registry_path=registry_path)
                     write_frame(peer, canonical(receipt), MAX_MESSAGE)
                     write_frame(peer, content, MAX_CONTENT, allow_empty=True)
                 except (OSError, ValueError, TypeError, KeyError, RecursionError,
@@ -81,7 +85,8 @@ def main():
     cfg = decode(Path(sys.argv[1]).read_bytes())
     serve(Path(cfg["socket"]), cfg["coordinator_uid"], Path(cfg["store"]),
           cfg["authority"], tuple(map(tuple, cfg["allowed"])), Path(cfg["receipt_private"]),
-          cfg["resources"], Path(cfg["binary"]), Path(cfg["root"]))
+          cfg["resources"], Path(cfg["binary"]), Path(cfg["root"]),
+          Path(cfg["registry_binary"]), Path(cfg["registry_path"]))
     return 0
 
 

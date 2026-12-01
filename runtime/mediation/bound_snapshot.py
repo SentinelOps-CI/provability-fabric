@@ -21,6 +21,7 @@ from .signed_protocol import (
 )
 
 MAX_CONTENT = 65536
+MAX_REGISTRY = 65536
 FIELDS = {"tenant", "subject", "operation", "resource", "sha256"}
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -39,7 +40,8 @@ def scope(request):
     return tuple(request[k] for k in ("tenant", "subject", "resource", "sha256"))
 
 
-def identity(deployment, grant_public, receipt_public, allowed):
+def identity(deployment, grant_public, receipt_public, allowed, *,
+             registry_sha256=None, resource_map_digest=None):
     # Exact tuples only; no wildcard or unevaluated policy condition.
     rows = tuple(allowed)
     for row in rows:
@@ -49,9 +51,43 @@ def identity(deployment, grant_public, receipt_public, allowed):
                          | {"operation": "validation"})
     if not 1 <= len(rows) <= 128 or len(set(rows)) != len(rows):
         raise ValueError("invalid scope set")
-    return binding(deployment, grant_public, receipt_public) | {
+    result = binding(deployment, grant_public, receipt_public) | {
         "scope_digest": digest(sorted(rows))
     }
+    if registry_sha256 is not None or resource_map_digest is not None:
+        if not all(type(value) is str and SHA256.fullmatch(value)
+                   for value in (registry_sha256, resource_map_digest)):
+            raise ValueError("invalid registry or resource map binding")
+        result |= {"registry_sha256": registry_sha256,
+                   "resource_map_digest": resource_map_digest}
+    return result
+
+
+def map_digest(root, resources):
+    """Bind the exact operator-provisioned lexical resource map."""
+    root = Path(root)
+    if not root.is_absolute() or ".." in root.parts or type(resources) is not dict:
+        raise ValueError("invalid provisioned resource map")
+    for resource, relative in resources.items():
+        if (type(resource) is not str or not ID.fullmatch(resource)
+                or type(relative) is not str or not relative
+                or Path(relative).is_absolute() or ".." in Path(relative).parts
+                or not Path(relative).parts):
+            raise ValueError("invalid provisioned resource map entry")
+    return digest({"root": str(root), "resources": resources})
+
+
+def check_registry(binary, path, expected, resource):
+    """Invoke the existing Rust registry against independently pinned bytes."""
+    with Path(path).open("rb") as stream:
+        raw = stream.read(MAX_REGISTRY + 1)
+    if len(raw) > MAX_REGISTRY or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected):
+        raise PermissionError("snapshot registry digest mismatch")
+    proc = subprocess.run([str(binary), resource], input=raw, env={},
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          timeout=10, check=False)
+    if proc.returncode != 0:
+        raise PermissionError("Rust effect registry refused snapshot")
 
 
 def grant_for(authority, request):
@@ -150,9 +186,20 @@ def _read_snapshot(binary, root, relative, sha256):
     return content
 
 
-def actuate(path, authority, allowed, receipt_private, resources, binary, root, envelope):
+def actuate(path, authority, allowed, receipt_private, resources, binary, root, envelope,
+            *, registry_binary=None, registry_path=None):
+    pinned_registry = authority.get("registry_sha256")
+    if pinned_registry is not None:
+        if registry_binary is None or registry_path is None:
+            raise PermissionError("snapshot registry required")
+        actual_map = map_digest(root, resources)
+    else:
+        if registry_binary is not None or registry_path is not None:
+            raise ValueError("registry configuration requires pinned authority")
+        actual_map = None
     if identity(authority["deployment"], bytes.fromhex(authority["grant_public"]),
-                public_key(receipt_private), allowed) != authority:
+                public_key(receipt_private), allowed, registry_sha256=pinned_registry,
+                resource_map_digest=actual_map) != authority:
         raise ValueError("actuator authority mismatch")
     grant = verify(bytes.fromhex(authority["grant_public"]), SNAPSHOT_GRANT, envelope)
     if type(grant) is not dict or set(grant) != {"authority", "request"}:
@@ -162,6 +209,9 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
         raise PermissionError("snapshot scope refused")
     if request["resource"] not in resources:
         raise PermissionError("unprovisioned resource")
+    if pinned_registry is not None:
+        check_registry(registry_binary, registry_path, pinned_registry,
+                       str(Path(root) / resources[request["resource"]]))
     key = request["tenant"], request["operation"]
     encoded = canonical(grant)
     with transaction(path, authority, "actuator") as db:
@@ -181,7 +231,9 @@ def run(path, authority, allowed, principals, grant_private, token, request, tra
     """Return bytes only after durable acknowledgment; errors leave reservation pending."""
     request = validate_request(request)
     if (identity(authority["deployment"], public_key(grant_private),
-                 bytes.fromhex(authority["receipt_public"]), allowed) != authority):
+                 bytes.fromhex(authority["receipt_public"]), allowed,
+                 registry_sha256=authority.get("registry_sha256"),
+                 resource_map_digest=authority.get("resource_map_digest")) != authority):
         raise ValueError("coordinator authority mismatch")
     if type(token) is not str or not token.isascii() or not 32 <= len(token) <= 256:
         raise PermissionError("invalid credential")

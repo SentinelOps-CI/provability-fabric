@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 
-from runtime.mediation.bound_snapshot import identity, provision, grant_for, MAX_CONTENT
+from runtime.mediation.bound_snapshot import identity, provision, grant_for, map_digest, MAX_CONTENT
 from runtime.mediation.effect_protocol import canonical, decode, MAX_MESSAGE
 from runtime.mediation.signed_protocol import SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, public_key, sign, verify
 
@@ -40,6 +40,9 @@ class SnapshotIsolationTests(unittest.TestCase):
         binary = self.root / "fileread-adapter"
         shutil.copyfile(Path(os.environ["PF_TEST_FILEREAD_BINARY"]).resolve(strict=True), binary)
         binary.chmod(0o555)
+        registry_binary = self.root / "snapshot_registry_gate"
+        shutil.copyfile(Path(os.environ["PF_TEST_REGISTRY_BINARY"]).resolve(strict=True), registry_binary)
+        registry_binary.chmod(0o555)
         self.cdir, self.adir, self.sockdir, self.files = (
             self.root / name for name in ("coordinator", "actuator", "socket", "files"))
         for d in (self.cdir, self.adir, self.sockdir, self.files):
@@ -56,9 +59,32 @@ class SnapshotIsolationTests(unittest.TestCase):
         for key in (self.grant, self.receipt):
             subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key)],
                            check=True, capture_output=True, timeout=10)
-        self.allowed = (("tenant", "alice", "document", self.sha),)
+        self.resources = {"document": "allowed.bin", "unregistered": "unregistered.bin",
+                          "constrained": "constrained.bin", "wrong-kind": "wrong-kind.bin"}
+        for resource, relative in self.resources.items():
+            if resource != "document":
+                path = self.files / relative
+                path.write_bytes(self.original)
+                os.chown(path, 0, ACT)
+                path.chmod(0o440)
+        self.allowed = tuple(("tenant", "alice", resource, self.sha) for resource in self.resources)
+        def entry(resource, kind="FileRead", constrained=False):
+            return {"effect_id": resource, "effect_type": kind,
+                    "resource": str(self.files / self.resources[resource]),
+                    "constraints": {"rate_limit": {"max_operations": 1, "window_ms": 1000,
+                                                   "tolerance_ms": 0} if constrained else None,
+                                    "resource_limits": None, "network_restrictions": None,
+                                    "file_restrictions": None, "process_restrictions": None},
+                    "metadata": {}, "created_at": 0, "expires_at": None}
+        self.registry = self.root / "registry.json"
+        self.registry_bytes = canonical([entry("document"), entry("constrained", constrained=True),
+                                         entry("wrong-kind", kind="FileWrite")])
+        self.registry.write_bytes(self.registry_bytes)
+        self.registry.chmod(0o444)
         self.authority = identity("snapshot-isolation", public_key(self.grant),
-                                  public_key(self.receipt), self.allowed)
+                                  public_key(self.receipt), self.allowed,
+                                  registry_sha256=hashlib.sha256(self.registry_bytes).hexdigest(),
+                                  resource_map_digest=map_digest(self.files, self.resources))
         self.control, self.effect = self.cdir / "control.sqlite", self.adir / "effect.sqlite"
         provision(self.control, self.authority, "coordinator")
         provision(self.effect, self.authority, "actuator")
@@ -72,7 +98,8 @@ class SnapshotIsolationTests(unittest.TestCase):
         }))
         self.acfg.write_bytes(canonical(common | {
             "store": str(self.effect), "coordinator_uid": COORD, "receipt_private": str(self.receipt),
-            "resources": {"document": "allowed.bin"}, "binary": str(binary), "root": str(self.files)
+            "resources": self.resources, "binary": str(binary), "root": str(self.files),
+            "registry_binary": str(registry_binary), "registry_path": str(self.registry)
         }))
         for directory, uid in ((self.cdir, COORD), (self.adir, ACT)):
             for p in directory.iterdir():
@@ -179,6 +206,34 @@ class SnapshotIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[:1000])
         self.assertEqual(result.stdout, self.original)
         self.assertEqual(self.rows(self.control), self.rows(self.effect))
+
+    def test_rust_registry_is_independent_of_signed_scope(self):
+        # All three are validly scoped and point to real files of the right digest.
+        # Only the actual Rust registry excludes them.
+        for resource in ("unregistered", "constrained", "wrong-kind"):
+            result = self.execute(self.request(resource, resource=resource))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+        self.assertEqual(self.rows(self.effect), [])
+        rows = self.rows(self.control)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(row[1:] == (None, None) for row in rows))
+        result = self.execute(self.request())
+        self.assertEqual(result.returncode, 0, result.stderr[:1000])
+        self.assertEqual(result.stdout, self.original)
+        self.assertEqual(len(self.rows(self.effect)), 1)
+
+    def test_registry_bytes_are_bound_before_new_effect(self):
+        self.registry.write_bytes(b"[]")
+        result = self.execute(self.request())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(self.rows(self.effect), [])
+        self.assertIsNone(self.rows(self.control)[0][1])
+        self.registry.write_bytes(self.registry_bytes)
+        result = self.execute(self.request())
+        self.assertEqual(result.returncode, 0, result.stderr[:1000])
+        self.assertEqual(result.stdout, self.original)
 
     def test_oversized_request_frame_refused_then_valid_request(self):
         code = ("import socket,struct,sys; "

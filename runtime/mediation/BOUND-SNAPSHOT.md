@@ -38,3 +38,22 @@ This is a local disposable trust-boundary experiment; root, kernel, operator,
 trusted role code, socket directory and file ancestry are in the trusted base.
 It does not establish general sandboxing, availability, revocation, policy
 budget composition, remote deployment identity, or production mediation.
+
+## Static Rust registry composition
+
+The isolated socket now requires a pinned registry identity and exact lexical
+resource-map digest in the signed authority and durable store identity.
+The actuator verifies the registry bytes and invokes the actual sidecar
+EffectsAllowList implementation with FileRead and the exact mapped absolute
+path before the file adapter or actuator transaction. Unknown resources,
+wrong types, unevaluated constraints and invalid policy bytes refuse. Static
+policy disallows expiring entries, because committed coordinator replay
+returns the previously authorized snapshot; it is not a current-policy
+revocation check. Existing same-user reference remains a separate legacy
+experiment, not the registry-qualified isolated transport.
+
+The gate executable, role configuration, keys, root ancestry and stores are
+trusted and operator-provisioned. The logical resource map is pinned, not a
+general mount-identity or filesystem confinement proof. No budget/spam/
+assumption integration, remote ledger, rollback resistance, or production
+red-team claim. Native qualification pending.
