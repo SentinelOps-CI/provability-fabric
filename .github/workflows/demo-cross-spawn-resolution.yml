@@ -38,7 +38,13 @@ jobs:
           printf '%s  package-lock.json\n' 'ddabcfd0cee87e1ffef1960c3cfc5d21b486b5520693e0b7f5208f414c243489' > "$d/evidence/expected.sha256"
           (cd "$d/evidence" && sha256sum -c expected.sha256)
           # Generate only a disposable candidate; the checked-in graph is unchanged.
-          npm pkg set "overrides.cross-spawn@^7.0.0=7.1.0"
+          node --input-type=module <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          pkg.overrides ??= {};
+          pkg.overrides['cross-spawn@^7.0.0'] = '7.1.0';
+          writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          JS
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
           cp package.json "$d/evidence/package.json"
           cp package-lock.json "$d/evidence/package-lock.json"
