@@ -15,9 +15,10 @@ spec:
         {{- include "admission.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "admission.fullname" . }}
+      automountServiceAccountToken: false
       containers:
         - name: {{ .Chart.Name }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: {{ include "admission.immutableImage" .Values.image.reference | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: https
@@ -30,12 +31,14 @@ spec:
               value: "/etc/certs/tls.crt"
             - name: KEY_FILE
               value: "/etc/certs/tls.key"
+            - name: SIDECAR_IMAGE
+              value: {{ include "admission.immutableImage" .Values.sidecarImage | quote }}
             - name: LEANCHECK_URL
-              value: {{ .Values.leancheck.url | quote }}
+              value: {{ include "admission.httpsEndpoint" .Values.leancheck.url | quote }}
             - name: ENABLE_POLICY
               value: {{ .Values.enablePolicy | default "true" | quote }}
             - name: LEDGER_URL
-              value: {{ .Values.ledger.url | default "http://ledger:4000/graphql" | quote }}
+              value: {{ include "admission.httpsEndpoint" .Values.ledger.url | quote }}
           volumeMounts:
             - name: certs
               mountPath: /etc/certs
@@ -57,4 +60,4 @@ spec:
       volumes:
         - name: certs
           secret:
-            secretName: {{ include "admission.fullname" . }}-certs 
+            secretName: {{ required "externally provisioned TLS Secret required" .Values.tlsSecretName | quote }}

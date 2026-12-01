@@ -2,9 +2,12 @@
 // Copyright 2025 Provability-Fabric Contributors
 
 use anyhow::Result;
-use hyper::{
-    service::{make_service_fn, service_fn},
-    Body, Request, Response, Server,
+use axum::{
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, FromRequest, Request},
+    http::Response,
+    response::IntoResponse,
+    Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -298,15 +301,18 @@ impl Clone for TelemetryService {
 }
 
 async fn handle_request(
-    req: Request<Body>,
+    req: Request,
     service: Arc<TelemetryService>,
-) -> Result<Response<Body>, hyper::Error> {
+) -> Response<Body> {
     let path = req.uri().path();
     let method = req.method();
 
     match (method.as_str(), path) {
         ("POST", "/telemetry/collect") => {
-            let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+            let body_bytes = match Bytes::from_request(req, &()).await {
+                Ok(bytes) => bytes,
+                Err(rejection) => return rejection.into_response(),
+            };
             let telemetry_data: TelemetryData = serde_json::from_slice(&body_bytes)
                 .unwrap_or_else(|_| TelemetryData {
                     time_to_first_cert_samples: Vec::new(),
@@ -324,10 +330,10 @@ async fn handle_request(
                 Ok(response) => {
                     let response_json = serde_json::to_string(&response).unwrap();
                     
-                    Ok(Response::builder()
+                    Response::builder()
                         .header("Content-Type", "application/json")
                         .body(Body::from(response_json))
-                        .unwrap())
+                        .unwrap()
                 }
                 Err(e) => {
                     let response = TelemetryResponse {
@@ -337,11 +343,11 @@ async fn handle_request(
                     };
                     let response_json = serde_json::to_string(&response).unwrap();
                     
-                    Ok(Response::builder()
+                    Response::builder()
                         .status(400)
                         .header("Content-Type", "application/json")
                         .body(Body::from(response_json))
-                        .unwrap())
+                        .unwrap()
                 }
             }
         }
@@ -349,20 +355,20 @@ async fn handle_request(
             let metrics = service.get_aggregated_metrics().await;
             let response_json = serde_json::to_string(&metrics).unwrap();
             
-            Ok(Response::builder()
+            Response::builder()
                 .header("Content-Type", "application/json")
                 .header("Cache-Control", "public, max-age=60") // 1 minute cache
                 .body(Body::from(response_json))
-                .unwrap())
+                .unwrap()
         }
         ("GET", "/metrics") => {
             let mut buffer = String::new();
             encode(&mut buffer, &service.registry).unwrap();
 
-            Ok(Response::builder()
+            Response::builder()
                 .header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                 .body(Body::from(buffer))
-                .unwrap())
+                .unwrap()
         }
         _ => {
             let response = serde_json::json!({
@@ -370,13 +376,25 @@ async fn handle_request(
                 "message": "Endpoint not supported"
             });
             
-            Ok(Response::builder()
+            Response::builder()
                 .status(404)
                 .header("Content-Type", "application/json")
                 .body(Body::from(response.to_string()))
-                .unwrap())
+                .unwrap()
         }
     }
+}
+
+// Retain existing method/path dispatch and bound collected request bodies.
+const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+fn http_router(service: Arc<TelemetryService>) -> Router {
+    Router::new()
+        .fallback(move |req: Request| {
+            let service = service.clone();
+            async move { handle_request(req, service).await }
+        })
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
 }
 
 #[tokio::main]
@@ -390,23 +408,42 @@ async fn main() -> Result<()> {
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 8084));
 
-    let make_svc = make_service_fn(move |_conn| {
-        let service = service.clone();
-        async move {
-            Ok::<_, hyper::Error>(service_fn(move |req| {
-                let service = service.clone();
-                handle_request(req, service)
-            }))
-        }
-    });
-
-    let server = Server::bind(&addr).serve(make_svc);
-
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     info!("Telemetry Service listening on {}", addr);
-
-    if let Err(e) = server.await {
-        error!("Server error: {}", e);
-    }
+    axum::serve(listener, http_router(service)).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod http_transport_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_loopback_dispatch_and_body_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = http_router(Arc::new(TelemetryService::new()));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = Client::builder().no_proxy()
+            .timeout(std::time::Duration::from_secs(5)).build().unwrap();
+        let base = format!("http://{addr}");
+        let unknown = client.get(format!("{base}/unknown")).send().await.unwrap();
+        assert_eq!(unknown.status().as_u16(), 404);
+        assert_eq!(unknown.headers()["content-type"], "application/json");
+        assert_eq!(unknown.json::<serde_json::Value>().await.unwrap()["error"], "Not found");
+        let response = client.get(format!("{base}/metrics")).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.headers()["content-type"], "text/plain; version=0.0.4; charset=utf-8");
+        let metrics = client.get(format!("{base}/telemetry/metrics")).send().await.unwrap();
+        assert_eq!(metrics.status().as_u16(), 200);
+        assert_eq!(metrics.headers()["cache-control"], "public, max-age=60");
+        assert_eq!(metrics.headers()["content-type"], "application/json");
+        let oversized = client.post(format!("{base}/telemetry/collect"))
+            .body(vec![b'x'; MAX_REQUEST_BODY_BYTES + 1]).send().await.unwrap();
+        assert_eq!(oversized.status().as_u16(), 413);
+        server.abort();
+    }
 }

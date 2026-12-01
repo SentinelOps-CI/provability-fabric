@@ -1772,8 +1772,9 @@ func policyListCmd() *cobra.Command {
 }
 
 func certSearchCmd() *cobra.Command {
-	var tenantID, policyHash string
+	var tenantID, policyHash, evidenceURL, credentialFile string
 	var limit int
+	var allowLoopbackHTTP, jsonOut bool
 
 	cmd := &cobra.Command{
 		Use:   "search [--tenant <id>] [--policy <hash>] [--limit <n>]",
@@ -1789,12 +1790,27 @@ func certSearchCmd() *cobra.Command {
 			if policyHash != "" {
 				request["policy_hash"] = policyHash
 			}
-			resp, err := callAPI("POST", "/api/v1/evidence/search", request)
+			var resp map[string]interface{}
+			var err error
+			if evidenceURL != "" || credentialFile != "" || allowLoopbackHTTP {
+				resp, err = callAuthenticatedEvidenceSearch(evidenceURL, credentialFile, allowLoopbackHTTP, request)
+			} else {
+				// Legacy platform gateway only. The new service never falls back
+				// to this path after an authenticated request fails.
+				resp, err = callAPI("POST", "/api/v1/evidence/search", request)
+			}
 			if err != nil {
 				return err
 			}
-			certs := resp["certificates"].([]interface{})
-			total := int(resp["total"].(float64))
+			certs, ok := resp["certificates"].([]interface{})
+			totalValue, countOK := resp["total"].(float64)
+			if !ok || !countOK || totalValue < float64(len(certs)) || totalValue > 9007199254740991 || totalValue != float64(int64(totalValue)) {
+				return fmt.Errorf("invalid evidence search response")
+			}
+			if jsonOut {
+				return json.NewEncoder(os.Stdout).Encode(resp)
+			}
+			total := int64(totalValue)
 			fmt.Printf("🔍 Found %d certificates (showing %d):\n", total, len(certs))
 			for _, cert := range certs {
 				if certMap, ok := cert.(map[string]interface{}); ok {
@@ -1808,6 +1824,10 @@ func certSearchCmd() *cobra.Command {
 	cmd.Flags().StringVar(&tenantID, "tenant", "", "Tenant ID filter")
 	cmd.Flags().StringVar(&policyHash, "policy", "", "Policy hash filter")
 	cmd.Flags().IntVar(&limit, "limit", 10, "Maximum results")
+	cmd.Flags().StringVar(&evidenceURL, "evidence-url", "", "Explicit evidence service origin (HTTPS)")
+	cmd.Flags().StringVar(&credentialFile, "credential-file", "", "Operator-provisioned evidence bearer credential file")
+	cmd.Flags().BoolVar(&allowLoopbackHTTP, "allow-loopback-http", false, "Permit literal loopback HTTP for disposable qualification")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output machine-readable search response")
 	return cmd
 }
 

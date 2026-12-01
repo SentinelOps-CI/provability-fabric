@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check dependency graph availability
         id: dep-graph
@@ -31,7 +33,7 @@ jobs:
             echo "available=true" >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Dependency graph is not enabled for ${GITHUB_REPOSITORY}. Skipping dependency review. Enable it under Settings > Code security and analysis > Dependency graph."
+            echo "::error::Dependency graph could not be read for ${GITHUB_REPOSITORY}. Check repository settings, token permissions and API availability."
           fi
 
       - name: Dependency review
@@ -42,7 +44,8 @@ jobs:
           deny-licenses: GPL-2.0, GPL-3.0, AGPL-3.0
           comment-summary-in-pr: on-failure
 
-      - name: Record skipped dependency review
+      - name: Reject unavailable dependency review
         if: steps.dep-graph.outputs.available != 'true'
         run: |
-          echo "Dependency review skipped because the repository dependency graph is unavailable."
+          echo "::error::Dependency review was not executed; security qualification is incomplete."
+          exit 1

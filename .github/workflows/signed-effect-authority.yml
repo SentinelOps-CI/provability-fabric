@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Signed effect authority (reference only)
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129, security/separate-process-effect-20261130]
+    paths:
+      - 'runtime/mediation/**'
+      - 'tests/test_signed_effect.py'
+      - '.github/workflows/signed-effect-authority.yml'
+permissions:
+  contents: read
+jobs:
+  signed-effect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Qualify Ed25519 roles and observed effects
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          openssl version
+          python3 -m unittest discover -s tests -p 'test_signed_effect.py' -v
