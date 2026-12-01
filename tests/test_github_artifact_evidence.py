@@ -115,6 +115,7 @@ class ArtifactEvidenceTests(unittest.TestCase):
         from urllib.error import HTTPError
         import traceback
 
+        token = "secret-token"
         for status in (403, 404, 429, 503):
             with self.subTest(status=status):
                 api = Mock()
@@ -125,7 +126,7 @@ class ArtifactEvidenceTests(unittest.TestCase):
                 )
                 with patch("tools.ci.github_artifact_evidence.build_opener", return_value=api):
                     try:
-                        retrieve(POLICY, "secret-token")
+                        retrieve(POLICY, token)
                     except EvidenceError as error:
                         self.assertEqual(str(error), f"artifact retrieval failed: metadata_transport HTTP {status}")
                         rendered = "".join(traceback.format_exception(error))
