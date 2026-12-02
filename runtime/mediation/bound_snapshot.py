@@ -17,6 +17,7 @@ import subprocess
 
 from .effect_protocol import ID, canonical, decode, digest
 from .snapshot_policy import charge, decision
+from .kernel_approval import approval_binding, verify_approval
 from .snapshot_refusal import PolicyRefusal
 from .snapshot_ledger_protocol import verify_ack
 from .snapshot_monitor_protocol import monitor_binding, obtain, verify_observation
@@ -46,7 +47,8 @@ def scope(request):
 
 def identity(deployment, grant_public, receipt_public, allowed, *,
              registry_sha256=None, resource_map_digest=None, policy_digest=None,
-             ledger_public=None, monitor_public=None, monitor_config_digest=None):
+             ledger_public=None, monitor_public=None, monitor_config_digest=None,
+             kernel_approval_digest=None):
     # Exact tuples only; no wildcard or unevaluated policy condition.
     rows = tuple(allowed)
     for row in rows:
@@ -81,6 +83,11 @@ def identity(deployment, grant_public, receipt_public, allowed, *,
             raise ValueError("invalid independent monitor authority")
         result |= {"monitor_public": monitor_public.hex(), "monitor_config_digest": monitor_config_digest,
                    "monitor_evidence_contract": "bound-observations-v1"}
+    if kernel_approval_digest is not None:
+        if (type(kernel_approval_digest) is not str or not SHA256.fullmatch(kernel_approval_digest)
+                or ledger_public is None or monitor_public is None):
+            raise ValueError("kernel approval profile requires monitor and ledger authorities")
+        result["kernel_approval_digest"] = kernel_approval_digest
     return result
 
 
@@ -254,7 +261,8 @@ def monitor_record(db, authority, grant, envelope, role, key, transport, *, exis
 
 
 def actuate(path, authority, allowed, receipt_private, resources, binary, root, envelope,
-            *, registry_binary=None, registry_path=None, policy=None, monitor_transport=None):
+            *, registry_binary=None, registry_path=None, policy=None, monitor_transport=None,
+            kernel_approval=None):
     pinned_registry = authority.get("registry_sha256")
     if pinned_registry is not None:
         if registry_binary is None or registry_path is None:
@@ -267,7 +275,7 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
     if identity(authority["deployment"], bytes.fromhex(authority["grant_public"]),
                 public_key(receipt_private), allowed, registry_sha256=pinned_registry,
                 resource_map_digest=actual_map, policy_digest=authority.get("policy_digest"),
-                ledger_public=ledger_key(authority), **monitor_binding(authority)) != authority:
+                ledger_public=ledger_key(authority), **monitor_binding(authority), **approval_binding(authority)) != authority:
         raise ValueError("actuator authority mismatch")
     grant = verify(bytes.fromhex(authority["grant_public"]), SNAPSHOT_GRANT, envelope)
     if type(grant) is not dict or set(grant) != {"authority", "request"}:
@@ -276,6 +284,7 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
     if grant != grant_for(authority, request) or scope(request) not in allowed:
         raise PermissionError("snapshot scope refused")
     approved = decision(policy, allowed, request, authority.get("policy_digest"))
+    verify_approval(authority, kernel_approval, request, approved[0] if approved else None, fresh=False)
     if request["resource"] not in resources:
         raise PermissionError("unprovisioned resource")
     if pinned_registry is not None:
@@ -298,6 +307,7 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
             if result[1]["payload"].get("actuator_observation") != observation:
                 raise ValueError("actuator observation disagrees with committed receipt")
             return result
+        verify_approval(authority, kernel_approval, request, approved[0] if approved else None, fresh=True)
         charge(db, key, approved, existing=False)
         observation = monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=False)
         db.execute("INSERT INTO snapshots VALUES(?,?,?,NULL,NULL)", (*key, encoded))
@@ -306,6 +316,7 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
     # first actual adapter invocation. The owning call alone may advance it.
     # Failures or process termination leave the row pending; no recovery call
     # repeats the read, refunds the charge or reconstructs unobserved success.
+    verify_approval(authority, kernel_approval, request, approved[0] if approved else None, fresh=True)
     content = _read_snapshot(binary, root, resources[request["resource"]], request["sha256"])
     receipt = sign(receipt_private, SNAPSHOT_RECEIPT, receipt_for(grant, content, observation))
     verify_result(authority, grant, (content, receipt))
@@ -343,7 +354,7 @@ def run(path, authority, allowed, principals, grant_private, token, request, tra
                  registry_sha256=authority.get("registry_sha256"),
                  resource_map_digest=authority.get("resource_map_digest"),
                  policy_digest=authority.get("policy_digest"),
-                 ledger_public=ledger_key(authority), **monitor_binding(authority)) != authority):
+                 ledger_public=ledger_key(authority), **monitor_binding(authority), **approval_binding(authority)) != authority):
         raise ValueError("coordinator authority mismatch")
     if (ledger_key(authority) is None) != (ledger_transport is None):
         raise ValueError("ledger transport must match pinned authority")

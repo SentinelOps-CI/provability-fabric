@@ -130,3 +130,26 @@ once, independently authenticated reconciliation, or a guarantee that an
 operation under a different ID cannot reread the same resource. The coordinator
 can still forward retries to the actuator; the actuator refuses pending rows.
 No production deployment or original prompt-corpus qualification.
+
+### Separate signed kernel-approval profile
+
+A separately provisioned deployment can bind the exact public kernel key,
+raw plan and signed approval envelope by kernel_approval_digest in its
+common authority. This profile requires the independent monitor and ledger.
+The actuator checks the pinned digest, verifies the raw domain-separated
+Ed25519 signature, exact plan/principal/policy/operation/content, one approved
+snapshot step and independently evaluated cost. It checks expiry before
+reservation and again immediately before invoking the actual adapter. A
+committed result may still be recovered historically; no new source read
+is authorized by expired evidence. All common stores and cryptographic
+grants/receipts bind the profile digest. The old reference profile remains
+separate: an old authority cannot open a protected store, and omission of
+approval config fails closed for protected deployments. No arbitrary request
+sets the profile. Native tests use a disposable independently signed fixture
+matching the proposed Go wire contract, actual workload/actuator sockets,
+protected inode observation and verified PostgreSQL-backed commitment.
+This is a restricted exact-plan composition candidate, not a deployed
+Rust broker-to-Go issuer network path. The actual Go-to-Rust producer
+qualification remains separate and must pass before using that issuer;
+fixture signing is not a substitute. No arbitrary effect authority, trusted
+clock guarantee, rollback protection or production credential provisioning.

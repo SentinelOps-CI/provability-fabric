@@ -21,6 +21,7 @@ from .effect_protocol import ID, MAX_MESSAGE, canonical, decode, digest
 from .signed_protocol import public_key
 from .snapshot_ledger_transport import exchange as ledger_exchange
 from .snapshot_monitor import exchange as monitor_exchange
+from .kernel_approval import approval_binding
 from .snapshot_monitor_protocol import monitor_binding
 from .snapshot_policy import decision, validate_policy
 from .snapshot_ledger_protocol import verify_ack
@@ -66,7 +67,7 @@ def validate_config(cfg):
                         bytes.fromhex(authority["receipt_public"]),allowed,
                         registry_sha256=authority["registry_sha256"],resource_map_digest=authority["resource_map_digest"],
                         policy_digest=authority["policy_digest"],ledger_public=ledger_key(authority),
-                        **monitor_binding(authority)) != authority):
+                        **monitor_binding(authority), **approval_binding(authority)) != authority):
         raise ValueError("all four bound authorities required")
     validate_policy(cfg["policy"],allowed)
     if digest(cfg["policy"]) != authority["policy_digest"]:

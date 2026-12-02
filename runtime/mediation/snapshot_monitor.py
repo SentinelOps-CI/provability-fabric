@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 
+from .kernel_approval import approval_binding
 from .bound_snapshot import grant_for, identity, ledger_key, scope, validate_request
 from .effect_protocol import canonical, decode, digest, MAX_MESSAGE
 from .signed_protocol import SNAPSHOT_GRANT, SNAPSHOT_OBSERVATION, SNAPSHOT_MONITOR_REFUSAL, public_key, sign, verify
@@ -125,7 +126,8 @@ def serve(cfg):
                         registry_sha256=authority["registry_sha256"],
                         resource_map_digest=authority["resource_map_digest"],
                         policy_digest=authority["policy_digest"], ledger_public=ledger_key(authority),
-                        monitor_public=public_key(private), monitor_config_digest=digest(config)) != authority):
+                        monitor_public=public_key(private), monitor_config_digest=digest(config),
+                        **approval_binding(authority)) != authority):
         raise ValueError("monitor authority mismatch")
     validate_policy(cfg["policy"], allowed)
     if digest(cfg["policy"]) != authority["policy_digest"]:

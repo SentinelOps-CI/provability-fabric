@@ -2,7 +2,7 @@
 name: Independent snapshot PostgreSQL ledger (reference only)
 on:
   pull_request:
-    branches: [main, security/combined-rust-ledger-qualification-20261129, security/authenticated-snapshot-ingress-20261201]
+    branches: [main, security/combined-rust-ledger-qualification-20261129, security/authenticated-snapshot-ingress-20261201, security/snapshot-durable-pre-effect-20261202]
     paths:
       - 'runtime/mediation/**'
       - 'adapters/**'
@@ -11,6 +11,7 @@ on:
       - 'tests/test_snapshot_remote_ledger.py'
       - 'tests/test_snapshot_ingress.py'
       - 'tests/test_bound_snapshot.py'
+      - 'tests/test_signed_snapshot_ingress.py'
       - 'tools/ci/verify_snapshot_ingress_evidence.py'
       - 'tests/test_snapshot_live_monitor.py'
       - 'tests/test_snapshot_role_isolation.py'
@@ -86,6 +87,16 @@ jobs:
             /usr/bin/python3 -m unittest discover -s tests -p test_snapshot_ingress.py -v
           test -s "$RUNNER_TEMP/snapshot-ingress/report.json"
           sha256sum "$RUNNER_TEMP/snapshot-ingress/report.json"
+      - name: Qualify separate signed approval profile through real ingress and ledger
+        run: |
+          set -euo pipefail
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
+            PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
+            | tee "$RUNNER_TEMP/snapshot-ingress/signed-profile.txt"
+          grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/signed-profile.txt"
       - name: Independently verify ingress evidence and mutation sensitivity
         run: |
           set -euo pipefail

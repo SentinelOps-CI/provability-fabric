@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Separate signed-profile native qualification using actual transport and read."""
+import base64
+import copy
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import time
+import unittest
+
+from test_snapshot_ingress import IngressTests, WORKLOAD, OTHER
+from test_snapshot_role_isolation import SnapshotFixture, FileAccessObserver
+from test_snapshot_live_monitor import LiveMonitorFixture
+from test_snapshot_remote_ledger import RemoteLedgerFixture, ENABLED
+from runtime.mediation.effect_protocol import canonical, digest
+from runtime.mediation.kernel_approval import DOMAIN, verify_approval
+from runtime.mediation.signed_protocol import public_key, openssl
+
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+@unittest.skipUnless(ENABLED, "dedicated disposable PostgreSQL qualification required")
+class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, unittest.TestCase):
+    start_ingress=IngressTests.start_ingress
+    stop_ingress=IngressTests.stop_ingress
+    workload=IngressTests.workload
+
+    def additional_authority(self):
+        result=super().additional_authority()
+        # The fixture signer is distinct from every runtime role. Only its
+        # public bytes and signed payload reach the actuator configuration.
+        key=self.root/"kernel-fixture.pem"
+        subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(key)],check=True,capture_output=True,timeout=10)
+        policy=digest(self.policy)
+        args={"operation":"signed-op","resource":"document","sha256":self.sha}
+        plan={"plan_id":"signed-plan","tenant":"tenant","subject":{"id":"alice","caps":["snapshot"]},
+              "input_channels":{"system":{"hash":"a"*64,"policy_hash":policy},
+                                "user":{"content_hash":"b"*64,"quoted":True}},
+              "system_prompt_hash":"a"*64,"steps":[{"tool":"snapshot","args":args,
+                  "caps_required":["snapshot"],"labels_in":None,"labels_out":None}],
+              "constraints":{"budget":2,"pii":False,"dp_epsilon":0},"allowed_operations":["snapshot"]}
+        raw=canonical(plan)
+        now=int(time.time())
+        claims={"contract":"pf-kernel-approval-v1","deployment":"snapshot-isolation","policy_sha256":policy,
+                "tenant":"tenant","subject":"alice","plan_id":"signed-plan","plan_sha256":hashlib.sha256(raw).hexdigest(),
+                "issued_at":now,"expires_at":now+240,"decision":{"approved_steps":[
+                    {"step_index":0,"tool":"snapshot","args":args}],"reason":"disposable fixture approval",
+                    "valid":True,"errors":None,"warnings":None}}
+        payload=canonical(claims)
+        msg=self.root/"kernel-fixture-message"
+        msg.write_bytes(DOMAIN+payload)
+        sig=openssl(["pkeyutl","-sign","-rawin","-inkey",str(key),"-in",str(msg)])
+        self.approval={"public":public_key(key)[-32:].hex(),"plan":b64(raw),
+                       "envelope":{"payload":b64(payload),"signature":sig.hex()}}
+        key.unlink()
+        msg.unlink()
+        return result|{"kernel_approval_digest":digest(self.approval)}
+
+    def additional_actuator_config(self):
+        return super().additional_actuator_config()|{"kernel_approval":self.approval}
+
+    def test_signed_profile_full_transport_and_no_bypass(self):
+        from test_snapshot_role_isolation import COORD
+        self.ingress_dir=self.root/"ingress"
+        self.ingress_dir.mkdir(mode=0o755)
+        os.chown(self.ingress_dir,COORD,COORD)
+        self.ingress_path=self.ingress_dir/"request.sock"
+        self.ingress_cfg=self.root/"ingress.json"
+        self.ingress=None
+        self.addCleanup(self.stop_ingress)
+        self.start_ingress()
+        request=self.request("signed-op")
+        observer=FileAccessObserver({"document":self.document})
+        self.addCleanup(observer.close)
+        # Prove missing or changed configuration fails the independently pinned digest.
+        for changed in (None, self.approval|{"public":"0"*64}):
+            with self.assertRaises(ValueError):
+                verify_approval(self.authority,changed,request,2,fresh=True)
+        wrong=copy.deepcopy(self.approval)
+        wrong["envelope"]["signature"]="0"*128
+        with self.assertRaises(ValueError):
+            verify_approval(self.authority|{"kernel_approval_digest":digest(wrong)},wrong,request,2,fresh=True)
+        with self.assertRaises(ValueError):
+            verify_approval(self.authority,self.approval,request,3,fresh=True)
+        # An otherwise valid coordinator signature and UID cannot authorize a
+        # different operation; check actual inode observations and durable rows.
+        result=self.direct_grant(self.request("not-signed"))
+        self.assertNotEqual(result.returncode,0)
+        self.assertEqual(observer.drain(),{})
+        self.assertEqual(self.rows(self.effect),[])
+        bad,content=self.workload(request,uid=OTHER)
+        self.assertEqual(bad["outcome"]["status"],"denied")
+        self.assertEqual(content,b"")
+        self.assertEqual(observer.drain(),{})
+        good,content=self.workload(request,uid=WORKLOAD)
+        self.assertEqual(good["outcome"]["status"],"committed")
+        self.assertEqual(content,self.original)
+        self.assertEqual(set(observer.drain()),{"document"})
+        self.assertEqual(len(self.rows(self.effect)),1)
+        self.assertEqual(self.rows(self.control),self.rows(self.effect))
+        again,content=self.workload(request,uid=WORKLOAD)
+        self.assertEqual(again["outcome"]["status"],"committed")
+        self.assertEqual(content,self.original)
+        self.assertEqual(again["outcome"]["commitment"],good["outcome"]["commitment"])
+        self.assertEqual(observer.drain(),{})
+        self.assertEqual(len(self.rows(self.effect)),1)
+        print("PASS: independent signed profile, actual workload transport, grant bypass refusal, verified commitment and historical replay")
