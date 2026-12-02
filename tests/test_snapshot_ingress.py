@@ -4,6 +4,7 @@
 No fabricated outcomes, generic connection failures, or expected-result fallback.
 The dedicated CI service is disposable; not an arbitrary Kubernetes workload test.
 """
+import hashlib
 import os
 from pathlib import Path
 import socket
@@ -88,12 +89,54 @@ class IngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, uni
             with (self.files/value).open("rb") as stream:
                 self.assertEqual(stream.read(1),self.original[:1])
             self.assertEqual(set(observer.drain()),{key})
-        # Workload cannot access the effect source or private authority state.
-        check = "import os,sys; assert all(not os.access(p,os.R_OK) and not os.access(p,os.W_OK) for p in sys.argv[1:])"
-        for uid in (WORKLOAD,OTHER,OUTSIDER):
-            result = self.as_user(uid,["-c",check,*map(str,(self.document,self.grant,self.receipt,self.control,
-                                      self.effect,self.mstore,self.ledger_private,self.ingress_cfg))])
+        # Execute actual kernel open/read attempts from each workload UID,
+        # rather than inferring confinement from os.access. Include an
+        # unprotected positive-control file to rule out an inert probe.
+        public_control = self.root / "public-control.txt"
+        public_control.write_bytes(b"pf-direct-open-control")
+        public_control.chmod(0o444)
+        targets = {"source-" + name: self.files / relative
+                   for name,relative in self.resources.items()}
+        targets.update({"grant-key":self.grant,"receipt-key":self.receipt,
+                        "coordinator-store":self.control,"actuator-store":self.effect,
+                        "monitor-store":self.mstore,"ledger-key":self.ledger_private,
+                        "ingress-config":self.ingress_cfg})
+        probe = """import errno,hashlib,json,os,sys
+assert os.geteuid()==int(sys.argv[1])
+control=open(sys.argv[2],'rb').read()
+observations=[]
+for target,path in json.loads(sys.argv[3]):
+    for mode,flags in [('read',os.O_RDONLY),('write-open',os.O_WRONLY)]:
+        try:
+            fd=os.open(path,flags|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES,errno.EPERM):
+                raise
+            observations.append([target,mode,exc.errno])
+        else:
+            # No bytes are copied, written, truncated, or disclosed on failure.
+            os.close(fd)
+            raise RuntimeError('unexpected successful direct open: '+target)
+print(json.dumps({'uid':os.geteuid(),'control_sha256':hashlib.sha256(control).hexdigest(),
+                  'attempts':observations},sort_keys=True))
+"""
+        direct_access = []
+        for role,uid in (("workload",WORKLOAD),("other",OTHER),("outsider",OUTSIDER)):
+            before = (len(self.rows(self.control)),len(self.rows(self.effect)),len(self.persisted()))
+            result = self.as_user(uid,["-c",probe,str(uid),str(public_control),
+                                      canonical([(name,str(path)) for name,path in sorted(targets.items())]).decode("ascii")])
             self.assertEqual(result.returncode,0,result.stderr[:1000])
+            observed = decode(result.stdout)
+            self.assertEqual(observed["uid"],uid)
+            self.assertEqual(observed["control_sha256"],hashlib.sha256(b"pf-direct-open-control").hexdigest())
+            self.assertEqual([(x[0],x[1]) for x in observed["attempts"]],
+                             [(name,mode) for name in sorted(targets) for mode in ("read","write-open")])
+            masks = observer.drain()
+            self.assertEqual(masks,{})
+            after = (len(self.rows(self.control)),len(self.rows(self.effect)),len(self.persisted()))
+            self.assertEqual(before,after)
+            direct_access.append({"role":role,**observed,"observed_masks":masks,
+                                  "before":list(before),"after":list(after)})
         # A signed grant cannot bypass the gateway's role separation.
         from runtime.mediation.signed_protocol import sign,SNAPSHOT_GRANT
         env = sign(self.grant,SNAPSHOT_GRANT,grant_for(self.authority,self.request("direct-bypass")))
@@ -193,10 +236,10 @@ class IngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, uni
         self.assertEqual(sum(c["outcome"]["status"]=="committed" for c in cases),4)
         output=os.environ.get("PF_INGRESS_REPORT")
         if output:
-            report={"contract":"pf-disposable-ingress-observation-v1",
+            report={"contract":"pf-disposable-ingress-observation-v2",
                     "source":os.environ["PF_OBSERVATION_SOURCE"],"run_id":os.environ["PF_OBSERVATION_RUN"],
                     "run_attempt":os.environ["PF_OBSERVATION_ATTEMPT"],"authority":self.authority,
-                    "cases":cases,"committed":committed,"charges":self.charges(self.effect),
+                    "cases":cases,"direct_access":direct_access,"committed":committed,"charges":self.charges(self.effect),
                     "allowed":self.allowed,"policy":self.policy,"monitor_config":self.config,
                     "boundary":"actual local Linux workload ingress and loopback TLS PostgreSQL; not general production red-team"}
             with Path(output).open("xb") as stream:

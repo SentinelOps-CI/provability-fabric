@@ -83,3 +83,7 @@ acknowledgments. The fixture's own public keys and policy configuration are
 evidence consistency anchors, not an independently provisioned production
 trust root. This is not a proof of complete syscall coverage or an
 authentication of the observation artifact producer.
+
+### Kernel direct-open negative controls
+
+The v2 disposable observation contract replaces inferred os.access checks with actual read-only and write-only open attempts by three distinct unprivileged roles against all seven protected source files and seven private authority objects. Each subprocess proves execution with an actual public-file read and checks its effective UID. Only EACCES or EPERM counts as a denial; missing paths, other errors, or any successful open fail the experiment. An independent inode observer and actual coordinator/actuator/PostgreSQL row counts must remain unchanged. No write, truncation, or disclosure is attempted if a negative control unexpectedly opens a file. The independent evidence consumer requires the exact 84 attempted open outcomes and rejects missing attempts, unexpected success, missing positive control or observed effects. The local runner is still trusted, and neither this bounded Linux reference nor its kernel access checks establish general production workload confinement or execute the original prompt corpus.

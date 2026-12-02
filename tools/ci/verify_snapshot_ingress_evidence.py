@@ -17,7 +17,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-CONTRACT = "pf-disposable-ingress-observation-v1"
+CONTRACT = "pf-disposable-ingress-observation-v2"
 WIRE = "pf-snapshot-ingress-v1"
 PREFIX = b"pf-reference-snapshot-"
 # (case, status, reason, resource observed, coordinator/actuator/ledger deltas)
@@ -120,8 +120,31 @@ def observation(key,authority,grant,role,env,config,nonces):
 
 def verify_report(report,source,run,attempt):
     require(exact(report,{"contract","source","run_id","run_attempt","authority","cases","committed",
-                          "charges","allowed","policy","monitor_config","boundary"}),"unexpected report fields")
+                          "charges","allowed","policy","monitor_config","boundary","direct_access"}),"unexpected report fields")
     require(report["contract"]==CONTRACT and (report["source"],report["run_id"],report["run_attempt"])==(source,run,attempt),"source/run identity mismatch")
+    # Exact independent inventory of real direct-open negative controls.
+    targets = sorted(["source-"+name for name in
+                      ("document","unregistered","constrained","wrong-kind","spam","drift","failed-assumption")]
+                     + ["grant-key","receipt-key","coordinator-store","actuator-store",
+                        "monitor-store","ledger-key","ingress-config"])
+    expected_attempts = [(name,mode) for name in targets for mode in ("read","write-open")]
+    direct = report["direct_access"]
+    require(type(direct) is list and len(direct)==3,"incomplete direct-open population")
+    for row,(role,uid) in zip(direct,(("workload",65529),("other",65528),("outsider",65532))):
+        require(exact(row,{"role","uid","control_sha256","attempts","observed_masks","before","after"}),
+                "unexpected direct-open fields")
+        require(row["role"]==role and type(row["uid"]) is int and row["uid"]==uid
+                and row["control_sha256"]==hashlib.sha256(b"pf-direct-open-control").hexdigest(),
+                "direct-open probe identity or positive control mismatch")
+        attempts=row["attempts"]
+        require(type(attempts) is list and len(attempts)==len(expected_attempts),
+                "missing direct-open attempts")
+        for item,(name,mode) in zip(attempts,expected_attempts):
+            require(type(item) is list and len(item)==3 and item[:2]==[name,mode]
+                    and type(item[2]) is int and item[2] in (1,13),
+                    "direct-open was not denied by kernel access control")
+        require(row["observed_masks"]=={} and row["before"]==row["after"]==[0,0,0],
+                "unexpected independent effect or persistent row transition")
     authority=report["authority"]
     require(exact(authority,{"deployment","grant_public","receipt_public","ledger_public","monitor_public",
                              "scope_digest","registry_sha256","resource_map_digest","policy_digest",
@@ -217,7 +240,8 @@ def verify_report(report,source,run,attempt):
     for account in policy["accounts"]:
         require(sum(cost for (tenant,_),cost in observed_rows.items() if tenant==account["tenant"])<=account["budget"],"budget violation")
     return {"cases":len(PLAN),"committed_operations":len(observed_rows),"live_refusal_signatures":4,
-            "commitment_signatures":5*len(observed_rows),"final_rows":counts}
+            "commitment_signatures":5*len(observed_rows),"final_rows":counts,
+            "direct_open_attempts":3*len(expected_attempts)}
 
 
 def mutation_controls(report,source,run,attempt):
@@ -238,7 +262,11 @@ def mutation_controls(report,source,run,attempt):
     rejected(lambda r:r["cases"][12]["observed_masks"].clear())
     rejected(lambda r:r["charges"].pop())
     rejected(lambda r:r.update(run_id="0"))
-    return 9
+    rejected(lambda r:r["direct_access"][0]["attempts"].pop())
+    rejected(lambda r:r["direct_access"][1]["attempts"][0].__setitem__(2,0))
+    rejected(lambda r:r["direct_access"][2].update(control_sha256="0"*64))
+    rejected(lambda r:r["direct_access"][0].update(observed_masks={"document":33}))
+    return 13
 
 
 def main():
