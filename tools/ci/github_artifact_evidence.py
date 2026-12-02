@@ -65,12 +65,13 @@ def verify_metadata(policy, metadata):
     return size
 
 
-def verify_archive(policy, size, stream):
+def _verify_archive(policy, size, stream, *, capture):
     """Stream the ZIP bytes, enforcing exact size and independently pinned hash."""
     policy.validate()
     _check(type(size) is int and 0 < size <= MAX_ARCHIVE, "invalid archive size")
     digest = hashlib.sha256()
     count = 0
+    content = bytearray() if capture else None
     while True:
         chunk = stream.read(min(65536, size - count + 1))
         _check(type(chunk) is bytes, "invalid archive stream")
@@ -79,9 +80,15 @@ def verify_archive(policy, size, stream):
         count += len(chunk)
         _check(count <= size, "archive exceeds declared size")
         digest.update(chunk)
+        if content is not None:
+            content.extend(chunk)
     _check(count == size, "truncated archive")
     _check(hmac.compare_digest(digest.hexdigest(), policy.sha256), "archive digest mismatch")
-    return digest.hexdigest()
+    return bytes(content) if capture else digest.hexdigest()
+
+
+def verify_archive(policy, size, stream):
+    return _verify_archive(policy, size, stream, capture=False)
 
 
 class _RejectRedirect(HTTPRedirectHandler):
@@ -108,7 +115,7 @@ def _signed_url(value):
     return value
 
 
-def retrieve(policy, token):
+def _retrieve(policy, token, *, capture):
     """Read authenticated API metadata, then hash the archive via a separate
     credential-free HTTPS request. Never log signed URLs or bearer credentials.
     """
@@ -147,7 +154,7 @@ def retrieve(policy, token):
         ) as response:
             _check(response.status == 200, "unexpected archive status")
             stage = "archive_read"
-            return verify_archive(policy, size, response)
+            return _verify_archive(policy, size, response, capture=capture)
     except HTTPError as exc:
         # The numeric status is useful for distinguishing access, missing
         # metadata and server errors. No header or URL crosses this boundary.
@@ -161,3 +168,13 @@ def retrieve(policy, token):
         # Only fixed stage labels are exposed. Never interpolate the exception,
         # headers, response body, URL, or credentials into diagnostic messages.
         raise EvidenceError("artifact retrieval failed: " + stage) from None
+
+
+def retrieve(policy, token):
+    """Return the verified digest, retaining no archive bytes."""
+    return _retrieve(policy, token, capture=False)
+
+
+def retrieve_bytes(policy, token):
+    """Return bounded immutable bytes only after identity and digest checks."""
+    return _retrieve(policy, token, capture=True)

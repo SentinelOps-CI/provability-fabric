@@ -109,3 +109,20 @@ measurement in its synthetic fixture before upload. PR run metadata separately
 binds the source head, which is not the merge revision. This is a local checkout
 measurement in the same trust domain, not an independently authenticated
 production checkout attestation. No source-head/merge-SHA equivalence is assumed.
+
+### Exact archive content boundary
+
+The archive adapter now optionally returns immutable bytes only after exact
+provider identity, size and independently expected SHA-256 checks. A separate
+content verifier requires a trusted ordered tuple of exact member names,
+lengths and SHA-256 values. It rejects duplicate or case-aliased policy names,
+extra or missing members, path traversal, directory/special/encrypted entries,
+unknown compression, comments, multi-disk and ZIP64 layout, and bounds entry
+count (128), member size (16 MiB) and total expanded size (64 MiB). It never
+extracts files. The composed provenance path checks signature and exact run/job
+before downloading the archive. Returned bytes still need obligation-specific
+semantic adjudication; trusted member digests cannot be derived solely from
+the candidate archive. The live PR smoke recomputes the expected synthetic
+member from provider checkout identity independently of downloaded contents.
+The producer and verifier remain within the same PR trust domain. This is
+not independent production execution evidence or a production approval path.

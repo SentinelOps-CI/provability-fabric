@@ -141,7 +141,7 @@ class VerifiedArtifactBinding:
     archive_sha256: str
 
 
-def retrieve_verified_binding(policy, statement, signature, token, *, now):
+def _verify_run_binding(policy, statement, signature, token, *, now):
     """Compose all three verifiers under one independently supplied policy.
 
     Signature verification precedes network access. The named producer job must
@@ -156,6 +156,11 @@ def retrieve_verified_binding(policy, statement, signature, token, *, now):
            and len(set(job_ids)) == len(job_ids), "invalid verified job identities")
     _check(job_ids[required_names.index(policy.job_name)] == policy.job_id,
            "authenticated statement job does not match verified job")
+    return signed_digest
+
+
+def retrieve_verified_binding(policy, statement, signature, token, *, now):
+    signed_digest = _verify_run_binding(policy, statement, signature, token, now=now)
     archive_digest = github_artifact_evidence.retrieve(policy.artifact, token)
     _check(type(archive_digest) is str
            and hmac.compare_digest(archive_digest, signed_digest),
@@ -164,3 +169,17 @@ def retrieve_verified_binding(policy, statement, signature, token, *, now):
         policy.run.run_id, policy.run.attempt, policy.job_id,
         policy.artifact.artifact_id, archive_digest,
     )
+
+
+def retrieve_verified_contents(policy, members, statement, signature, token, *, now):
+    """Authenticate producer/run and verify archive plus independently pinned members.
+
+    Returns verified bytes for further semantic checks, never a release verdict.
+    """
+    from tools.ci.release_archive_contents import validate_members, verify_contents
+    validate_members(members)
+    signed_digest = _verify_run_binding(policy, statement, signature, token, now=now)
+    _check(hmac.compare_digest(signed_digest, policy.artifact.sha256),
+           "signed archive binding mismatch")
+    archive = github_artifact_evidence.retrieve_bytes(policy.artifact, token)
+    return verify_contents(policy.artifact, members, archive)
