@@ -15,6 +15,11 @@ use crate::utc_timestamp::UtcTimestamp;
 mod ratelimit;
 mod approvals;
 mod utc_timestamp;
+#[cfg(unix)]
+mod durable_plan_ids;
+#[cfg(not(unix))]
+compile_error!("Durable broker reservation candidate requires Unix");
+use durable_plan_ids::ReservationStore;
 
 #[cfg(test)]
 mod ratelimit_test;
@@ -90,22 +95,34 @@ pub struct ExecutionContext {
 struct ApprovedPlan {
     tenant_id: Option<String>,
     steps: Vec<ApprovedStep>,
+    expires_at: Instant,
 }
 
 const MAX_PLAN_IDS: usize = 4096;
+const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
 
 struct ToolBroker {
     kernel_url: String,
     http_client: reqwest::Client,
     // None is reserved or rejected; IDs never re-enter approval in this process.
     plans: Arc<RwLock<HashMap<String, Option<ApprovedPlan>>>>,
+    reservations: Option<Arc<ReservationStore>>,
     violation_log: Arc<RwLock<Vec<Violation>>>,
     rate_limiter: RateLimiter,
     approval_manager: ApprovalManager,
 }
 
 impl ToolBroker {
+    #[cfg(test)]
     pub fn new(kernel_url: String) -> Self {
+        Self::build(kernel_url, None)
+    }
+
+    fn open(kernel_url: String, root: &std::path::Path, identity: &str) -> Result<Self> {
+        Ok(Self::build(kernel_url, Some(Arc::new(ReservationStore::open(root, identity)?))))
+    }
+
+    fn build(kernel_url: String, reservations: Option<Arc<ReservationStore>>) -> Self {
         let http_client = reqwest::Client::builder()
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(30))
@@ -124,6 +141,7 @@ impl ToolBroker {
             kernel_url,
             http_client,
             plans: Arc::new(RwLock::new(HashMap::new())),
+            reservations,
             violation_log: Arc::new(RwLock::new(Vec::new())),
             rate_limiter,
             approval_manager,
@@ -168,14 +186,24 @@ impl ToolBroker {
         Ok(tenant)
     }
 
-    async fn reserve_plan(&self, id: &str) -> Result<()> {
+    async fn reserve_plan(&self, id: &str, submitted: &[u8]) -> Result<()> {
         anyhow::ensure!(!id.is_empty() && id.len() <= 128 &&
             id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)),
             "Invalid plan ID");
         let mut plans = self.plans.write().await;
         anyhow::ensure!(!plans.contains_key(id), "Plan ID already consumed");
         anyhow::ensure!(plans.len() < MAX_PLAN_IDS, "Plan ID capacity exhausted");
+        anyhow::ensure!(!submitted.is_empty() && submitted.len() <= 256 * 1024, "Invalid submitted plan size");
         plans.insert(id.to_string(), None);
+        drop(plans);
+        if let Some(store) = &self.reservations {
+            let store = Arc::clone(store);
+            let id = id.to_string();
+            let submitted = submitted.to_vec();
+            tokio::task::spawn_blocking(move || store.reserve(&id, &submitted)).await??;
+        } else {
+            anyhow::ensure!(cfg!(test), "Durable reservation store required");
+        }
         Ok(())
     }
 
@@ -213,7 +241,8 @@ impl ToolBroker {
         let start_time = Instant::now();
         let plan_id = self.extract_plan_id(plan_json)?;
         let tenant_id = Self::extract_tenant_from_plan(plan_json).context("Missing or conflicting plan tenant")?;
-        self.reserve_plan(&plan_id).await?;
+        self.reserve_plan(&plan_id, plan_json.as_bytes()).await?;
+        let expires_at = start_time + APPROVAL_LIFETIME;
 
         let response = self
             .http_client
@@ -236,9 +265,10 @@ impl ToolBroker {
             .context("Failed to parse kernel decision")?;
 
         if decision.valid {
+            anyhow::ensure!(Instant::now() < expires_at, "Approval expired before installation");
             Self::validate_approved_steps(plan_json, &decision.approved_steps)?;
             self.plans.write().await.insert(plan_id, Some(ApprovedPlan {
-                tenant_id: Some(tenant_id), steps: decision.approved_steps.clone(),
+                tenant_id: Some(tenant_id), steps: decision.approved_steps.clone(), expires_at,
             }));
             info!("Plan approved with {} steps", decision.approved_steps.len());
             counter!("plans_approved_total", 1);
@@ -258,8 +288,8 @@ impl ToolBroker {
         tenant_id: Option<String>,
         steps: Vec<ApprovedStep>,
     ) {
-        self.reserve_plan(plan_id).await.expect("unique test plan ID");
-        self.plans.write().await.insert(plan_id.to_string(), Some(ApprovedPlan { tenant_id, steps }));
+        self.reserve_plan(plan_id, b"test fixture").await.expect("unique test plan ID");
+        self.plans.write().await.insert(plan_id.to_string(), Some(ApprovedPlan { tenant_id, steps, expires_at: Instant::now() + APPROVAL_LIFETIME }));
     }
 
     fn extract_plan_id(&self, plan_json: &str) -> Result<String> {
@@ -301,7 +331,8 @@ impl ToolBroker {
         let timestamp = UtcTimestamp::now();
 
         let plans = self.plans.read().await;
-        let approved_plan = plans.get(plan_id).and_then(Option::as_ref);
+        let approved_plan = plans.get(plan_id).and_then(Option::as_ref)
+            .filter(|plan| Instant::now() < plan.expires_at);
 
         match approved_plan {
             Some(plan) => {
@@ -523,7 +554,9 @@ async fn main() -> Result<()> {
 
     let kernel_url =
         std::env::var("KERNEL_URL").unwrap_or_else(|_| "http://localhost:8006".to_string());
-    let broker = ToolBroker::new(kernel_url.clone());
+    let root = std::env::var_os("PF_BROKER_RESERVATION_DIR").context("PF_BROKER_RESERVATION_DIR required")?;
+    let identity = std::env::var("PF_BROKER_RESERVATION_ID").context("PF_BROKER_RESERVATION_ID required")?;
+    let broker = ToolBroker::open(kernel_url.clone(), std::path::Path::new(&root), &identity)?;
 
     info!("Tool broker started with kernel URL: {}", kernel_url);
 
@@ -974,17 +1007,19 @@ mod wave10_tests {
         let broker = ToolBroker::new("http://localhost:8080".to_string());
         let step = make_step("email");
         let call = ToolCall {tool:step.tool.clone(),args:step.args.clone(),step_index:Some(0)};
-        broker.reserve_plan("pending").await.unwrap();
+        broker.reserve_plan("pending", b"fixture").await.unwrap();
         assert!(broker.execute_tool(&call,"pending").await.is_err());
-        assert!(broker.reserve_plan("pending").await.is_err());
+        assert!(broker.reserve_plan("pending", b"fixture").await.is_err());
         broker.install_approved_plan("immutable",Some("tenant-a".to_string()),vec![step]).await;
-        assert!(broker.reserve_plan("immutable").await.is_err());
+        assert!(broker.reserve_plan("immutable", b"fixture").await.is_err());
         let ctx = ExecutionContext {tenant_id:Some("tenant-b".to_string()),jwt:None};
         let denied=broker.execute_tool_with_context(&call,"immutable",Some(&ctx)).await.unwrap();
         assert!(!denied.success && denied.result.is_none());
-        let (a,b)=tokio::join!(broker.reserve_plan("race"),broker.reserve_plan("race"));
+        let (a,b)=tokio::join!(broker.reserve_plan("race", b"fixture"),broker.reserve_plan("race", b"fixture"));
         assert_ne!(a.is_ok(),b.is_ok());
-        assert!(broker.reserve_plan("").await.is_err());
+        assert!(broker.reserve_plan("", b"fixture").await.is_err());
+        broker.plans.write().await.get_mut("immutable").unwrap().as_mut().unwrap().expires_at = Instant::now();
+        assert!(broker.execute_tool(&call, "immutable").await.is_err());
     }
 
     #[test]
