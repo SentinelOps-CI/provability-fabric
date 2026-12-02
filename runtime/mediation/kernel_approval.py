@@ -95,20 +95,29 @@ def verify_approval(authority, config, request, cost, *, fresh):
             or plan["subject"]!={"id":request["subject"],"caps":["snapshot"]}
             or plan.get("allowed_operations")!=["snapshot"]):
         raise ValueError("kernel approval principal or plan binding mismatch")
-    system=plan.get("input_channels",{}).get("system",{})
-    if system.get("policy_hash")!=authority["policy_digest"] or system.get("hash")!=plan.get("system_prompt_hash"):
+    channels=plan.get("input_channels")
+    if type(channels) is not dict or type(channels.get("system")) is not dict or type(channels.get("user")) is not dict:
+        raise ValueError("invalid kernel input channel binding")
+    system=channels["system"]
+    if (system.get("policy_hash")!=authority["policy_digest"] or type(system.get("hash")) is not str
+            or not HEX.fullmatch(system["hash"]) or system["hash"]!=plan.get("system_prompt_hash")
+            or channels["user"].get("quoted") is not True
+            or channels.get("retrieved") not in (None,[]) or channels.get("file") not in (None,[])):
         raise ValueError("kernel approval policy binding mismatch")
     steps=plan.get("steps")
     args={k:request[k] for k in ("resource","operation","sha256")}
     if (type(steps) is not list or len(steps)!=1 or type(steps[0]) is not dict
             or steps[0].get("tool")!="snapshot" or steps[0].get("args")!=args
             or steps[0].get("caps_required")!=["snapshot"]
+            or steps[0].get("labels_in") not in (None,[]) or steps[0].get("labels_out") not in (None,[])
             or steps[0].get("receipts") not in (None,[])):
         raise ValueError("kernel approval step binding mismatch")
     constraints=plan.get("constraints")
     if (type(constraints) is not dict or type(constraints.get("budget")) is not int
             or not cost<=constraints["budget"]<=10**12 or constraints.get("pii") is not False
-            or constraints.get("dp_epsilon")!=0):
+            or type(constraints.get("dp_epsilon")) not in (int,float) or constraints["dp_epsilon"]!=0
+            or any(type(constraints.get(name,0)) not in (int,float) or constraints.get(name,0)!=0
+                   for name in ("dp_delta","latency_max","max_tokens","max_retrieval_results"))):
         raise ValueError("kernel approval cost mismatch")
     decision=claims["decision"]
     if (type(decision) is not dict or set(decision)!={"approved_steps","reason","valid","errors","warnings"}

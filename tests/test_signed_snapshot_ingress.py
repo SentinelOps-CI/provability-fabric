@@ -9,7 +9,11 @@ import subprocess
 import time
 import unittest
 
-from test_snapshot_ingress import IngressTests, WORKLOAD, OTHER
+import test_snapshot_ingress as ingress
+from test_snapshot_ingress import WORKLOAD, OTHER
+from unittest.mock import patch
+from runtime.mediation.bound_snapshot import transaction, grant_for
+from runtime.mediation.snapshot_ingress import verify_commitment
 from test_snapshot_role_isolation import SnapshotFixture, FileAccessObserver
 from test_snapshot_live_monitor import LiveMonitorFixture
 from test_snapshot_remote_ledger import RemoteLedgerFixture, ENABLED
@@ -24,9 +28,9 @@ def b64(raw):
 
 @unittest.skipUnless(ENABLED, "dedicated disposable PostgreSQL qualification required")
 class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, unittest.TestCase):
-    start_ingress=IngressTests.start_ingress
-    stop_ingress=IngressTests.stop_ingress
-    workload=IngressTests.workload
+    start_ingress=ingress.IngressTests.start_ingress
+    stop_ingress=ingress.IngressTests.stop_ingress
+    workload=ingress.IngressTests.workload
 
     def additional_authority(self):
         result=super().additional_authority()
@@ -71,10 +75,25 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         self.ingress_cfg=self.root/"ingress.json"
         self.ingress=None
         self.addCleanup(self.stop_ingress)
+        self.set_state()
         self.start_ingress()
         request=self.request("signed-op")
         observer=FileAccessObserver({"document":self.document})
         self.addCleanup(observer.close)
+        with self.document.open("rb") as stream:
+            self.assertEqual(stream.read(1),self.original[:1])
+        self.assertEqual(observer.drain()["document"] & (observer.OPEN|observer.ACCESS),
+                         observer.OPEN|observer.ACCESS)
+        # Verify that the original reference profile cannot open this store.
+        old={key:value for key,value in self.authority.items() if key!="kernel_approval_digest"}
+        with self.assertRaises(ValueError):
+            with transaction(self.effect,old,"actuator"):
+                self.fail("protected store opened with legacy authority")
+        claims=verify_approval(self.authority,self.approval,request,2,fresh=True)
+        with patch("runtime.mediation.kernel_approval.time.time",return_value=claims["expires_at"]):
+            with self.assertRaisesRegex(ValueError,"expired"):
+                verify_approval(self.authority,self.approval,request,2,fresh=True)
+            self.assertEqual(verify_approval(self.authority,self.approval,request,2,fresh=False),claims)
         # Prove missing or changed configuration fails the independently pinned digest.
         for changed in (None, self.approval|{"public":"0"*64}):
             with self.assertRaises(ValueError):
@@ -98,7 +117,10 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         good,content=self.workload(request,uid=WORKLOAD)
         self.assertEqual(good["outcome"]["status"],"committed")
         self.assertEqual(content,self.original)
-        self.assertEqual(set(observer.drain()),{"document"})
+        observed=observer.drain()
+        self.assertEqual(set(observed),{"document"})
+        self.assertEqual(observed["document"] & (observer.OPEN|observer.ACCESS),
+                         observer.OPEN|observer.ACCESS)
         self.assertEqual(len(self.rows(self.effect)),1)
         self.assertEqual(self.rows(self.control),self.rows(self.effect))
         again,content=self.workload(request,uid=WORKLOAD)
@@ -107,4 +129,22 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         self.assertEqual(again["outcome"]["commitment"],good["outcome"]["commitment"])
         self.assertEqual(observer.drain(),{})
         self.assertEqual(len(self.rows(self.effect)),1)
+        self.assertEqual(self.charges(self.effect),[("tenant","signed-op",2)])
+        self.assertEqual(self.charges(self.control),self.charges(self.effect))
+        rows=self.persisted()
+        self.assertEqual(len(rows),1)
+        tenant,op,grant,receipt,cost=rows[0]
+        proof=good["outcome"]["commitment"]
+        self.assertEqual((tenant,op,cost),("tenant","signed-op",2))
+        self.assertEqual(grant["payload"],grant_for(self.authority,request))
+        self.assertEqual(receipt,proof["receipt"])
+        self.assertEqual(self.persisted_observations()[(tenant,op)],proof["coordinator_observation"])
+        self.assertEqual(verify_commitment(self.authority,request,content,proof,2),proof)
+        if path:=os.environ.get("PF_SIGNED_PROFILE_REPORT"):
+            Path(path).write_bytes(canonical({"contract":"pf-signed-profile-observation-v1",
+                "source":os.environ["PF_OBSERVATION_SOURCE"],"run":os.environ["PF_OBSERVATION_RUN"],
+                "authority":self.authority,"approval":self.approval,"request":request,
+                "observed_mask":observed["document"],"content_sha256":hashlib.sha256(content).hexdigest(),
+                "ledger":{"grant":grant,"receipt":receipt,"cost":cost},
+                "committed":good,"replay":again,"wrong_peer":bad}))
         print("PASS: independent signed profile, actual workload transport, grant bypass refusal, verified commitment and historical replay")

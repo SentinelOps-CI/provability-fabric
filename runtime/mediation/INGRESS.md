@@ -153,3 +153,5 @@ Rust broker-to-Go issuer network path. The actual Go-to-Rust producer
 qualification remains separate and must pass before using that issuer;
 fixture signing is not a substitute. No arbitrary effect authority, trusted
 clock guarantee, rollback protection or production credential provisioning.
+
+The signed-profile test records actual workload commitment/replay, independent PostgreSQL grant/receipt and cost, exact public approval material, and inode open/access evidence. It tests a live positive observer control, protected-store downgrade, expiration at the actual signed boundary (controlled test clock), and independently reconciles persistent records. The report contains no private key or bearer token. It is not a production attestation or a substitute for an independently authenticated observer.

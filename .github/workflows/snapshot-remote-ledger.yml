@@ -94,9 +94,13 @@ jobs:
             PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
             PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
             PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            PF_SIGNED_PROFILE_REPORT="$RUNNER_TEMP/snapshot-ingress/signed-profile.json" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" \
             /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
             | tee "$RUNNER_TEMP/snapshot-ingress/signed-profile.txt"
           grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/signed-profile.txt"
+          test -s "$RUNNER_TEMP/snapshot-ingress/signed-profile.json"
+          sha256sum "$RUNNER_TEMP/snapshot-ingress/signed-profile.json"
       - name: Independently verify ingress evidence and mutation sensitivity
         run: |
           set -euo pipefail
