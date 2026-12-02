@@ -14,7 +14,7 @@ anyhow = "1.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["macros"] }
 base64 = "0.22"
-ed25519-dalek = { version = "2.0", features = ["pkcs8", "rand_core"] }
+ed25519-dalek = { version = "=3.0.0", features = ["pkcs8", "rand_core"] }
 hex = "0.4"
 lazy_static = "1.4"
 pem = "3"
