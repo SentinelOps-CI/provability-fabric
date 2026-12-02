@@ -2,13 +2,22 @@
 name: Independent snapshot PostgreSQL ledger (reference only)
 on:
   pull_request:
-    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    branches: [main, security/combined-rust-ledger-qualification-20261129, security/authenticated-snapshot-ingress-20261201, security/snapshot-durable-pre-effect-20261202]
     paths:
       - 'runtime/mediation/**'
       - 'adapters/**'
       - 'runtime/sidecar-watcher/examples/snapshot_registry_gate.rs'
       - 'runtime/sidecar-watcher/src/effects.rs'
       - 'tests/test_snapshot_remote_ledger.py'
+      - 'tests/test_snapshot_ingress.py'
+      - 'tests/test_bound_snapshot.py'
+      - 'tests/test_signed_snapshot_ingress.py'
+      - 'core/policy-kernel/**'
+      - 'core/crypto/dsse-rs/**'
+      - 'runtime/tool-broker/**'
+      - 'core/crypto/dsse/**'
+      - 'tools/ci/verify_snapshot_ingress_evidence.py'
+      - 'tools/ci/verify_signed_snapshot_evidence.py'
       - 'tests/test_snapshot_live_monitor.py'
       - 'tests/test_snapshot_role_isolation.py'
       - 'tests/fixtures/snapshot_role_client.py'
@@ -47,10 +56,20 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           sudo apt-get update
-          sudo apt-get install -y libseccomp-dev pkg-config python3-psycopg2
+          sudo apt-get install -y libseccomp-dev pkg-config python3-psycopg2 python3-cryptography
           cargo build --locked -p fileread-adapter --features seccomp
           cargo build --locked -p sidecar-watcher --example snapshot_registry_gate
           git diff --exit-code -- Cargo.lock
+      - name: Qualify actual pre-effect reservation and abrupt-process ambiguity
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/snapshot-ingress"
+          PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_bound_snapshot.py -v 2>&1 \
+            | tee "$RUNNER_TEMP/snapshot-ingress/durable-actuator.txt"
+          grep -F 'test_abrupt_exit_after_actual_adapter_read_never_retries' "$RUNNER_TEMP/snapshot-ingress/durable-actuator.txt"
+          grep -F 'Ran 7 tests' "$RUNNER_TEMP/snapshot-ingress/durable-actuator.txt"
+          grep -Fx 'OK' "$RUNNER_TEMP/snapshot-ingress/durable-actuator.txt"
       - name: Qualify separated network and PostgreSQL authority
         run: |
           set -euo pipefail
@@ -59,3 +78,102 @@ jobs:
             PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
             PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
             /usr/bin/python3 -m unittest discover -s tests -p test_snapshot_remote_ledger.py -v
+      - name: Qualify actual authenticated workload ingress and preserve observations
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/snapshot-ingress"
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
+            PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            PF_INGRESS_REPORT="$RUNNER_TEMP/snapshot-ingress/report.json" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" \
+            PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_snapshot_ingress.py -v
+          test -s "$RUNNER_TEMP/snapshot-ingress/report.json"
+          sha256sum "$RUNNER_TEMP/snapshot-ingress/report.json"
+      - name: Qualify separate signed approval profile through real ingress and ledger
+        run: |
+          set -euo pipefail
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
+            PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            PF_SIGNED_PROFILE_REPORT="$RUNNER_TEMP/snapshot-ingress/signed-profile.json" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
+            | tee "$RUNNER_TEMP/snapshot-ingress/signed-profile.txt"
+          grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/signed-profile.txt"
+          test -s "$RUNNER_TEMP/snapshot-ingress/signed-profile.json"
+          sha256sum "$RUNNER_TEMP/snapshot-ingress/signed-profile.json"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/policy-kernel/go.mod
+          cache-dependency-path: core/policy-kernel/go.sum
+      - name: Build actual locked Go kernel snapshot test producer
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          (cd core/policy-kernel && go mod verify && go test -mod=readonly -c -o "$RUNNER_TEMP/snapshot-kernel.test" .)
+          sha256sum "$RUNNER_TEMP/snapshot-kernel.test" > "$RUNNER_TEMP/snapshot-ingress/go-producer.sha256"
+          git diff --exit-code -- core/policy-kernel/go.mod core/policy-kernel/go.sum
+      - name: Qualify actual Go-issued approval through protected snapshot and PostgreSQL
+        run: |
+          set -euo pipefail
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
+            PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            PF_SIGNED_PROFILE_REPORT="$RUNNER_TEMP/snapshot-ingress/go-signed-profile.json" \
+            PF_SNAPSHOT_GO_APPROVAL_BINARY="$RUNNER_TEMP/snapshot-kernel.test" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
+            | tee "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.txt"
+          grep -Fx 'APPROVAL PRODUCER: actual-go-kernel' "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.txt"
+          grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.txt"
+          test -s "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.json"
+          sha256sum "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.json"
+      - name: Qualify complete separated issuer broker snapshot ledger path
+        run: |
+          set -euo pipefail
+          cargo build --locked -p tool-broker
+          git diff --exit-code -- Cargo.lock
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
+            PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            PF_SIGNED_PROFILE_REPORT="$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.json" \
+            PF_SNAPSHOT_GO_APPROVAL_BINARY="$RUNNER_TEMP/snapshot-kernel.test" \
+            PF_SNAPSHOT_BROKER_BINARY="$PWD/target/debug/tool-broker" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
+            | tee "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.txt"
+          grep -Fx 'APPROVAL PRODUCER: actual-go-rust-broker' "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.txt"
+          grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.txt"
+          test -s "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.json"
+          sha256sum "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.json"
+      - name: Independently verify broker export and full signed commitment
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tools/ci/verify_signed_snapshot_evidence.py \
+            "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.json" \
+            --source "${{ github.event.pull_request.head.sha }}" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --go-binary "$RUNNER_TEMP/snapshot-kernel.test" --broker-binary "$PWD/target/debug/tool-broker" \
+            | tee "$RUNNER_TEMP/snapshot-ingress/broker-verification.txt"
+      - name: Independently verify ingress evidence and mutation sensitivity
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tools/ci/verify_snapshot_ingress_evidence.py \
+            "$RUNNER_TEMP/snapshot-ingress/report.json" \
+            --source "${{ github.event.pull_request.head.sha }}" --run "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" --mutation-controls \
+            | tee "$RUNNER_TEMP/snapshot-ingress/verification.txt"
+      - name: Retain actual ingress observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-ingress-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/snapshot-ingress/
+          if-no-files-found: error

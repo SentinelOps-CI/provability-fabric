@@ -1,297 +1,56 @@
-# Tool Broker
+# Tool broker — signed approval candidate
 
-The Tool Broker is a critical security component in the Provability Fabric that enforces policy decisions from the Policy Kernel and implements rate limiting to prevent abuse.
-
-## Overview
-
-The Tool Broker serves as the enforcement layer between the Policy Kernel and actual tool execution. It ensures that:
-
-1. **No tool runs without Kernel approval** - Every tool execution must have a valid decision token from the Policy Kernel
-2. **Rate limits are enforced** - Prevents abuse through configurable rate limiting at multiple levels
-3. **Human approval is required for high-risk operations** - Automatically escalates operations that exceed approval thresholds
-4. **All violations are logged and monitored** - Provides comprehensive audit trail and metrics
-
-## Architecture
-
-```
-┌─────────────────┐    ┌─────────────────┐     ┌─────────────────┐
-│   Policy Kernel │───▶│   Tool Broker   │───▶│  Tool Execution │
-│                 │    │                 │     │                 │
-│ • Validates     │    │ • Rate Limiting │     │ • Actual Tool   │
-│ • Approves      │    │ • Approvals     │     │   Execution     │
-│ • Signs         │    │ • Enforcement   │     │ • Results       │
-└─────────────────┘    └─────────────────┘     └─────────────────┘
-```
-
-## Core Components
-
-### 1. Rate Limiter (`ratelimit.rs`)
-
-Implements multi-level rate limiting with the following features:
-
-- **Tool-specific limits**: Different rate limits for different tool types
-- **Tenant isolation**: Per-tenant rate limiting and budget controls
-- **Global limits**: System-wide rate limiting to prevent overload
-- **Burst allowance**: Configurable burst capacity for legitimate traffic spikes
-- **Approval thresholds**: Automatic escalation when usage exceeds thresholds
-
-#### Rate Limit Configuration
-
-```rust
-pub struct RateLimitConfig {
-    pub tool_limits: HashMap<String, ToolRateLimit>,
-    pub tenant_limits: HashMap<String, TenantRateLimit>,
-    pub global_limits: GlobalRateLimit,
-    pub burst_allowance: f64,
-    pub sliding_window_ms: u64,
-}
-```
-
-#### Default Limits
-
-| Tool Type | Per Minute | Per Hour | Per Day | Burst Multiplier | Approval Threshold |
-|-----------|------------|----------|---------|------------------|-------------------|
-| `data_query` | 100 | 5,000 | 100,000 | 2.0x | 50 |
-| `retrieval` | 200 | 10,000 | 200,000 | 1.5x | 100 |
-
-### 2. Approval Manager (`approvals.rs`)
-
-Handles human approval workflows for high-risk operations:
-
-- **Risk-based escalation**: Automatically escalates operations based on risk scores
-- **Multi-approver support**: Configurable approval chains for critical operations
-- **Timeout handling**: Automatic escalation if approvals are not received
-- **Audit trail**: Complete record of approval decisions and reasoning
-
-### 3. Main Broker (`main.rs`)
-
-Orchestrates all components and provides the main API:
-
-- **Plan validation**: Ensures plans are approved by the Policy Kernel
-- **Tool execution**: Manages the complete tool execution lifecycle
-- **Violation logging**: Records all policy violations and rate limit breaches
-- **Metrics collection**: Exposes Prometheus metrics for monitoring
-
-## Rate Limiting Implementation
-
-### Multi-Level Rate Limiting
-
-The rate limiter implements a hierarchical approach:
-
-1. **Global Limits**: System-wide protection against overload
-2. **Tenant Limits**: Per-tenant isolation and budget controls
-3. **Tool Limits**: Tool-specific rate limiting and burst controls
-
-### Sliding Window Algorithm
-
-Uses a sliding window approach for accurate rate limiting:
-
-```rust
-fn get_requests_in_window(&self, timestamps: &VecDeque<Instant>, window: Duration) -> u32 {
-    let now = Instant::now();
-    let cutoff = now - window;
-    
-    timestamps.iter()
-        .filter(|&ts| *ts > cutoff)
-        .count() as u32
-}
-```
-
-### Burst Handling
-
-Supports configurable burst allowances for legitimate traffic spikes:
-
-```rust
-let burst_limit = (tool_limit.requests_per_minute as f64 * tool_limit.burst_multiplier) as u32;
-if usage.requests_last_minute > burst_limit {
-    return Ok(RateLimitDecision::Deny(format!("Burst limit exceeded")));
-}
-```
-
-## Usage Examples
-
-### Basic Rate Limiting
-
-```rust
-use runtime::tool_broker::ToolBroker;
-
-let broker = ToolBroker::new("http://localhost:8006".to_string());
-
-// Check rate limits before tool execution
-let decision = broker.rate_limiter.check_rate_limit(
-    "tenant1",
-    "data_query",
-    "session1"
-).await?;
-
-match decision {
-    RateLimitDecision::Allow => {
-        // Execute tool
-    }
-    RateLimitDecision::Deny(reason) => {
-        // Handle rate limit violation
-    }
-    RateLimitDecision::RequireApproval(reason) => {
-        // Create approval request
-    }
-    RateLimitDecision::Throttle(delay_ms) => {
-        // Implement throttling
-    }
-}
-```
-
-### Configuration Updates
-
-```rust
-let mut new_config = RateLimitConfig::default();
-new_config.tool_limits.insert("custom_tool".to_string(), ToolRateLimit {
-    tool_name: "custom_tool".to_string(),
-    requests_per_minute: 50,
-    requests_per_hour: 1000,
-    requests_per_day: 10000,
-    burst_multiplier: 1.5,
-    requires_approval_above: 25,
-});
-
-broker.update_rate_limit_config(new_config).await?;
-```
-
-### Monitoring and Metrics
-
-```rust
-// Get violation statistics
-let stats = broker.get_rate_limit_stats().await?;
-println!("Rate limit violations: {:?}", stats);
-
-// Get general violations
-let violations = broker.get_violations().await;
-println!("Policy violations: {:?}", violations);
-```
-
-## Metrics
-
-The Tool Broker exposes the following Prometheus metrics:
-
-- `pf_broker_tool_executions_total{tool}` - Total tool executions by tool type
-- `pf_broker_denies_total{reason}` - Total denials by reason (rate_limit, capability_missing, etc.)
-- `pf_broker_approvals_required_total{tool}` - Total approval requests by tool type
-- `pf_broker_tool_execution_duration_ms` - Tool execution duration histogram
-- `http_connection_pool_size` - HTTP connection pool size gauge
-
-## Testing
-
-### Unit Tests
-
-```bash
-cd runtime/tool-broker
-cargo test
-```
-
-### Integration Tests
-
-```bash
-cargo test --test integration_test
-```
-
-### Rate Limiting Tests
-
-```bash
-cargo test --test ratelimit_test
-```
+The standalone Rust broker is a one-shot, authorization-only client. It is not a general execution service, an approval issuer, or a production mediation boundary. It verifies a separately configured Go issuer's signed response to an exact plan. It does not execute protected effects, restore approvals after restart, or start under the default or full Compose profiles.
 
 ## Configuration
 
-### Environment Variables
+All authority and persistence inputs are mandatory; none have a default. Set these independently of workload requests:
 
-- `KERNEL_URL`: URL of the Policy Kernel / sidecar service (default: `http://localhost:8006`, matches compose `runtime-sidecar`)
+| Variable | Contract |
+|---|---|
+| PF_KERNEL_APPROVAL_SOCKET | Absolute Linux Unix socket path |
+| PF_KERNEL_APPROVAL_UID | Expected non-root issuer UID |
+| PF_KERNEL_APPROVAL_PUBLIC_HEX | Pinned raw Ed25519 public key, lowercase hex |
+| PF_KERNEL_APPROVAL_DEPLOYMENT | Expected deployment identifier |
+| PF_KERNEL_APPROVAL_POLICY_SHA256 | Pinned policy digest, lowercase hex |
+| PF_KERNEL_APPROVAL_TENANT | Expected tenant |
+| PF_KERNEL_APPROVAL_SUBJECT | Expected subject |
+| PF_BROKER_PLAN_FILE | Exact independently approved plan file |
+| PF_BROKER_RESERVATION_DIR | Pre-provisioned private local directory |
+| PF_BROKER_RESERVATION_ID | Expected independently provisioned store identity, lowercase hex |
 
-### Rate Limiting Configuration
+The process verifies the peer UID before transmitting bounded plan bytes, reserves the plan ID durably before requesting approval, and independently verifies the signed envelope and exact request binding. No unsigned response or HTTP fallback is supported. A consumed plan ID is never automatically refunded or restored. The issuer library and bounded Go connection handler exist, with an actual native cross-process test, but a production issuer listener and separately qualified role isolation are outstanding. Do not run a production deployment based on the disposable same-UID fixture.
 
-Rate limits can be configured through the `RateLimitConfig` structure:
+After the operator has provisioned all authority and persistence inputs, the locked candidate binary can be invoked from the repository root:
 
-```rust
-let config = RateLimitConfig {
-    tool_limits: HashMap::new(),
-    tenant_limits: HashMap::new(),
-    global_limits: GlobalRateLimit {
-        max_requests_per_minute: 10000,
-        max_requests_per_hour: 500000,
-        max_requests_per_day: 10000000,
-        max_concurrent_sessions: 1000,
-        emergency_threshold: 0.9,
-    },
-    burst_allowance: 1.5,
-    sliding_window_ms: 60000,
-};
+```sh
+cargo run --locked -p tool-broker
 ```
 
-## Security Features
+Its successful output is approval only, with effect_status=not_executed. Nonzero exit means the approval exchange did not complete successfully. It does not establish that a consumed reservation was rolled back.
 
-### 1. Policy Enforcement
+The independent image build is retained:
 
-- **Capability checking**: Ensures tools only run with appropriate capabilities
-- **Receipt validation**: Verifies access receipts for data retrieval operations
-- **Plan validation**: Only executes tools from approved plans
-
-### 2. Rate Limiting
-
-- **Multi-level protection**: Global, tenant, and tool-specific limits
-- **Burst protection**: Configurable burst allowances with automatic throttling
-- **Approval escalation**: Automatic escalation for high-usage operations
-
-### 3. Audit and Monitoring
-
-- **Violation logging**: Complete record of all policy violations
-- **Rate limit tracking**: Detailed usage statistics and violation records
-- **Metrics exposure**: Prometheus metrics for operational monitoring
-
-## Performance Considerations
-
-### Optimizations
-
-- **Connection pooling**: HTTP/2 connection reuse for kernel communication
-- **Sliding window**: Efficient time-window tracking with automatic cleanup
-- **Async operations**: Non-blocking rate limit checks and tool execution
-
-### Scalability
-
-- **Per-tenant isolation**: Independent rate limiting per tenant
-- **Configurable limits**: Adjustable limits based on system capacity
-- **Horizontal scaling**: Stateless design supports multiple broker instances
-
-## Troubleshooting
-
-### Common Issues
-
-1. **Rate limit violations**: Check current usage and adjust limits
-2. **Approval delays**: Verify approval workflow configuration
-3. **Connection errors**: Check kernel URL and network connectivity
-
-### Debug Information
-
-Enable debug logging to see detailed rate limiting decisions:
-
-```bash
-RUST_LOG=debug cargo run
+```sh
+docker build -f runtime/tool-broker/Dockerfile .
 ```
 
-### Monitoring
+This does not provision the issuer, storage, workload isolation or private authority. The image has no default approval endpoint and must not be started as an unattended service.
 
-Use the exposed metrics to monitor broker performance:
+## Native qualification
 
-- Track denial rates by reason
-- Monitor tool execution durations
-- Watch connection pool utilization
+```sh
+cargo test --locked -p tool-broker
+cargo check --locked -p tool-broker
+(cd core/policy-kernel && go test -mod=readonly -count=1 -run '^TestBoundApprovalActualKernel$' -v .)
+```
 
-## Contributing
+The dedicated durable-broker workflow additionally runs the actual signed Go-to-Rust interoperability and live socket tests. The rate-limit and approval-state components are still tested, including Lean transition correspondence in the independent approval-state workflow. Their local state does not prove a production effect, durable human approval or distributed rate limiting. Historical descriptions remain available in Git history.
 
-When contributing to the Tool Broker:
+See [durable broker reservation](../../docs/security/durable-broker-reservation.md) for the threat model, residual assumptions and exact qualification scope.
 
-1. **Add tests**: All new functionality must include unit and integration tests
-2. **Update metrics**: New features should expose relevant Prometheus metrics
-3. **Document changes**: Update this README for any configuration or API changes
-4. **Follow patterns**: Maintain consistency with existing code structure
+Apache-2.0.
 
-## License
+### Explicit operator handoff
 
-Apache 2.0 License - see LICENSE file for details.
+Optional `PF_BROKER_APPROVAL_OUT` names an absolute, previously absent file in a separately provisioned private local directory, not the reservation store. The broker exports only a verified positive approval package (public key, exact plan bytes as unpadded base64url, signed envelope); it does not issue a new authorization. Publication uses exclusive creation, file synchronization and parent-directory synchronization, with a snapshot-specific 8192-byte bound. An unsuccessful or interrupted publication consumes the original plan ID and must not be retried automatically. The plan may contain confidential application metadata: protect the output directory and do not upload real packages to logs or shared artifacts. The operator must independently provision the actuator's pinned approval digest and public authority. The package is not a proof of execution, rollback resistance or an automatically trusted grant.
