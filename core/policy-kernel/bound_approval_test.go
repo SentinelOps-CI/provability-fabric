@@ -8,6 +8,7 @@ import (
  "encoding/hex"
  "encoding/json"
  "os"
+ "net"
  "path/filepath"
  "strings"
  "testing"
@@ -62,6 +63,22 @@ func TestBoundApprovalActualKernel(t *testing.T) {
    "policy":policy.PolicySHA256,"tenant":policy.Tenant,"subject":policy.Subject,"started":started,"finished":finished});if err!=nil {t.Fatal(err)}
   for name,data:=range map[string][]byte{"plan.json":raw,"envelope.json":encoded,"public.json":metadata} {
    if err=os.WriteFile(filepath.Join(dir,name),data,0600);err!=nil {t.Fatal(err)}
+  }
+ }
+ // Optional live integration: use the same actual issuer and in-memory
+ // signing key. Export only public authority through the existing fixture.
+ if path:=os.Getenv("PF_GO_APPROVAL_SOCKET_FIXTURE");path!="" {
+  if os.Geteuid()==0 {t.Fatal("non-root fixture required")}
+  listener,err:=net.ListenUnix("unix",&net.UnixAddr{Name:path,Net:"unix"});if err!=nil {t.Fatal(err)}
+  defer listener.Close()
+  if err=listener.SetDeadline(time.Now().Add(60*time.Second));err!=nil {t.Fatal(err)}
+  // Two refusals (wrong issuer UID on client, changed plan), one actual
+  // positive broker submission. Replay after restart must not reconnect.
+  for index:=0;index<3;index++ {
+   conn,err:=listener.AcceptUnix();if err!=nil {t.Fatal(err)}
+   err=ServeBoundApprovalConn(conn,issuer,uint32(os.Geteuid()))
+   conn.Close()
+   if (index==2)!=(err==nil) {t.Fatalf("unexpected transport result %d: %v",index,err)}
   }
  }
 }

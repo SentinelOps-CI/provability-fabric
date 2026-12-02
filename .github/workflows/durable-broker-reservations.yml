@@ -84,6 +84,31 @@ jobs:
           cargo test --locked -p tool-broker signed_approval::tests::actual_go_kernel_approval_interoperability -- --exact --ignored --nocapture | tee "$PF_GO_APPROVAL_FIXTURE/rust-test.txt"
           grep -F '1 passed; 0 failed' "$PF_GO_APPROVAL_FIXTURE/rust-test.txt"
           git diff --exit-code -- Cargo.lock core/policy-kernel/go.mod core/policy-kernel/go.sum
+      - name: Actual Go issuer to Rust broker framed socket exchange
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          cargo test --locked -p tool-broker --no-run
+          out=$(mktemp -d /tmp/pf-approval-socket.XXXXXX)
+          export PF_GO_APPROVAL_FIXTURE="$out"
+          export PF_GO_APPROVAL_SOCKET_FIXTURE="$out/approval.sock"
+          export PF_KERNEL_APPROVAL_SOCKET="$PF_GO_APPROVAL_SOCKET_FIXTURE"
+          export PF_KERNEL_APPROVAL_UID="$(id -u)"
+          test "$PF_KERNEL_APPROVAL_UID" -ne 0
+          (cd core/policy-kernel && go test -mod=readonly -count=1 -run '^TestBoundApprovalActualKernel$' -v .) > "$RUNNER_TEMP/kernel-socket-go.txt" 2>&1 &
+          issuer_pid=$!
+          trap 'kill "$issuer_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 100); do
+            if test -S "$PF_KERNEL_APPROVAL_SOCKET"; then break; fi
+            kill -0 "$issuer_pid"
+            sleep 0.1
+          done
+          test -S "$PF_KERNEL_APPROVAL_SOCKET"
+          cargo test --locked -p tool-broker approval_transport::tests::actual_go_issuer_broker_transport -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/kernel-socket-broker.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/kernel-socket-broker.txt"
+          wait "$issuer_pid"
+          grep -F -- '--- PASS: TestBoundApprovalActualKernel' "$RUNNER_TEMP/kernel-socket-go.txt"
+          git diff --exit-code -- Cargo.lock core/policy-kernel/go.mod core/policy-kernel/go.sum
       - name: Native durable replay and abrupt-process recovery controls
         run: |
           set -euo pipefail
@@ -102,4 +127,6 @@ jobs:
             ${{ runner.temp }}/reservation.txt
             ${{ runner.temp }}/signed-approval.txt
             ${{ runner.temp }}/go-kernel-approval/
+            ${{ runner.temp }}/kernel-socket-broker.txt
+            ${{ runner.temp }}/kernel-socket-go.txt
           if-no-files-found: error

@@ -16,6 +16,7 @@ mod ratelimit;
 mod approvals;
 mod utc_timestamp;
 mod signed_approval;
+mod approval_transport;
 #[cfg(unix)]
 mod durable_plan_ids;
 #[cfg(not(unix))]
@@ -106,8 +107,7 @@ const MAX_PLAN_IDS: usize = 4096;
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
 
 struct ToolBroker {
-    kernel_url: String,
-    http_client: reqwest::Client,
+    approval_socket: Option<approval_transport::ApprovalSocket>,
     // None is reserved or rejected; IDs never re-enter approval in this process.
     plans: Arc<RwLock<HashMap<String, Option<ApprovedPlan>>>>,
     reservations: Option<Arc<ReservationStore>>,
@@ -127,24 +127,12 @@ impl ToolBroker {
         Ok(Self::build(kernel_url, Some(Arc::new(ReservationStore::open(root, identity)?))))
     }
 
-    fn build(kernel_url: String, reservations: Option<Arc<ReservationStore>>) -> Self {
-        let http_client = reqwest::Client::builder()
-            .pool_max_idle_per_host(10)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .http2_prior_knowledge()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .tcp_keepalive(Some(Duration::from_secs(30)))
-            .build()
-            .expect("Failed to create HTTP client");
-
+    fn build(_legacy_kernel_url: String, reservations: Option<Arc<ReservationStore>>) -> Self {
         let rate_limiter = RateLimiter::new(RateLimitConfig::default());
         let approval_manager = ApprovalManager::new(approvals::ApprovalConfig::default());
 
         Self {
-            kernel_url,
-            http_client,
+            approval_socket: None,
             plans: Arc::new(RwLock::new(HashMap::new())),
             reservations,
             approval_authority: None,
@@ -247,32 +235,15 @@ impl ToolBroker {
         let start_time = Instant::now();
         anyhow::ensure!(!plan_json.is_empty() && plan_json.len() <= 256 * 1024, "Invalid submitted plan size");
         let authority = self.approval_authority.as_ref().context("Independent approval authority required")?;
+        let socket = self.approval_socket.as_ref().context("Independent approval socket required")?;
         let started = signed_approval::wall_now()?;
         let plan_id = authority.check_submission(plan_json.as_bytes())?;
         let tenant_id = Self::extract_tenant_from_plan(plan_json).context("Missing or conflicting plan tenant")?;
         self.reserve_plan(&plan_id, plan_json.as_bytes()).await?;
         let expires_at = start_time + APPROVAL_LIFETIME;
 
-        let mut response = self
-            .http_client
-            .post(format!("{}/approve", self.kernel_url))
-            .header("Content-Type", "application/json")
-            .body(plan_json.to_string())
-            .send()
-            .await
-            .context("Failed to submit plan to kernel")?;
-
-        let latency = start_time.elapsed();
-        histogram!("http_request_duration_seconds", latency.as_secs_f64());
-
-        if !response.status().is_success() {
-            return Err(anyhow::anyhow!("Kernel approval request returned non-success status"));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.context("Approval response unavailable")? {
-            anyhow::ensure!(chunk.len() <= signed_approval::MAX_RESPONSE - body.len(), "Oversized approval response");
-            body.extend_from_slice(&chunk);
-        }
+        let body = socket.request(plan_json.as_bytes()).await?;
+        histogram!("kernel_approval_transport_duration_seconds", start_time.elapsed().as_secs_f64());
         let now = signed_approval::wall_now()?;
         let (decision, signed_expiry) = authority.verify(&body, plan_json.as_bytes(), started, now)?;
         let expires_at = expires_at.min(Instant::now() + Duration::from_secs(signed_expiry - now));
@@ -568,88 +539,22 @@ impl ToolBroker {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    use std::io::Read;
     tracing_subscriber::fmt::init();
-
-    let kernel_url =
-        std::env::var("KERNEL_URL").unwrap_or_else(|_| "http://localhost:8006".to_string());
     let root = std::env::var_os("PF_BROKER_RESERVATION_DIR").context("PF_BROKER_RESERVATION_DIR required")?;
     let identity = std::env::var("PF_BROKER_RESERVATION_ID").context("PF_BROKER_RESERVATION_ID required")?;
     let authority = signed_approval::Authority::from_env()?;
-    let mut broker = ToolBroker::open(kernel_url.clone(), std::path::Path::new(&root), &identity)?;
+    let socket = approval_transport::ApprovalSocket::from_env()?;
+    let path = std::env::var_os("PF_BROKER_PLAN_FILE").context("operator plan file required")?;
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?.take((signed_approval::MAX_PLAN + 1) as u64).read_to_end(&mut raw)?;
+    anyhow::ensure!(!raw.is_empty() && raw.len() <= signed_approval::MAX_PLAN, "invalid operator plan size");
+    let mut broker = ToolBroker::open(String::new(), std::path::Path::new(&root), &identity)?;
     broker.approval_authority = Some(authority);
-
-    info!("Tool broker started with kernel URL: {}", kernel_url);
-
-    let plan_json = r#"{
-        "plan_id": "test-plan-1",
-        "tenant": "tenant-1",
-        "subject": {
-            "id": "user-1",
-            "caps": ["read_docs", "send_email"]
-        },
-        "steps": [
-            {
-                "tool": "retrieval",
-                "args": {"query": "test"},
-                "caps_required": ["read_docs"],
-                "labels_in": [],
-                "labels_out": ["docs"]
-            }
-        ],
-        "constraints": {
-            "budget": 10.0,
-            "pii": false,
-            "dp_epsilon": 1.0
-        },
-        "system_prompt_hash": "a1b2c3d4e5f6..."
-    }"#;
-
-    let decision = broker.submit_plan(plan_json).await?;
-    println!("Kernel decision: {:?}", decision);
-
-    let tool_call = ToolCall {
-        tool: "retrieval".to_string(),
-        args: HashMap::new(),
-        step_index: Some(0),
-    };
-
-    let result = broker.execute_tool(&tool_call, "test-plan-1").await?;
-    println!("Tool execution result: {:?}", result);
-
-    let unapproved_call = ToolCall {
-        tool: "unauthorized_tool".to_string(),
-        args: HashMap::new(),
-        step_index: Some(1),
-    };
-
-    let unapproved_result = broker.execute_tool(&unapproved_call, "test-plan-1").await?;
-    println!("Unapproved tool result: {:?}", unapproved_result);
-
-    let violations = broker.get_violations().await;
-    println!("Violations: {:?}", violations);
-
-    println!("Testing rate limiting...");
-
-    let rate_limit_stats = broker.get_rate_limit_stats().await?;
-    println!("Rate limit violations: {:?}", rate_limit_stats);
-
-    for i in 0..150 {
-        let test_call = ToolCall {
-            tool: "data_query".to_string(),
-            args: HashMap::new(),
-            step_index: Some(0),
-        };
-
-        let result = broker.execute_tool(&test_call, "test-plan-1").await?;
-        if !result.success {
-            println!("Rate limit triggered at call {}: {:?}", i, result.error);
-            break;
-        }
-    }
-
-    let final_stats = broker.get_rate_limit_stats().await?;
-    println!("Final rate limit violations: {:?}", final_stats);
-
+    broker.approval_socket = Some(socket);
+    let decision = broker.submit_plan(std::str::from_utf8(&raw)?).await?;
+    anyhow::ensure!(decision.valid, "kernel approval refused");
+    println!("approval verified; effect_status=not_executed");
     Ok(())
 }
 
