@@ -3,6 +3,7 @@
 import base64
 import copy
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -34,6 +35,27 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
 
     def additional_authority(self):
         result=super().additional_authority()
+        # The real Go producer uses the same independently provisioned
+        # fixture scope and a fresh in-memory key. The original OpenSSL
+        # fixture remains a separate qualification, not a fallback.
+        self.approval_producer={"kind":"openssl-disposable-fixture"}
+        if binary:=os.environ.get("PF_SNAPSHOT_GO_APPROVAL_BINARY"):
+            scope={"deployment":"snapshot-isolation","policy_sha256":digest(self.policy),
+                   "tenant":"tenant","subject":"alice","resource":"document",
+                   "sha256":self.sha,"operation":"signed-op"}
+            path=Path(binary)
+            self.assertTrue(path.is_absolute() and path.is_file())
+            process=subprocess.run([str(path),"-test.run","^TestBoundApprovalSnapshotProducer$","-test.v"],
+                env={**os.environ,"PF_SNAPSHOT_APPROVAL_INPUT":json.dumps(scope,separators=(",",":"))},
+                capture_output=True,check=True,timeout=30,text=True)
+            prefix="PF_ACTUAL_KERNEL_APPROVAL="
+            rows=[line[len(prefix):] for line in process.stdout.splitlines() if line.startswith(prefix)]
+            self.assertEqual(len(rows),1)
+            self.assertIn("--- PASS: TestBoundApprovalSnapshotProducer",process.stdout)
+            self.approval=json.loads(rows[0])
+            self.assertEqual(set(self.approval),{"public","plan","envelope"})
+            self.approval_producer={"kind":"actual-go-kernel","binary_sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
+            return result|{"kernel_approval_digest":digest(self.approval)}
         # The fixture signer is distinct from every runtime role. Only its
         # public bytes and signed payload reach the actuator configuration.
         key=self.root/"kernel-fixture.pem"
@@ -143,8 +165,9 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         if path:=os.environ.get("PF_SIGNED_PROFILE_REPORT"):
             Path(path).write_bytes(canonical({"contract":"pf-signed-profile-observation-v1",
                 "source":os.environ["PF_OBSERVATION_SOURCE"],"run":os.environ["PF_OBSERVATION_RUN"],
-                "authority":self.authority,"approval":self.approval,"request":request,
+                "authority":self.authority,"approval":self.approval,"approval_producer":self.approval_producer,"request":request,
                 "observed_mask":observed["document"],"content_sha256":hashlib.sha256(content).hexdigest(),
                 "ledger":{"grant":grant,"receipt":receipt,"cost":cost},
                 "committed":good,"replay":again,"wrong_peer":bad}))
         print("PASS: independent signed profile, actual workload transport, grant bypass refusal, verified commitment and historical replay")
+        print("APPROVAL PRODUCER:",self.approval_producer["kind"])

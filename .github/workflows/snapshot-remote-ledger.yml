@@ -12,6 +12,8 @@ on:
       - 'tests/test_snapshot_ingress.py'
       - 'tests/test_bound_snapshot.py'
       - 'tests/test_signed_snapshot_ingress.py'
+      - 'core/policy-kernel/**'
+      - 'core/crypto/dsse/**'
       - 'tools/ci/verify_snapshot_ingress_evidence.py'
       - 'tests/test_snapshot_live_monitor.py'
       - 'tests/test_snapshot_role_isolation.py'
@@ -101,6 +103,35 @@ jobs:
           grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/signed-profile.txt"
           test -s "$RUNNER_TEMP/snapshot-ingress/signed-profile.json"
           sha256sum "$RUNNER_TEMP/snapshot-ingress/signed-profile.json"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/policy-kernel/go.mod
+          cache-dependency-path: core/policy-kernel/go.sum
+      - name: Build actual locked Go kernel snapshot test producer
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          (cd core/policy-kernel && go mod verify && go test -mod=readonly -c -o "$RUNNER_TEMP/snapshot-kernel.test" .)
+          sha256sum "$RUNNER_TEMP/snapshot-kernel.test" > "$RUNNER_TEMP/snapshot-ingress/go-producer.sha256"
+          git diff --exit-code -- core/policy-kernel/go.mod core/policy-kernel/go.sum
+      - name: Qualify actual Go-issued approval through protected snapshot and PostgreSQL
+        run: |
+          set -euo pipefail
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
+            PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            PF_SIGNED_PROFILE_REPORT="$RUNNER_TEMP/snapshot-ingress/go-signed-profile.json" \
+            PF_SNAPSHOT_GO_APPROVAL_BINARY="$RUNNER_TEMP/snapshot-kernel.test" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
+            | tee "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.txt"
+          grep -Fx 'APPROVAL PRODUCER: actual-go-kernel' "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.txt"
+          grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.txt"
+          test -s "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.json"
+          sha256sum "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.json"
       - name: Independently verify ingress evidence and mutation sensitivity
         run: |
           set -euo pipefail
