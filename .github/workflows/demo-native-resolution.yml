@@ -37,7 +37,7 @@ jobs:
           cp package-lock.json "$d/evidence/before-lock.json"
           cp package-lock.json "$d/evidence/package-lock.json"
           (cd "$d/evidence" && sha256sum package-lock.json | tee SHA256SUMS)
-          printf '%s  package-lock.json\n' 'bb9d4b440644898eb5192536a9113e09debc3157985177ca5898a6320af3c10d' > "$d/evidence/expected.sha256"
+          printf '%s  package-lock.json\n' '0e46b0341146ac013d576c03265bc16aed48b3ee1aa55ed65060f77725abaa3a' > "$d/evidence/expected.sha256"
           (cd "$d/evidence" && sha256sum -c expected.sha256)
           # Verify the checked-in resolution is stable under the same native tool.
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund

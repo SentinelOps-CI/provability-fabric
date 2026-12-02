@@ -7,6 +7,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'scripts/ledger_dependency_audit.mjs'
+      - 'scripts/ledger_dependency_audit.test.mjs'
       - 'core/sdk/typescript/**'
       - 'scripts/qualify_ledger_graphql_http.mjs'
       - 'scripts/verify_ledger_graphql_resolution.cjs'
@@ -25,6 +26,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Exercise audit evidence rejection contracts
+        run: node --test scripts/ledger_dependency_audit.test.mjs
       - name: Check lockfile parity
         run: node scripts/check_npm_lockfile_parity.mjs
       - name: Capture exact advisory reports for both install paths
