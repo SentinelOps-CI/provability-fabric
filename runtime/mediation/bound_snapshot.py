@@ -286,8 +286,12 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
     with transaction(path, authority, "actuator") as db:
         row = db.execute("SELECT grant,content,receipt FROM snapshots WHERE tenant=? AND operation=?", key).fetchone()
         if row is not None:
-            if row[0] != encoded or row[1] is None:
+            if row[0] != encoded:
                 raise ValueError("conflicting snapshot operation")
+            if row[1] is None:
+                # An earlier process may already have read the protected
+                # resource. A pending row never authorizes a second read.
+                raise ValueError("ambiguous actuator reservation; reconciliation required")
             charge(db, key, approved, existing=True)
             observation = monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=True)
             result = verify_result(authority, grant, (row[1], decode(row[2])))
@@ -296,11 +300,28 @@ def actuate(path, authority, allowed, receipt_private, resources, binary, root, 
             return result
         charge(db, key, approved, existing=False)
         observation = monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=False)
-        content = _read_snapshot(binary, root, resources[request["resource"]], request["sha256"])
-        receipt = sign(receipt_private, SNAPSHOT_RECEIPT, receipt_for(grant, content, observation))
-        verify_result(authority, grant, (content, receipt))
-        db.execute("INSERT INTO snapshots VALUES(?,?,?,?,?)", (*key, encoded, content, canonical(receipt)))
-        return content, receipt
+        db.execute("INSERT INTO snapshots VALUES(?,?,?,NULL,NULL)", (*key, encoded))
+
+    # The reservation, charge and monitor observation are committed before the
+    # first actual adapter invocation. The owning call alone may advance it.
+    # Failures or process termination leave the row pending; no recovery call
+    # repeats the read, refunds the charge or reconstructs unobserved success.
+    content = _read_snapshot(binary, root, resources[request["resource"]], request["sha256"])
+    receipt = sign(receipt_private, SNAPSHOT_RECEIPT, receipt_for(grant, content, observation))
+    verify_result(authority, grant, (content, receipt))
+    with transaction(path, authority, "actuator") as db:
+        row = db.execute("SELECT grant,content,receipt FROM snapshots WHERE tenant=? AND operation=?", key).fetchone()
+        if row != (encoded, None, None):
+            raise ValueError("actuator reservation changed during effect")
+        charge(db, key, approved, existing=True)
+        stored = monitor_record(db, authority, grant, envelope, "actuator", key, monitor_transport, existing=True)
+        if stored != observation:
+            raise ValueError("actuator observation changed during effect")
+        changed = db.execute("UPDATE snapshots SET content=?,receipt=? WHERE tenant=? AND operation=? AND grant=? AND content IS NULL AND receipt IS NULL",
+                             (content, canonical(receipt), *key, encoded))
+        if changed.rowcount != 1:
+            raise ValueError("actuator commitment failed")
+    return content, receipt
 
 
 def committed_content(db, authority, grant, row, approved, key, observation):

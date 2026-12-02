@@ -2,7 +2,7 @@
 name: Independent snapshot PostgreSQL ledger (reference only)
 on:
   pull_request:
-    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    branches: [main, security/combined-rust-ledger-qualification-20261129, security/authenticated-snapshot-ingress-20261201]
     paths:
       - 'runtime/mediation/**'
       - 'adapters/**'
@@ -10,6 +10,7 @@ on:
       - 'runtime/sidecar-watcher/src/effects.rs'
       - 'tests/test_snapshot_remote_ledger.py'
       - 'tests/test_snapshot_ingress.py'
+      - 'tests/test_bound_snapshot.py'
       - 'tools/ci/verify_snapshot_ingress_evidence.py'
       - 'tests/test_snapshot_live_monitor.py'
       - 'tests/test_snapshot_role_isolation.py'
@@ -53,6 +54,16 @@ jobs:
           cargo build --locked -p fileread-adapter --features seccomp
           cargo build --locked -p sidecar-watcher --example snapshot_registry_gate
           git diff --exit-code -- Cargo.lock
+      - name: Qualify actual pre-effect reservation and abrupt-process ambiguity
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/snapshot-ingress"
+          PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_bound_snapshot.py -v 2>&1 \
+            | tee "$RUNNER_TEMP/snapshot-ingress/durable-actuator.txt"
+          grep -F 'test_abrupt_exit_after_actual_adapter_read_never_retries' "$RUNNER_TEMP/snapshot-ingress/durable-actuator.txt"
+          grep -F 'Ran 7 tests' "$RUNNER_TEMP/snapshot-ingress/durable-actuator.txt"
+          grep -Fx 'OK' "$RUNNER_TEMP/snapshot-ingress/durable-actuator.txt"
       - name: Qualify separated network and PostgreSQL authority
         run: |
           set -euo pipefail

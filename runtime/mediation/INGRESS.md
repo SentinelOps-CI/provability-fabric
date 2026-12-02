@@ -110,3 +110,23 @@ separately authenticated persistent operation inventory, including recovery
 and replay, and rejects substituted, mutated or missing proof. The disposable
 fixture uses its own provisioned public authority and cost; this does not
 establish production-independent trust roots or general model mediation.
+
+### Durable pre-effect actuator reservation (stacked candidate)
+
+The actuator now commits its exact grant, pending snapshot row, charge and
+monitor observation before invoking the external file-read adapter. Only the
+call that created this durable reservation proceeds to the read. Completion
+rechecks the exact pending row and bound observation, verifies the receipt,
+and atomically stores content/receipt. If a read, signature, commit or process
+fails after reservation, the row remains pending and further calls refuse it;
+no retry, automatic refund or fabricated commitment. Previously committed
+rows still recover verified historical bytes, including after ledger outage.
+This changes the former changed-file retry behavior intentionally. A native
+Linux subprocess fixture exits immediately after a real successful adapter
+read; the parent verifies the persistent pending row and that a repeated call
+never invokes the adapter. This is a conservative ambiguous-effect protocol
+on trusted local storage, not rollback protection, arbitrary-effect exactly
+once, independently authenticated reconciliation, or a guarantee that an
+operation under a different ID cannot reread the same resource. The coordinator
+can still forward retries to the actuator; the actuator refuses pending rows.
+No production deployment or original prompt-corpus qualification.
