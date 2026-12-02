@@ -113,8 +113,17 @@ mod tests {
         broker.approval_authority = Some(authority.clone());
         broker.approval_socket = Some(socket.clone());
         let submitted = std::str::from_utf8(&raw).unwrap();
-        let result = broker.submit_plan(submitted).await.unwrap();
+        let (result, package) = broker.submit_plan_with_approval(submitted).await.unwrap();
         assert!(result.valid && result.approved_steps.len() == 1);
+        let output = fixture.join("broker-approval.json");
+        crate::approval_handoff::publish(&output, &package.unwrap()).unwrap();
+        let package: serde_json::Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        assert_eq!(package["public"], meta["public"]);
+        assert_eq!(URL_SAFE_NO_PAD.decode(package["plan"].as_str().unwrap()).unwrap(), raw);
+        let envelope = serde_json::to_vec(&package["envelope"]).unwrap();
+        let now = crate::signed_approval::wall_now().unwrap();
+        assert!(authority.verify(&envelope, &raw, meta["started"].as_u64().unwrap(), now).unwrap().0.valid);
         assert_eq!(result.approved_steps[0].tool, "snapshot");
         assert!(broker.plans.read().await.get("plan").unwrap().is_some());
         assert!(broker.submit_plan(submitted).await.is_err());

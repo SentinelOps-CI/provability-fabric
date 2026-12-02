@@ -50,3 +50,7 @@ The dedicated durable-broker workflow additionally runs the actual signed Go-to-
 See [durable broker reservation](../../docs/security/durable-broker-reservation.md) for the threat model, residual assumptions and exact qualification scope.
 
 Apache-2.0.
+
+### Explicit operator handoff
+
+Optional `PF_BROKER_APPROVAL_OUT` names an absolute, previously absent file in a separately provisioned private local directory, not the reservation store. The broker exports only a verified positive approval package (public key, exact plan bytes as unpadded base64url, signed envelope); it does not issue a new authorization. Publication uses exclusive creation, file synchronization and parent-directory synchronization, with a snapshot-specific 8192-byte bound. An unsuccessful or interrupted publication consumes the original plan ID and must not be retried automatically. The plan may contain confidential application metadata: protect the output directory and do not upload real packages to logs or shared artifacts. The operator must independently provision the actuator's pinned approval digest and public authority. The package is not a proof of execution, rollback resistance or an automatically trusted grant.

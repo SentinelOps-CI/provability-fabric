@@ -17,6 +17,7 @@ mod approvals;
 mod utc_timestamp;
 mod signed_approval;
 mod approval_transport;
+mod approval_handoff;
 #[cfg(unix)]
 mod durable_plan_ids;
 #[cfg(not(unix))]
@@ -232,6 +233,11 @@ impl ToolBroker {
     }
 
     async fn submit_plan(&self, plan_json: &str) -> Result<KernelDecision> {
+        Ok(self.submit_plan_with_approval(plan_json).await?.0)
+    }
+
+    async fn submit_plan_with_approval(&self, plan_json: &str)
+        -> Result<(KernelDecision, Option<signed_approval::ApprovalPackage>)> {
         let start_time = Instant::now();
         anyhow::ensure!(!plan_json.is_empty() && plan_json.len() <= 256 * 1024, "Invalid submitted plan size");
         let authority = self.approval_authority.as_ref().context("Independent approval authority required")?;
@@ -245,13 +251,15 @@ impl ToolBroker {
         let body = socket.request(plan_json.as_bytes()).await?;
         histogram!("kernel_approval_transport_duration_seconds", start_time.elapsed().as_secs_f64());
         let now = signed_approval::wall_now()?;
-        let (decision, signed_expiry) = authority.verify(&body, plan_json.as_bytes(), started, now)?;
+        let (decision, signed_expiry, package) = authority.verify_and_package(&body, plan_json.as_bytes(), started, now)?;
         let expires_at = expires_at.min(Instant::now() + Duration::from_secs(signed_expiry - now));
 
         if decision.valid {
             anyhow::ensure!(Instant::now() < expires_at, "Approval expired before installation");
             Self::validate_approved_steps(plan_json, &decision.approved_steps)?;
-            self.plans.write().await.insert(plan_id, Some(ApprovedPlan {
+            let mut plans = self.plans.write().await;
+            anyhow::ensure!(Instant::now() < expires_at, "Approval expired while acquiring plan state");
+            plans.insert(plan_id, Some(ApprovedPlan {
                 tenant_id: Some(tenant_id), steps: decision.approved_steps.clone(), expires_at,
             }));
             info!("Plan approved with {} steps", decision.approved_steps.len());
@@ -261,7 +269,7 @@ impl ToolBroker {
             counter!("plans_rejected_total", 1);
         }
 
-        Ok(decision)
+        Ok((decision, package))
     }
 
     /// Test-only fixture injection; not a production approval entry point.
@@ -552,8 +560,12 @@ async fn main() -> Result<()> {
     let mut broker = ToolBroker::open(String::new(), std::path::Path::new(&root), &identity)?;
     broker.approval_authority = Some(authority);
     broker.approval_socket = Some(socket);
-    let decision = broker.submit_plan(std::str::from_utf8(&raw)?).await?;
+    let output = std::env::var_os("PF_BROKER_APPROVAL_OUT").map(std::path::PathBuf::from);
+    let (decision, package) = broker.submit_plan_with_approval(std::str::from_utf8(&raw)?).await?;
     anyhow::ensure!(decision.valid, "kernel approval refused");
+    if let Some(path) = output {
+        approval_handoff::publish(&path, &package.context("verified approval package missing")?)?;
+    }
     println!("approval verified; effect_status=not_executed");
     Ok(())
 }

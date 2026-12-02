@@ -67,7 +67,7 @@ pub struct Authority {
     tenant: String,
     subject: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope { payload: String, signature: String }
 #[derive(Deserialize)]
@@ -76,6 +76,14 @@ struct Claims {
     contract:String, deployment:String, policy_sha256:String,
     tenant:String, subject:String, plan_id:String, plan_sha256:String,
     issued_at:u64, expires_at:u64, decision:crate::KernelDecision,
+}
+/// Public verification material only. It is not a new trust root or an
+/// effect permit; the recipient must independently pin and verify it.
+#[derive(serde::Serialize)]
+pub struct ApprovalPackage {
+    public: String,
+    plan: String,
+    envelope: Envelope,
 }
 impl Authority {
     pub fn new(public:&str, deployment:String, policy:String, tenant:String, subject:String)->Result<Self> {
@@ -129,6 +137,21 @@ impl Authority {
             ensure!(claims.decision.approved_steps.is_empty(),"denial contains approved steps");
         }
         Ok((claims.decision,claims.expires_at))
+    }
+
+    pub fn verify_and_package(&self, raw: &[u8], submitted: &[u8], started: u64, now: u64)
+        -> Result<(crate::KernelDecision, u64, Option<ApprovalPackage>)> {
+        let (decision, expiry) = self.verify(raw, submitted, started, now)?;
+        let package = if decision.valid {
+            Some(ApprovalPackage {
+                public: hex::encode(self.public),
+                plan: URL_SAFE_NO_PAD.encode(submitted),
+                envelope: serde_json::from_value(parse(raw, MAX_RESPONSE)?)?,
+            })
+        } else {
+            None
+        };
+        Ok((decision, expiry, package))
     }
 }
 pub fn wall_now()->Result<u64> {

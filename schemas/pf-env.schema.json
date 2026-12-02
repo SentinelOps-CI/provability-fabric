@@ -54,6 +54,7 @@
     "PF_KERNEL_APPROVAL_TENANT": { "type": "string", "minLength": 1 },
     "PF_KERNEL_APPROVAL_SUBJECT": { "type": "string", "minLength": 1 },
     "PF_BROKER_PLAN_FILE": { "type": "string", "minLength": 1 },
+    "PF_BROKER_APPROVAL_OUT": { "type": "string", "pattern": "^/", "description": "Optional exclusive approval package output; separate private directory." },
     "PF_BROKER_RESERVATION_DIR": { "type": "string", "minLength": 1 },
     "PF_BROKER_RESERVATION_ID": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "DATABASE_URL": {
