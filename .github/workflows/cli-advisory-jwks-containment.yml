@@ -2,9 +2,11 @@
 name: CLI advisory and JWKS authority containment
 on:
   pull_request:
-    branches: [security/combined-rust-ledger-qualification-20261129]
+    branches: [security/combined-rust-ledger-qualification-20261129, security/consolidated-authority-integration-20261202]
     paths:
+      - 'core/cli/pf/**'
       - 'runtime/jwks-manager/**'
+      - 'Cargo.lock'
       - '.github/workflows/cli-advisory-jwks-containment.yml'
       - 'scripts/ci/verify_jwks_pruning.py'
 permissions:
@@ -25,33 +27,31 @@ jobs:
         with:
           go-version-file: core/cli/pf/go.mod
           cache: false
-      - name: Native CLI module resolution and actual tests
+      - name: Qualify exact imported native Go graph
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           out="$RUNNER_TEMP/cli-advisory"
           mkdir -p "$out"
           git rev-parse HEAD > "$out/source.txt"
-          go version > "$out/go-version.txt"
           cd core/cli/pf
-          go list -mod=readonly -m all > "$out/before.txt"
-          go get golang.org/x/oauth2@v0.27.0 google.golang.org/protobuf@v1.33.0 2>&1 | tee "$out/resolve.txt"
-          go mod tidy
-          go list -mod=readonly -m all > "$out/after.txt"
+          sha256sum go.mod go.sum > "$out/SHA256SUMS"
+          test "$(sha256sum go.mod | cut -d ' ' -f1)" = 12b44a5f3e726f0bc7ba9fe598cc1480c277238fa79b4534b8c8804e35701db6
+          test "$(sha256sum go.sum | cut -d ' ' -f1)" = bc4d9599d8d2a05ba33600a798044a65d5eb09d071ac553e61b0b26ef59a77b2
+          go list -mod=readonly -m all > "$out/modules.txt"
           test "$(go list -mod=readonly -m -f '{{.Version}}' golang.org/x/oauth2)" = v0.27.0
           test "$(go list -mod=readonly -m -f '{{.Version}}' google.golang.org/protobuf)" = v1.33.0
           go mod verify | tee "$out/verify.txt"
           go test -mod=readonly -count=1 ./... 2>&1 | tee "$out/tests.txt"
           go vet -mod=readonly ./... 2>&1 | tee "$out/vet.txt"
           go build -mod=readonly -o "$RUNNER_TEMP/pf-cli-candidate" .
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
           cp go.mod go.sum "$out/"
-          (cd "$out" && sha256sum go.mod go.sum > SHA256SUMS)
-          cd ../../..
-          git diff --binary > "$out/candidate.patch"
-          git diff --name-only | python3 -c 'import sys; s=set(sys.stdin.read().splitlines()); assert s and s <= {"core/cli/pf/go.mod","core/cli/pf/go.sum"}, s'
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: cli-native-advisory-resolution-${{ github.run_attempt }}
+          name: cli-native-advisory-import-${{ github.run_attempt }}
           path: ${{ runner.temp }}/cli-advisory/
           if-no-files-found: error
   jwks:
@@ -65,37 +65,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.98.1"
-      - name: Verify actual HTTP containment before changing dependency graph
+      - name: Verify exact imported JWT-pruned graph and actual HTTP containment
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           out="$RUNNER_TEMP/jwks-pruning"
           mkdir -p "$out"
           git rev-parse HEAD > "$out/source.txt"
-          cargo test --locked -p jwks-manager --bin jwks-manager http_transport_tests::test_loopback_dispatch_and_body_limit -- --exact --nocapture | tee "$out/http-before.txt"
-          grep -F '1 passed; 0 failed' "$out/http-before.txt"
-      - name: Native removal of unused JWT crate and exact graph verification
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/jwks-pruning"
-          cp Cargo.lock "$out/before.lock"
-          cargo metadata --locked --all-features --format-version 1 > "$out/before.json"
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path("runtime/jwks-manager/Cargo.toml")
-          s=p.read_text()
-          assert s.count('jsonwebtoken = "9.0"\n')==1
-          p.write_text(s.replace('jsonwebtoken = "9.0"\n',''))
-          PY
-          cargo metadata --all-features --format-version 1 > "$out/after.json"
-          python3 scripts/ci/verify_jwks_pruning.py "$out/before.lock" Cargo.lock "$out/after.json" | tee "$out/graph.txt"
-          cp Cargo.lock "$out/Cargo.lock"
-          cp runtime/jwks-manager/Cargo.toml "$out/jwks-Cargo.toml"
-          git diff --binary > "$out/candidate.patch"
-          (cd "$out" && sha256sum Cargo.lock jwks-Cargo.toml > SHA256SUMS)
-          cargo test --locked -p jwks-manager --bin jwks-manager http_transport_tests::test_loopback_dispatch_and_body_limit -- --exact --nocapture | tee "$out/http-after.txt"
-          grep -F '1 passed; 0 failed' "$out/http-after.txt"
+          sha256sum Cargo.lock runtime/jwks-manager/Cargo.toml > "$out/SHA256SUMS"
+          test "$(sha256sum Cargo.lock | cut -d ' ' -f1)" = fc5e465e9cd1c4db3b93758740be9a885a8b2d3da0121fe475da844ee4265b24
+          test "$(sha256sum runtime/jwks-manager/Cargo.toml | cut -d ' ' -f1)" = deb019d14bda2b74a24274fa9372d2fa114c08de13b0a913265bab578b7156dc
+          cargo metadata --locked --all-features --format-version 1 > "$out/metadata.json"
+          python3 -c 'import json,sys; assert not any(p["name"]=="jsonwebtoken" for p in json.load(open(sys.argv[1]))["packages"])' "$out/metadata.json"
+          cargo test --locked -p jwks-manager --bin jwks-manager http_transport_tests::test_loopback_dispatch_and_body_limit -- --exact --nocapture | tee "$out/http.txt"
+          grep -F '1 passed; 0 failed' "$out/http.txt"
           cargo check --locked -p jwks-manager
-          git diff --name-only | python3 -c 'import sys; assert set(sys.stdin.read().splitlines()) == {"Cargo.lock","runtime/jwks-manager/Cargo.toml"}'
+          git diff --exit-code -- Cargo.lock runtime/jwks-manager/Cargo.toml
       - name: Full dependency policy on native candidate
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -105,6 +90,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: jwks-native-pruning-${{ github.run_attempt }}
+          name: jwks-native-import-${{ github.run_attempt }}
           path: ${{ runner.temp }}/jwks-pruning/
           if-no-files-found: error

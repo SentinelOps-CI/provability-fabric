@@ -23,3 +23,5 @@ and preserves the generated lock/manifest evidence. Full existing cargo-deny
 policy still applies. This avoids an unnecessary major-version migration
 for unused code. Native graph removal and source containment qualification
 remain pending; do not infer a complete dependency or production release pass.
+
+Native run 46789431749 passed both jobs. Archives 15562896539 and 15562628861 were independently rehashed, all four native file hashes and Git blob identities verified. The Go graph changed oauth2, protobuf and cloud metadata, removed cloud compute; Rust removed exactly jsonwebtoken and simple_asn1 (563 -> 561 packages), with only the jwks-manager direct dependency list changed among surviving packages. Exact generated files are imported, with fresh locked tests, graph checks, tidy stability and cargo-deny required. No claim of a comprehensive vulnerability scan or functioning JWKS authority. The fixed Cargo.lock digest is specific to this candidate; a changed consolidated graph needs new independently verified identity, not a waiver.
