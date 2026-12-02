@@ -54,6 +54,30 @@ class CollectorTests(unittest.TestCase):
         with self.assertRaises(EvidenceError): self.invoke(bad=True)
         self.assertTrue(self.called)
 
+    def test_go_collector_semantic_composition(self):
+        plan=replace(self.plan,kind="go-test-json",expected=(("example/go",("TestOne",)),))
+        pin=plan_binding(self.signer.policy,plan)
+        provenance=replace(self.signer.policy,policy_sha256=pin)
+        execution=json.dumps({"contract":"pf-release-qualification-execution-v1","kind":plan.kind,
+            "source_commit":provenance.run.commit,"source_tree":plan.source_tree,
+            "workflow_sha256":plan.workflow_sha256,"toolchain_sha256":plan.toolchain_sha256,
+            "exits":{"execution":0}}).encode()
+        def run(terminal):
+            events=[("start",{}),("run",{"Test":"TestOne"}),(terminal,{"Test":"TestOne"}),("pass",{})]
+            log=b"".join(json.dumps({"Time":"2026-12-02T00:00:00Z","Package":"example/go",
+                "Action":action,**fields}).encode()+b"\n" for action,fields in events)
+            records=tuple(VerifiedMember(name,data,digest(data)) for name,data in
+                          (("execution.json",execution),("execution.log",log)))
+            members=tuple(MemberPolicy(r.name,len(r.data),r.sha256) for r in records)
+            raw=json.dumps(witness_bindings(provenance,plan,members,pin)|{
+                "started_at":(NOW-timedelta(minutes=2)).isoformat(),
+                "completed_at":(NOW-timedelta(minutes=1)).isoformat(),"issued_at":NOW.isoformat()}).encode()
+            sig=self.signer.sign(raw,key="other",domain=DOMAIN)
+            with patch("tools.ci.release_qualification_observation.retrieve_verified_contents",return_value=records):
+                return adjudicate(provenance,plan,members,pin,b"producer",b"sig",raw,sig,"fixture",now=NOW)
+        self.assertEqual(run("pass")["result"]["test_count"],1)
+        with self.assertRaises(EvidenceError): run("skip")
+
     def test_wrong_authority_or_checkout_never_retrieves(self):
         for changes,key in (({"checkout_tree":"0"*40},"other"),({"members_sha256":"0"*64},"other"),
                             ({"started_at":(NOW-timedelta(days=2)).isoformat()},"other"),(None,"trusted")):

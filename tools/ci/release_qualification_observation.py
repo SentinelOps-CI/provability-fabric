@@ -15,7 +15,7 @@ from tools.ci.github_run_evidence import _check, _timestamp
 from tools.ci.release_artifact_provenance import ProvenancePolicy, _verify_ed25519, retrieve_verified_contents
 from tools.ci.release_archive_contents import validate_members
 from tools.ci.release_source_binding import SourcePolicy, retrieve as retrieve_source
-from tools.ci.release_qualification import NPM_CASES, adjudicate_npm, adjudicate_libtest, adjudicate_lean_axioms, parse, digest
+from tools.ci.release_qualification import NPM_CASES, adjudicate_npm, adjudicate_libtest, adjudicate_lean_axioms, adjudicate_go_test, validate_go_population, parse, digest
 
 DOMAIN = b"PF-RELEASE-QUALIFICATION-OBSERVATION-V1\x00"
 ID = re.compile(r"[A-Za-z0-9_.:/-]{1,128}\Z")
@@ -46,7 +46,7 @@ def plan_binding(provenance, plan):
     _check(type(provenance) is ProvenancePolicy and type(plan) is QualificationPlan,
            "invalid qualification policy")
     p = provenance.bindings()
-    _check(type(plan.kind) is str and plan.kind in ("npm", "rust-libtest", "lean-axioms")
+    _check(type(plan.kind) is str and plan.kind in ("npm", "rust-libtest", "lean-axioms", "go-test-json")
            and type(plan.collector_id) is str and ID.fullmatch(plan.collector_id)
            and plan.collector_id != provenance.producer_id
            and type(plan.collector_public_key) is bytes and len(plan.collector_public_key) == 32
@@ -70,6 +70,8 @@ def plan_binding(provenance, plan):
                    for v in expected.values()), "invalid qualification population")
         if plan.kind == "rust-libtest":
             _check(set(expected) == {"tests"} and bool(expected["tests"]), "invalid native population")
+        elif plan.kind == "go-test-json":
+            validate_go_population(expected)
     static = {
         "contract":"pf-release-qualification-plan-v1",
         "kind":plan.kind, "repository":p["repository"], "repository_id":p["repository_id"],
@@ -161,6 +163,8 @@ def adjudicate(provenance, plan, members, trusted_plan_sha256, producer_statemen
         _check(set(exits)=={"execution"},"missing execution status")
         if plan.kind=="rust-libtest":
             result=adjudicate_libtest(data["execution.log"],dict(plan.expected)["tests"],exits["execution"])
+        elif plan.kind=="go-test-json":
+            result=adjudicate_go_test(data["execution.log"],dict(plan.expected),exits["execution"])
         else:
             result=adjudicate_lean_axioms(data["execution.log"],dict(plan.expected),exits["execution"])
     return {"kind":plan.kind,"plan_sha256":trusted_plan_sha256,"result":result}

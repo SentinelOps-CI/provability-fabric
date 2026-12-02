@@ -3,7 +3,7 @@ import json
 import unittest
 from tools.ci.github_run_evidence import EvidenceError
 from tools.ci.release_qualification import (
-    NPM_CASES, SEVERITIES, adjudicate_npm, adjudicate_libtest, adjudicate_lean_axioms, digest,
+    NPM_CASES, SEVERITIES, adjudicate_npm, adjudicate_libtest, adjudicate_lean_axioms, adjudicate_go_test, digest,
 )
 
 def encode(value):
@@ -59,6 +59,33 @@ class QualificationTests(unittest.TestCase):
                     raw.replace(b"0 failed",b"1 failed"),raw+raw):
             with self.assertRaises(EvidenceError): adjudicate_libtest(bad,expected,0)
         with self.assertRaises(EvidenceError): adjudicate_libtest(raw,expected,1)
+
+    def test_go_exact_uncached_event_lifecycle(self):
+        def row(action, pkg="example/a", **fields):
+            return {"Time":"2026-12-02T00:00:00Z","Action":action,"Package":pkg,**fields}
+        events=[row("start"),row("start","example/b"),
+                row("run",Test="TestA"),row("pause",Test="TestA"),
+                row("run","example/b",Test="TestB"),row("pass","example/b",Test="TestB"),
+                row("pass","example/b"),row("cont",Test="TestA"),
+                row("output",Test="TestA",Output="ok\n"),row("pass",Test="TestA"),row("pass")]
+        def stream(rows):
+            return b"".join(encode(r)+b"\n" for r in rows)
+        expected={"example/a":("TestA",),"example/b":("TestB",)}
+        raw=stream(events)
+        self.assertEqual(adjudicate_go_test(raw,expected,0)["test_count"],2)
+        for bad in (events[:-1], events+[row("start")],
+                    events[:2]+events[3:],events[:8]+[row("skip",Test="TestA")]+events[9:],
+                    events[:8]+[row("fail",Test="TestA")]+events[9:],
+                    events[:8]+[row("output",Output="ok example/a (cached)\n")]+events[8:],
+                    events[:2]+[row("run",Test="Other")]+events[2:],
+                    events[:6]+[row("pass","example/b",Test="TestB")]+events[6:]):
+            with self.subTest(bad=bad), self.assertRaises(EvidenceError):
+                adjudicate_go_test(stream(bad),expected,0)
+        for bad in (raw[:-1],raw+b'{"Time":"2026-12-02T00:00:00Z","Action":"start","Action":"pass","Package":"example/a"}\n'):
+            with self.assertRaises(EvidenceError):
+                adjudicate_go_test(bad,expected,0)
+        with self.assertRaises(EvidenceError): adjudicate_go_test(raw,expected,1)
+        with self.assertRaises(EvidenceError): adjudicate_go_test(raw,{"example/a":("TestA",)},0)
 
     def test_formal_exact_declarations_and_axioms(self):
         raw = b"'PF.a' depends on axioms: [propext]\n'PF.b' does not depend on any axioms\n"

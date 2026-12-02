@@ -172,3 +172,7 @@ authenticates the collector, verifies provider source binding, adjudicates the
 authenticated archive and rechecks the provider binding before returning.
 It refuses observed source drift and never produces a publication verdict.
 The original individual semantic entry point remains a partial diagnostic.
+
+### Uncached Go native transcript adjudication
+
+The release qualification consumer now accepts a bounded JSON event stream from an independently specified Go test population. It requires exact package and test names, start/run/pass lifecycle, valid pause/continue transitions, package completion and process exit zero. Cached, skipped, failed, duplicate, omitted and unexpected tests reject. The signed collector and source-bound path use the same fixed semantic consumer. A dedicated PR-only native smoke runs all seven Go DSSE tests with count=1, readonly module resolution and the repository checkout. This extends the native obligation coverage; it is not a complete release test inventory, a proof of executed command semantics, or production collector authentication. The production fence is unchanged.

@@ -35,6 +35,7 @@ on:
       - "tools/ci/release_source_binding.py"
       - "tests/test_release_source_binding.py"
       - "core/lean-libs/Runtime/ReleaseEvidence.lean"
+      - "core/crypto/dsse/**"
       - "docs/security/release-evidence-contract.md"
   workflow_dispatch:
     inputs:
@@ -132,6 +133,33 @@ jobs:
           print(adjudicate_libtest((root/"libtest.log").read_bytes(),expected,int((root/"libtest.exit").read_text())))
           PY
           git diff --exit-code -- Cargo.lock
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/crypto/dsse/go.mod
+          cache: false
+      - name: Execute exact native Go DSSE test inventory
+        env:
+          GOWORK: "off"
+          GOFLAGS: ""
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-transcript-smoke"
+          go version > "$dir/go-version.txt"
+          status=0
+          (cd core/crypto/dsse && go test -mod=readonly -count=1 -json .) > "$dir/go-test.jsonl" 2> "$dir/go-test.stderr" || status=$?
+          printf '%s\n' "$status" > "$dir/go-test.exit"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from tools.ci.release_qualification import adjudicate_go_test
+          root=Path(os.environ["RUNNER_TEMP"])/"release-transcript-smoke"
+          expected={"github.com/provability-fabric/core/crypto/dsse":(
+              "TestVerifyFixtureEnvelope","TestEnforceDSSEDefaultAndOptOut",
+              "TestRejectUnsignedWhenUnset","TestStructuralPassWhenOptOut",
+              "TestRejectTamperedPayload","TestRejectTamperedSignature","TestVersionedResultHashSignature")}
+          print(adjudicate_go_test((root/"go-test.jsonl").read_bytes(),expected,int((root/"go-test.exit").read_text())))
+          PY
+          git diff --exit-code -- core/crypto/dsse
       - name: Compile abstract release model and adjudicate exact axiom output
         if: ${{ !cancelled() }}
         run: |

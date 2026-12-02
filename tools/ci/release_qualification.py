@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 
-from tools.ci.github_run_evidence import EvidenceError, _check, _json_object
+from tools.ci.github_run_evidence import EvidenceError, _check, _json_object, _timestamp
 
 MAX = 16 * 1024 * 1024
 SEVERITIES = ("info", "low", "moderate", "high", "critical")
@@ -161,3 +161,87 @@ def adjudicate_lean_axioms(raw, expected, exit_code):
         seen[match[1]] = axioms
     _check(set(seen) == set(expected), "missing formal declarations")
     return {"declaration_count":len(seen),"log_sha256":digest(raw)}
+
+# The supported profile is uncached go test -json with a fixed package and
+# test inventory. Build events are outside this deliberately narrow profile.
+GO_PACKAGE = re.compile(r"[A-Za-z0-9_./-]{1,512}\Z")
+GO_TEST = re.compile(r"[A-Za-z0-9_./:-]{1,512}\Z")
+
+
+def validate_go_population(expected):
+    _check(type(expected) is dict and 0 < len(expected) <= 1024
+           and all(type(pkg) is str and GO_PACKAGE.fullmatch(pkg)
+                   and type(tests) is tuple and bool(tests)
+                   and all(type(t) is str and GO_TEST.fullmatch(t) for t in tests)
+                   and len(set(tests)) == len(tests)
+                   for pkg, tests in expected.items())
+           and sum(len(tests) for tests in expected.values()) <= 100000,
+           "invalid Go test population")
+
+
+def adjudicate_go_test(raw, expected, exit_code):
+    """Validate a bounded Go JSON event stream against an independent plan.
+
+    Parallel events and package interleaving are permitted, not cached,
+    skipped, failed, missing or repeated test instances. An authenticated
+    transcript is still a collector assertion, not proof of test semantics.
+    """
+    validate_go_population(expected)
+    _check(type(exit_code) is int and exit_code == 0, "Go test process failed")
+    text = _log(raw)
+    _check(text.endswith("\n"), "truncated Go event stream")
+    states = {}
+    planned = {pkg: set(tests) for pkg, tests in expected.items()}
+    completed = set()
+    total = 0
+    for line in text.splitlines():
+        total += 1
+        _check(total <= 1000000 and bool(line), "invalid Go event population")
+        row = parse(line.encode("utf-8"))
+        _check({"Time","Action","Package"} <= set(row)
+               and set(row) <= {"Time","Action","Package","Test","Elapsed","Output"},
+               "invalid Go event fields")
+        _timestamp(row["Time"])
+        pkg, action = row["Package"], row["Action"]
+        _check(type(pkg) is str and pkg in planned and pkg not in completed
+               and type(action) is str and action in
+               ("start","run","pause","cont","output","pass"),
+               "unexpected Go package or action")
+        test = row.get("Test")
+        _check("Test" not in row or (type(test) is str and test in planned[pkg]),
+               "unexpected Go test name")
+        if "Elapsed" in row:
+            elapsed = row["Elapsed"]
+            _check(action == "pass" and type(elapsed) in (int,float)
+                   and 0 <= elapsed < 86400, "invalid Go elapsed time")
+        if action == "start":
+            _check(pkg not in states and test is None and "Output" not in row,
+                   "duplicate or invalid Go package start")
+            states[pkg] = {}
+            continue
+        _check(pkg in states, "Go event before package start")
+        tests = states[pkg]
+        if action == "output":
+            _check(type(row.get("Output")) is str
+                   and (test is None or tests.get(test) in ("running","paused")),
+                   "invalid Go output event")
+            if test is None:
+                _check("(cached)" not in row["Output"] and "[no test files]" not in row["Output"],
+                       "cached or empty Go invocation")
+            continue
+        _check("Output" not in row, "unexpected Go output field")
+        if test is None:
+            _check(action == "pass" and set(tests) == planned[pkg]
+                   and all(state == "passed" for state in tests.values()),
+                   "incomplete Go package execution")
+            completed.add(pkg)
+            continue
+        prior = tests.get(test)
+        transition = {"run": (None,"running"), "pause": ("running","paused"),
+                      "cont": ("paused","running"), "pass": ("running","passed")}
+        _check(action in transition and prior == transition[action][0],
+               "invalid Go test lifecycle")
+        tests[test] = transition[action][1]
+    _check(completed == set(planned), "missing Go package completion")
+    return {"package_count":len(completed), "test_count":sum(map(len,planned.values())),
+            "log_sha256":digest(raw)}
