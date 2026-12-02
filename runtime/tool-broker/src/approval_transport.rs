@@ -83,9 +83,31 @@ mod tests {
         let socket = ApprovalSocket::from_env().unwrap();
         let wrong = ApprovalSocket::new(socket.path.clone(), socket.issuer_uid.checked_add(1).unwrap()).unwrap();
         assert!(wrong.request(&raw).await.is_err());
+        // The real server intentionally provisions a different broker UID
+        // for this connection, while the client pins the correct issuer.
+        assert!(socket.request(&raw).await.is_err());
         let mut changed = raw.clone();
         changed.push(b' ');
         assert!(socket.request(&changed).await.is_err());
+        // Exact expected server dispositions are checked independently by Go.
+        for packet in [
+            0_u32.to_be_bytes().to_vec(),
+            ((crate::signed_approval::MAX_PLAN + 1) as u32).to_be_bytes().to_vec(),
+            [4_u32.to_be_bytes().as_slice(), b"x"].concat(),
+            [1_u32.to_be_bytes().as_slice(), b"xy"].concat(),
+        ] {
+            timeout(Duration::from_secs(5), async {
+                let mut stream = UnixStream::connect(&socket.path).await.unwrap();
+                assert_eq!(stream.peer_cred().unwrap().uid(), socket.issuer_uid);
+                let _ = stream.write_all(&packet).await;
+                let _ = stream.shutdown().await;
+                let mut byte = [0_u8; 1];
+                match stream.read(&mut byte).await {
+                    Ok(0) | Err(_) => (),
+                    Ok(_) => panic!("invalid request received response bytes"),
+                }
+            }).await.unwrap();
+        }
         let store = Store::new();
         let mut broker = ToolBroker::open(String::new(), &store.0, ID).unwrap();
         broker.approval_authority = Some(authority.clone());

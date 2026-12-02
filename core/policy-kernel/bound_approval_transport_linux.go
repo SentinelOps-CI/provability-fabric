@@ -12,7 +12,7 @@ import (
 	"net"
 	"time"
 
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
 const maxApprovalResponse = 384 * 1024
@@ -31,10 +31,10 @@ func ServeBoundApprovalConn(conn *net.UnixConn, issuer *BoundApprovalIssuer, bro
 	if err != nil {
 		return err
 	}
-	var peer *unix.Ucred
+	var peer *syscall.Ucred
 	var peerErr error
 	if err := raw.Control(func(fd uintptr) {
-		peer, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+		peer, peerErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
 	}); err != nil || peerErr != nil || peer == nil || peer.Uid != brokerUID {
 		return errors.New("approval peer refused")
 	}
