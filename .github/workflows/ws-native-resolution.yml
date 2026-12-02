@@ -5,6 +5,9 @@ on:
     branches: [security/combined-rust-ledger-qualification-20261129]
     paths:
       - 'scripts/ci/verify_ws_resolution.py'
+      - 'package-lock.json'
+      - 'runtime/ledger/package*.json'
+      - 'demos/verifiable-mcp-fraud/package*.json'
       - '.github/workflows/ws-native-resolution.yml'
 permissions:
   contents: read
@@ -19,10 +22,11 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Native exact patch resolution in all installation roots
+      - name: Verify exact recovered native patch and lock stability
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/ws-evidence"
@@ -31,14 +35,14 @@ jobs:
           node --version > "$out/node.txt"
           npm --version > "$out/npm.txt"
           npm view ws@8.23.0 dist --json > "$out/registry.json"
-          (cd runtime/ledger && npm install ws@8.23.0 --save-exact --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-          git archive HEAD core/sdk/typescript demos/verifiable-mcp-fraud .dockerignore | tar -x -C "$RUNNER_TEMP/ws-demo"
-          (cd "$RUNNER_TEMP/ws-demo/demos/verifiable-mcp-fraud" && npm install ws@8.23.0 --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund)
-          cp "$RUNNER_TEMP/ws-demo/demos/verifiable-mcp-fraud/"package{,-lock}.json demos/verifiable-mcp-fraud/
-          python3 scripts/ci/verify_ws_resolution.py "$out/registry.json"
-          git diff --binary > "$out/candidate.patch"
+          python3 scripts/ci/verify_ws_resolution.py "$out/registry.json" | tee "$out/graph-check.txt"
+          git diff a02b9689dbfc0cc2f659e6828753d3300ed165b8 -- package-lock.json runtime/ledger/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/candidate.patch"
           sha256sum package-lock.json runtime/ledger/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/SHA256SUMS"
+          git archive HEAD package.json package-lock.json runtime/ledger core/sdk/typescript demos/verifiable-mcp-fraud .dockerignore | tar -x -C "$RUNNER_TEMP/ws-demo"
+          (cd "$RUNNER_TEMP/ws-demo/runtime/ledger" && npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
+          (cd "$RUNNER_TEMP/ws-demo" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
+          (cd "$RUNNER_TEMP/ws-demo/demos/verifiable-mcp-fraud" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
+          (cd "$RUNNER_TEMP/ws-demo" && sha256sum -c "$out/SHA256SUMS")
       - name: Native ledger dependency and execution qualification
         run: |
           set -euo pipefail
@@ -74,7 +78,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/ws-evidence"
           mkdir -p "$out/locks"
-          git diff --binary > "$out/candidate.patch"
+          git diff a02b9689dbfc0cc2f659e6828753d3300ed165b8 -- package-lock.json runtime/ledger/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/candidate.patch"
           cp package-lock.json "$out/locks/workspace-lock.json"
           cp runtime/ledger/package-lock.json "$out/locks/ledger-lock.json"
           cp runtime/ledger/package.json "$out/locks/ledger-manifest.json"
@@ -83,6 +87,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: ws-native-resolution-evidence
+          name: ws-native-resolution-evidence-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ws-evidence/
           if-no-files-found: error

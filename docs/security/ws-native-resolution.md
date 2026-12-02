@@ -21,3 +21,21 @@ hash; after import, update that explicit expected hash from the native
 artifact, then rerun the original full qualification and RBAC gates.
 
 Source: https://github.com/advisories/GHSA-37g9-w4hg-h9qr
+
+## Recovered candidate import (draft only)
+
+Run 46776577139 produced artifact 15557271897, whose downloaded archive
+SHA-256 is 20f87ef7ba9c535b10754295e5da1f41e5b60a3b251dff3f366e336995e6b759.
+The first run rejected at the graph-shape check, before compilation or audits:
+npm relocated ws from the workspace root to runtime/ledger/node_modules/ws.
+The retained patch contains only the three ws lock entries, two direct pins,
+that exact relocation and addition of the MIT license field in the standalone
+ledger entry. Independent inspection verified all five raw file hashes and
+Git blob identities. Import these exact bytes on this draft only. The revised
+checker constructs the entire expected graph from the immutable baseline,
+allows only that exact relocation with no other ws consumer, and pins all
+five SHA-256 values. Native resolution stability, actual install/build/tests,
+HTTP/stdio and full/production audits are still required. The original
+rejected run is retained, and no claim of historical successful qualification
+is made. The demo's historical lock digest is updated to the recovered exact
+new digest; its original native and audit gates remain intact.
