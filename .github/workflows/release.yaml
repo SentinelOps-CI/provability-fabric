@@ -86,6 +86,85 @@ jobs:
       - name: Verify signed artifact provenance with disposable Ed25519 keys
         run: python3 -m unittest discover -s tests -p test_release_artifact_provenance.py -v
 
+  native-formal-consumer-smoke:
+    name: Actual native and formal transcript consumer smoke (not release qualification)
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - name: Record actual checkout and toolchain
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-transcript-smoke"
+          mkdir -p "$dir"
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          { git rev-parse HEAD; git rev-parse HEAD^{tree}; rustc -Vv; cargo -V; sha256sum Cargo.lock rust-toolchain.toml lean-toolchain .github/workflows/release.yaml core/lean-libs/Runtime/ReleaseEvidence.lean; } > "$dir/checkout.txt"
+      - name: Execute exact native DSSE test inventory
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-transcript-smoke"
+          status=0
+          CARGO_TERM_COLOR=never cargo test --locked -p pf-dsse --lib -- --test-threads=1 > "$dir/libtest.log" 2> "$dir/libtest.stderr" || status=$?
+          printf '%s\n' "$status" > "$dir/libtest.exit"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from tools.ci.release_qualification import adjudicate_libtest
+          root=Path(os.environ["RUNNER_TEMP"])/"release-transcript-smoke"
+          expected=tuple("verify::tests::"+name for name in (
+              "verify_fixture_envelope","enforce_dsse_default_and_opt_out",
+              "reject_receipt_without_trust_root_when_unset","structural_pass_when_opt_out",
+              "reject_tampered_signature"))
+          print(adjudicate_libtest((root/"libtest.log").read_bytes(),expected,int((root/"libtest.exit").read_text())))
+          PY
+          git diff --exit-code -- Cargo.lock
+      - name: Compile abstract release model and adjudicate exact axiom output
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-transcript-smoke"
+          test -d "$dir"
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v4.2.1/elan-init.sh | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          toolchain="$(tr -d '\n\r' < lean-toolchain)"
+          test "$toolchain" = leanprover/lean4:v4.7.0
+          elan toolchain install "$toolchain"
+          lean --version > "$dir/lean-version.txt"
+          status=0
+          lean -DwarningAsError=true core/lean-libs/Runtime/ReleaseEvidence.lean > "$dir/lean.log" 2> "$dir/lean.stderr" || status=$?
+          printf '%s\n' "$status" > "$dir/lean.exit"
+          test ! -s "$dir/lean.stderr"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from tools.ci.release_qualification import adjudicate_lean_axioms
+          root=Path(os.environ["RUNNER_TEMP"])/"release-transcript-smoke"
+          expected={"PF.Runtime.ReleaseEvidence."+name:axioms for name,axioms in (
+              ("valid_iff",("propext",)),
+              ("approval_sound",("propext","Quot.sound")),
+              ("approval_complete",("propext","Quot.sound")),
+              ("missing_coverage_rejects",()))}
+          print(adjudicate_lean_axioms((root/"lean.log").read_bytes(),expected,int((root/"lean.exit").read_text())))
+          PY
+          git diff --exit-code
+      - name: Retain actual transcripts, exit codes and checkout identities
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-transcript-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-transcript-smoke/
+          if-no-files-found: error
+
   github-metadata-smoke:
     name: Historical GitHub API metadata smoke (not release qualification)
     if: github.event_name == 'pull_request'
