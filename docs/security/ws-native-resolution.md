@@ -39,3 +39,12 @@ HTTP/stdio and full/production audits are still required. The original
 rejected run is retained, and no claim of historical successful qualification
 is made. The demo's historical lock digest is updated to the recovered exact
 new digest; its original native and audit gates remain intact.
+
+The qualification uses independent disposable ledger-workspace and demo
+archives to preserve their original resolution contexts. It also imports
+only the three audit implementation/test/workflow blobs from #477 revision
+05376a0bfbe6aeb748d3436208117d1622ae3f65. Run 46777135512 passed the audit
+contract tests and actual capture, then correctly rejected the vulnerable
+ledger graph; no historical lockfile is imported from #477. The current
+candidate already contains the newer SDK cross-spawn override and lock, but
+its fresh standalone SDK audit is still required.

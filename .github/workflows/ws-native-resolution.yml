@@ -38,15 +38,23 @@ jobs:
           python3 scripts/ci/verify_ws_resolution.py "$out/registry.json" | tee "$out/graph-check.txt"
           git diff a02b9689dbfc0cc2f659e6828753d3300ed165b8 -- package-lock.json runtime/ledger/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/candidate.patch"
           sha256sum package-lock.json runtime/ledger/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/SHA256SUMS"
-          git archive HEAD package.json package-lock.json runtime/ledger core/sdk/typescript demos/verifiable-mcp-fraud .dockerignore | tar -x -C "$RUNNER_TEMP/ws-demo"
-          (cd "$RUNNER_TEMP/ws-demo/runtime/ledger" && npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
-          (cd "$RUNNER_TEMP/ws-demo" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
+          mkdir -p "$RUNNER_TEMP/ws-ledger"
+          git archive HEAD package.json package-lock.json runtime/ledger core/sdk/typescript | tar -x -C "$RUNNER_TEMP/ws-ledger"
+          git archive HEAD core/sdk/typescript demos/verifiable-mcp-fraud .dockerignore | tar -x -C "$RUNNER_TEMP/ws-demo"
+          (cd "$RUNNER_TEMP/ws-ledger/runtime/ledger" && npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
+          (cd "$RUNNER_TEMP/ws-ledger" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
           (cd "$RUNNER_TEMP/ws-demo/demos/verifiable-mcp-fraud" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
-          (cd "$RUNNER_TEMP/ws-demo" && sha256sum -c "$out/SHA256SUMS")
+          for file in package-lock.json runtime/ledger/package{,-lock}.json; do
+            cmp "$file" "$RUNNER_TEMP/ws-ledger/$file"
+          done
+          for file in demos/verifiable-mcp-fraud/package{,-lock}.json; do
+            cmp "$file" "$RUNNER_TEMP/ws-demo/$file"
+          done
       - name: Native ledger dependency and execution qualification
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/ws-evidence"
+          node --test scripts/ledger_dependency_audit.test.mjs
           node scripts/check_npm_lockfile_parity.mjs
           node scripts/ledger_dependency_audit.mjs "$out/ledger-audit"
           node scripts/ledger_dependency_audit.mjs "$out/ledger-audit" --gate
