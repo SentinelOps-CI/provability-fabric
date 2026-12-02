@@ -78,13 +78,13 @@ class ProvenancePolicy:
         }
 
 
-def _verify_ed25519(public_key, statement, signature):
+def _verify_ed25519(public_key, statement, signature, *, domain=DOMAIN):
     """No caller-provided executable, algorithm, flags, path, or key selection."""
     try:
         with TemporaryDirectory(prefix="pf-provenance-") as directory:
             root = Path(directory)
             (root / "key.der").write_bytes(ED25519_SPKI_PREFIX + public_key)
-            (root / "statement").write_bytes(DOMAIN + statement)
+            (root / "statement").write_bytes(domain + statement)
             (root / "signature").write_bytes(signature)
             result = subprocess.run(
                 ["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER",

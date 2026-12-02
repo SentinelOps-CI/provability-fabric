@@ -38,14 +38,8 @@ def _natural(value):
     return type(value) is int and 0 <= value <= 2**63 - 1
 
 
-def adjudicate(policy, raw, *, now):
-    """Reject partial inventories, ambiguous data and historical threshold misses.
-
-    Expected case IDs must originate in a trusted population inventory, not in
-    the producer's report. Latency uses integer microseconds and nearest-rank
-    quantiles. Error threshold is 0.1 percent, not a 0.1 fraction.
-    """
-    _check(type(policy) is MeasurementPolicy and policy.obligation in METRICS
+def validate_policy(policy, *, now):
+    _check(type(policy) is MeasurementPolicy and type(policy.obligation) is str and policy.obligation in METRICS
            and type(policy.source_commit) is str and re.fullmatch(r"[0-9a-f]{40}", policy.source_commit)
            and type(policy.deployment_id) is str and ID.fullmatch(policy.deployment_id),
            "invalid measurement policy")
@@ -59,6 +53,17 @@ def adjudicate(policy, raw, *, now):
     _check(type(expected) is tuple and 0 < len(expected) <= MAX_ROWS
            and all(type(k) is str and ID.fullmatch(k) for k in expected)
            and len(set(expected)) == len(expected), "invalid population inventory")
+
+
+def adjudicate(policy, raw, *, now):
+    """Reject partial inventories, ambiguous data and historical threshold misses.
+
+    Expected case IDs must originate in a trusted population inventory, not in
+    the producer's report. Latency uses integer microseconds and nearest-rank
+    quantiles. Error threshold is 0.1 percent, not a 0.1 fraction.
+    """
+    validate_policy(policy, now=now)
+    expected = policy.expected_cases
     _check(type(raw) is bytes and 0 < len(raw) <= MAX_BYTES, "invalid measurement bytes")
     try:
         report = json.loads(raw.decode("utf-8"), object_pairs_hook=_json_object)
