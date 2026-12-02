@@ -2,7 +2,7 @@
 name: Durable broker reservation (candidate)
 on:
   pull_request:
-    branches: [security/main-rust-consolidation-20261129]
+    branches: [security/main-rust-consolidation-20261129, security/snapshot-durable-pre-effect-20261202, security/combined-rust-ledger-qualification-20261129]
     paths:
       - 'runtime/tool-broker/src/**'
       - 'core/policy-kernel/**'
@@ -123,10 +123,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p tool-broker durable_plan_ids::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/reservation.txt"
-          grep -F '5 passed; 0 failed; 1 ignored' "$RUNNER_TEMP/reservation.txt"
+          grep -F '6 passed; 0 failed; 1 ignored' "$RUNNER_TEMP/reservation.txt"
           cargo test --locked -p tool-broker signed_approval::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/signed-approval.txt"
           grep -F '2 passed; 0 failed; 1 ignored' "$RUNNER_TEMP/signed-approval.txt"
           cargo test --locked -p tool-broker -- --test-threads=1
+          cargo test --locked -p tool-broker
           cargo check --locked -p tool-broker
           git diff --exit-code -- Cargo.lock
       - uses: actions/upload-artifact@v4

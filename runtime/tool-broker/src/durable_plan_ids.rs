@@ -16,10 +16,32 @@ use std::{
 
 const MAX_RESERVATIONS: usize = 65_536;
 
+// The Linux flock belongs to the open file description, not a particular
+// descriptor. Concurrent fork/exec or a duplicated descriptor can temporarily
+// keep that description alive after the original File closes. Release on
+// orderly destruction, including partially constructed store error paths.
+// Abrupt process termination still relies on the kernel's descriptor cleanup.
+struct ExclusiveWriter(File);
+
+impl ExclusiveWriter {
+    fn acquire(file: File) -> Result<Self> {
+        file.try_lock().context("reservation store already locked or unavailable")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for ExclusiveWriter {
+    fn drop(&mut self) {
+        // No store operations remain: the final owner is being destroyed.
+        // If unlock fails, closing the descriptor is still fail-closed.
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct ReservationStore {
     root: PathBuf,
     directory: File,
-    _exclusive: File,
+    _exclusive: ExclusiveWriter,
     count: Mutex<usize>,
 }
 
@@ -42,8 +64,9 @@ impl ReservationStore {
         let directory = File::open(root)?;
         let lock_path = root.join("writer.lock");
         private_regular(&lock_path, owner)?;
-        let exclusive = OpenOptions::new().read(true).write(true).open(lock_path)?;
-        exclusive.try_lock().context("reservation store already locked or unavailable")?;
+        let exclusive = ExclusiveWriter::acquire(
+            OpenOptions::new().read(true).write(true).open(lock_path)?
+        )?;
         let identity = root.join("identity");
         private_regular(&identity, owner)?;
         let mut raw = Vec::new();
@@ -122,6 +145,29 @@ mod tests {
         assert!(store.reserve("plan-a", b"one").is_err());
         store.reserve("plan-b", b"two").unwrap();
         assert!(ReservationStore::open(&f.0, &"b".repeat(64)).is_err());
+        drop(store);
+        // Exercise identity refusal after acquisition, not just contention.
+        assert!(ReservationStore::open(&f.0, &"b".repeat(64)).is_err());
+        assert!(ReservationStore::open(&f.0, ID).is_ok());
+    }
+
+    #[test]
+    fn orderly_drop_releases_lock_with_live_duplicate_descriptor() {
+        let f = Fixture::new();
+        let store = ReservationStore::open(&f.0, ID).unwrap();
+        store.reserve("consumed", b"original").unwrap();
+        // try_clone shares the underlying open file description, as does
+        // descriptor inheritance during a concurrent fork/exec interval.
+        let inherited = store._exclusive.0.try_clone().unwrap();
+        assert!(ReservationStore::open(&f.0, ID).is_err());
+        drop(store);
+        let reopened = ReservationStore::open(&f.0, ID).unwrap();
+        assert!(reopened.reserve("consumed", b"original").is_err());
+        assert!(ReservationStore::open(&f.0, ID).is_err());
+        drop(inherited);
+        assert!(ReservationStore::open(&f.0, ID).is_err());
+        drop(reopened);
+        assert!(ReservationStore::open(&f.0, ID).is_ok());
     }
 
     #[test]
