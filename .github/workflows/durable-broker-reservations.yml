@@ -26,7 +26,7 @@ jobs:
         with:
           go-version-file: core/policy-kernel/go.mod
           cache-dependency-path: core/policy-kernel/go.sum
-      - name: Resolve missing Go module checksums in isolated candidate
+      - name: Verify native Go checksum stability in isolated candidate
         env:
           GOWORK: "off"
           GOPROXY: "https://proxy.golang.org"
@@ -48,10 +48,10 @@ jobs:
           import sys
           from pathlib import Path
           before, after = (set(Path(p).read_text().splitlines()) for p in sys.argv[1:])
-          assert before <= after, "previous checksum removed or changed"
-          assert after - before, "missing expected checksum repair"
-          print("added checksums", len(after - before))
+          assert before == after, "tracked checksum graph drift"
+          print("locked checksum population", len(after))
           PY
+          cmp go.sum "$out/before.sum"
           go mod verify | tee "$out/verify.txt"
           go list -mod=readonly -m all > "$out/modules.txt"
           cp go.mod go.sum "$out/"
