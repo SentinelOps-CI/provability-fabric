@@ -9,6 +9,7 @@ on:
       - 'runtime/sidecar-watcher/Dockerfile'
       - 'services/evidence-service/Dockerfile'
       - '.github/workflows/pinned-core-images.yml'
+      - 'scripts/ci/verify_pinned_base_platforms.py'
 permissions:
   contents: read
 jobs:
@@ -91,6 +92,7 @@ jobs:
           esac
           mkdir -p "$RUNNER_TEMP/pinned-core"
           { git rev-parse HEAD; uname -m; docker version; grep '^FROM ' "$DOCKERFILE"; } > "$RUNNER_TEMP/pinned-core/environment.txt"
+          python3 scripts/ci/verify_pinned_base_platforms.py "$DOCKERFILE" "$ARCH" "$RUNNER_TEMP/pinned-core/registry"
           docker build --platform "linux/$ARCH" --pull --progress plain -f "$DOCKERFILE" -t "pf-pinned-$NAME:ci" "$CONTEXT" 2>&1 | tee "$RUNNER_TEMP/pinned-core/build.log"
           docker image inspect "pf-pinned-$NAME:ci" > "$RUNNER_TEMP/pinned-core/image-inspect.json"
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "pf-pinned-$NAME:ci")" = "linux/$ARCH"

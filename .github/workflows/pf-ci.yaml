@@ -58,6 +58,8 @@ env:
   GO_VERSION: "1.23"
   RUST_VERSION: "1.98.1"
   KIND_VERSION: "v0.20.0"
+  KUBECTL_VERSION: "v1.27.3"
+  KIND_NODE_IMAGE: "kindest/node:v1.27.3@sha256:3966ac761ae0136263ffdb6cfd4db23ef8a83cba8a463690e98317add2c9ba72"
   HELM_VERSION: "v3.13.0"
 
 jobs:
@@ -142,14 +144,7 @@ jobs:
           sudo apt-get install -y curl jq
           docker version
 
-          curl -Lo ./kind https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64
-          chmod +x ./kind && sudo mv ./kind /usr/local/bin/kind
-
-          curl -Lo kubectl "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-          chmod +x kubectl && sudo mv kubectl /usr/local/bin/kubectl
-
-          curl -sSL https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz | tar xz
-          sudo mv linux-amd64/helm /usr/local/bin/helm
+          bash tools/ci/install_kube_ci_tools.sh "$KIND_VERSION" "$KUBECTL_VERSION" "$HELM_VERSION"
 
       - name: Install Python dependencies
         run: |
@@ -171,7 +166,7 @@ jobs:
           - role: worker
           - role: worker
           EOF
-          kind create cluster --name "${{ inputs.kind_cluster_name }}" --config kind-config.yaml
+          kind create cluster --name "${{ inputs.kind_cluster_name }}" --config kind-config.yaml --image "$KIND_NODE_IMAGE"
           kubectl wait --for=condition=Ready node --all --timeout=300s
 
       - name: Build runtime images

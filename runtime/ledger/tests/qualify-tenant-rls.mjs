@@ -147,7 +147,33 @@ try {
     assert.deepEqual(await snapshot(a), empty);
     assert.deepEqual(await snapshot(b), empty);
   });
-  assert.equal(checks.length, 9);
+  await check('disposable RLS mutation exposes cross-tenant row and restoration denies it', async () => {
+    // The owner and restricted serving login are independent connections.
+    // Only the explicit loopback disposable database above is eligible.
+    const before = await owner.$queryRaw`SELECT relrowsecurity FROM pg_class
+      WHERE oid = 'public."Capsule"'::regclass`;
+    assert.deepEqual(before, [{ relrowsecurity: true }]);
+    const [target] = await owner.$queryRaw`SELECT current_database() AS name`;
+    assert.equal(target.name, 'pf_ledger_fixture');
+    const probe = () => scoped(a, 'a', tx => tx.capsule.findMany({
+      where: { hash: 'rls-hash-b' }, select: { hash: true, tenantId: true },
+    }));
+    assert.deepEqual(await probe(), []);
+    try {
+      // Committed DDL, only in this throwaway DB; otherwise another connection
+      // would wait on the uncommitted ACCESS EXCLUSIVE lock.
+      await owner.$executeRaw`ALTER TABLE "Capsule" DISABLE ROW LEVEL SECURITY`;
+      assert.deepEqual(await probe(), [{ hash: 'rls-hash-b', tenantId: 'rls-b' }]);
+    } finally {
+      await owner.$executeRaw`ALTER TABLE "Capsule" ENABLE ROW LEVEL SECURITY`;
+    }
+    assert.deepEqual(await probe(), []);
+    const after = await owner.$queryRaw`SELECT relrowsecurity FROM pg_class
+      WHERE oid = 'public."Capsule"'::regclass`;
+    assert.deepEqual(after, before);
+    assert.equal((await owner.capsule.findUniqueOrThrow({ where: { hash: 'rls-hash-b' } })).tenantId, 'rls-b');
+  });
+  assert.equal(checks.length, 10);
   console.log(JSON.stringify({ checks, qualified: true, boundary: 'native PostgreSQL policies and transaction helper; production HTTP integration excluded' }));
 } finally {
   await Promise.all(clients.map(client => client.$disconnect()));

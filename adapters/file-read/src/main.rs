@@ -40,21 +40,21 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Parse command line arguments
     let args: Vec<String> = env::args().collect();
-    if args.len() != 2 {
-        eprintln!("Usage: {} <file_path>", args[0]);
-        process::exit(1);
-    }
-
-    let file_path = &args[1];
+    let (file_path, expected_digest) = match args.as_slice() {
+        [_, path] => (path.as_str(), None),
+        [_, mode, path, digest] if mode == "--bound-json" => {
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err("Expected lowercase SHA-256 digest".into());
+            }
+            (path.as_str(), Some(digest.as_str()))
+        }
+        _ => return Err("Usage: fileread-adapter <path> OR --bound-json <path> <sha256>".into()),
+    };
 
     // Create effect signature
     let effect_signature = FileReadEffect {
-        allowed_paths: vec![
-            "/tmp".to_string(),
-            "/var/log".to_string(),
-            "/proc".to_string(),
-        ],
-        max_file_size: 100 * 1024 * 1024, // 100MB max
+        allowed_paths: vec![env::var("PF_FILE_READ_ROOT").map_err(|_| "Explicit PF_FILE_READ_ROOT required")?],
+        max_file_size: if expected_digest.is_some() { 64 * 1024 } else { 100 * 1024 * 1024 },
         allowed_extensions: vec![],       // Allow all extensions for this example
         read_only: true,
         max_read_operations: 1000,
@@ -78,6 +78,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Execute file read (no witness for this example)
     match adapter.execute(file_path, None) {
         Ok(response) => {
+            if let Some(expected) = expected_digest {
+                if response.checksum != expected {
+                    return Err("Content digest mismatch".into());
+                }
+                // Only the verified snapshot is emitted. Do not emit partial
+                // content, witness claims, path metadata or diagnostic previews.
+                let result = serde_json::json!({
+                    "type": "bound_file_snapshot",
+                    "sha256": response.checksum,
+                    "size": response.content.len(),
+                    "content": response.content
+                });
+                println!("{}", serde_json::to_string(&result)?);
+                return Ok(());
+            }
             println!("File Read Response:");
             println!("File Size: {} bytes", response.file_size);
             println!("Checksum: {}", response.checksum);

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Linux effect role isolation (disposable reference)
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129, security/signed-effect-authority-20261130]
+    paths:
+      - 'runtime/mediation/**'
+      - 'tests/test_signed_role_isolation.py'
+      - 'tests/fixtures/signed_role_client.py'
+      - '.github/workflows/signed-role-isolation.yml'
+permissions:
+  contents: read
+jobs:
+  role-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify distinct Linux UIDs, peer credentials and committed effect recovery
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          sudo --non-interactive python3 -m unittest discover -s tests -p 'test_signed_role_isolation.py' -v

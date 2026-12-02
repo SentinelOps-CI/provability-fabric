@@ -64,6 +64,7 @@
   "overrides": {
     "@apollo/server": {
       "@graphql-tools/utils": "12.1.0"
-    }
+    },
+    "cross-spawn@^7.0.0": "7.1.0"
   }
 }

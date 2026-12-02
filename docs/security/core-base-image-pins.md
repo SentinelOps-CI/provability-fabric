@@ -25,3 +25,10 @@ inspection and executable hash are retained per architecture. Image IDs
 are local configuration identities, not registry publication digests.
 Native build and binary inspection do not establish functional equivalence,
 publisher provenance, OS package immutability or advisory clearance.
+
+The follow-up also re-fetches each exact pinned index and independently
+checks the raw SHA-256, unique native platform descriptor, child manifest
+SHA-256 and size, and its config/layer descriptor identities before building.
+The native registry evidence is retained beside image/binary metadata.
+This does not rehash each registry layer, independently attest the publisher,
+or establish a signed publication; the builder remains trusted.
