@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Native ws advisory remediation experiment
+on:
+  pull_request:
+    branches: [security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'scripts/ci/verify_ws_resolution.py'
+      - '.github/workflows/ws-native-resolution.yml'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      npm_config_engine_strict: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Native exact patch resolution in all installation roots
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ws-evidence"
+          mkdir -p "$out" "$RUNNER_TEMP/ws-demo"
+          git rev-parse HEAD > "$out/source-sha.txt"
+          node --version > "$out/node.txt"
+          npm --version > "$out/npm.txt"
+          npm view ws@8.23.0 dist --json > "$out/registry.json"
+          (cd runtime/ledger && npm install ws@8.23.0 --save-exact --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          git archive HEAD core/sdk/typescript demos/verifiable-mcp-fraud .dockerignore | tar -x -C "$RUNNER_TEMP/ws-demo"
+          (cd "$RUNNER_TEMP/ws-demo/demos/verifiable-mcp-fraud" && npm install ws@8.23.0 --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund)
+          cp "$RUNNER_TEMP/ws-demo/demos/verifiable-mcp-fraud/"package{,-lock}.json demos/verifiable-mcp-fraud/
+          python3 scripts/ci/verify_ws_resolution.py "$out/registry.json"
+          git diff --binary > "$out/candidate.patch"
+          sha256sum package-lock.json runtime/ledger/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/SHA256SUMS"
+      - name: Native ledger dependency and execution qualification
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ws-evidence"
+          node scripts/check_npm_lockfile_parity.mjs
+          node scripts/ledger_dependency_audit.mjs "$out/ledger-audit"
+          node scripts/ledger_dependency_audit.mjs "$out/ledger-audit" --gate
+          npm ci -w provability-fabric-ledger --include-workspace-root=false --no-audit --no-fund
+          node scripts/verify_ledger_graphql_resolution.cjs
+          (cd runtime/ledger && npm run prisma:generate && npm run typecheck:server && npm run build && npm test -- --runInBand && node --input-type=module < ../../scripts/qualify_ledger_graphql_http.mjs)
+          docker build -t pf-ws-ledger:ci runtime/ledger
+          docker run --rm --entrypoint node pf-ws-ledger:ci -e 'if (require("ws/package.json").version !== "8.23.0") process.exit(1)'
+          npm ci -w @provability-fabric/core-sdk-typescript --include-workspace-root=false --no-audit --no-fund
+          npm test -w @provability-fabric/core-sdk-typescript -- --runInBand
+      - name: Native demo dependency and execution qualification
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ws-evidence"
+          cd "$RUNNER_TEMP/ws-demo"
+          (cd core/sdk/typescript && npm ci --no-audit --no-fund && npm run build)
+          (cd demos/verifiable-mcp-fraud && npm ci --no-audit --no-fund && npm run build && npm run lint && timeout 90s node --test tests/mcp-stdio.test.mjs | tee "$out/demo-stdio.txt")
+          grep -Eq '^# pass [1-9][0-9]*$' "$out/demo-stdio.txt"
+          (cd demos/verifiable-mcp-fraud && npm audit --json --audit-level=moderate > "$out/demo-all.json")
+          (cd demos/verifiable-mcp-fraud && npm audit --omit=dev --json --audit-level=moderate > "$out/demo-production.json")
+          docker build -f demos/verifiable-mcp-fraud/Dockerfile -t pf-ws-demo:ci .
+          docker run --rm --entrypoint node pf-ws-demo:ci -e 'if (require("ws/package.json").version !== "8.23.0") process.exit(1)'
+          cmp demos/verifiable-mcp-fraud/package-lock.json "$GITHUB_WORKSPACE/demos/verifiable-mcp-fraud/package-lock.json"
+          cd "$GITHUB_WORKSPACE"
+          sha256sum -c "$out/SHA256SUMS"
+      - name: Retain native manifests, locks and diagnostics
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ws-evidence"
+          mkdir -p "$out/locks"
+          git diff --binary > "$out/candidate.patch"
+          cp package-lock.json "$out/locks/workspace-lock.json"
+          cp runtime/ledger/package-lock.json "$out/locks/ledger-lock.json"
+          cp runtime/ledger/package.json "$out/locks/ledger-manifest.json"
+          cp demos/verifiable-mcp-fraud/package-lock.json "$out/locks/demo-lock.json"
+          cp demos/verifiable-mcp-fraud/package.json "$out/locks/demo-manifest.json"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ws-native-resolution-evidence
+          path: ${{ runner.temp }}/ws-evidence/
+          if-no-files-found: error
