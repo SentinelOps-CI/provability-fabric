@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+name: FIFO bounded history and performance qualification
+on:
+  pull_request:
+    branches: [security/main-rust-consolidation-20261129, main]
+    paths:
+      - 'runtime/sidecar-watcher/src/concurrency.rs'
+      - 'runtime/sidecar-watcher/examples/queue_performance_diagnostic.rs'
+      - 'runtime/sidecar-watcher/formal/ShortSectionMutex.lean'
+      - '.github/workflows/fifo-history-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  abstract-lock-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check finite lock-transition model with pinned Lean
+        env:
+          ELAN_INIT_REF: v4.2.1
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_INIT_REF}/elan-init.sh" | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          toolchain="$(tr -d '\n\r' < lean-toolchain)"
+          elan toolchain install "$toolchain"
+          lean --version
+          lean -DwarningAsError=true runtime/sidecar-watcher/formal/ShortSectionMutex.lean | tee "$RUNNER_TEMP/fifo-lean-axioms.txt"
+          grep -F 'PF.Sidecar.ShortSectionMutex.reachable_exclusive' "$RUNNER_TEMP/fifo-lean-axioms.txt"
+          grep -F 'PF.Sidecar.ShortSectionMutex.invalid_acquisition_detected' "$RUNNER_TEMP/fifo-lean-axioms.txt"
+          if grep -Fq sorryAx "$RUNNER_TEMP/fifo-lean-axioms.txt"; then exit 1; fi
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record environment
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fifo-history"
+          { git rev-parse HEAD; rustc --version --verbose; uname -a; lscpu; } > "$RUNNER_TEMP/fifo-history/environment.txt"
+      - name: Native FIFO regression and bounded concurrent histories
+        run: |
+          set -euo pipefail
+          cargo test --locked -p sidecar-watcher --lib concurrency::tests -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/fifo-history/native.txt"
+          grep -F 'PASS: 128 completed MPMC histories' "$RUNNER_TEMP/fifo-history/native.txt"
+          grep -F 'PASS: 16000 contended critical sections, try-lock and unwind controls' "$RUNNER_TEMP/fifo-history/native.txt"
+      - name: Preserve original release thresholds
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p sidecar-watcher --lib test_performance_benchmark -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/fifo-history/release.txt"
+          grep -F '5 passed; 0 failed' "$RUNNER_TEMP/fifo-history/release.txt"
+      - name: Measure exact-binary factorial diagnostics even after rejection
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p sidecar-watcher --lib concurrency::tests::test_fifo_release_factorial_diagnostics -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/fifo-history/factorial.txt"
+          python3 - <<'PY'
+          import csv, itertools, os, re
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "fifo-history"
+          text = (root / "factorial.txt").read_text()
+          rows = re.findall(r"PF_FIFO_FACTOR,([^\r\n]+)", text)
+          parsed = list(csv.reader(rows))
+          expected = set(itertools.product(("mutex", "candidate", "crossbeam"), ("i32", "usize"), ("arc", "stack"), ("opaque", "direct"), map(str, range(15))))
+          assert len(parsed) == 360 and {tuple(r[:5]) for r in parsed} == expected
+          assert all(len(r) == 7 and int(r[5]) > 0 and int(r[6]) > 0 for r in parsed)
+          with (root / "factorial.csv").open("w", newline="") as f:
+              out = csv.writer(f)
+              out.writerow(("backend", "value_type", "wrapper", "reference", "round", "push_ns", "pop_ns"))
+              out.writerows(parsed)
+          print("PASS: 360 factorial timing pairs, all FIFO outputs verified")
+          PY
+      - name: Measure contended workload diagnostics even after rejection
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p sidecar-watcher --lib concurrency::tests::test_fifo_contended_diagnostics -- --ignored --exact --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/fifo-history/contended.txt"
+          python3 - <<'PY'
+          import csv, os, re
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "fifo-history"
+          rows = list(csv.reader(re.findall(r"PF_FIFO_CONTENDED,([^\r\n]+)", (root / "contended.txt").read_text())))
+          backends = ("candidate", "crossbeam", "parking_lot", "sync_channel")
+          expected = {(b, str(p), str(c), str(r)) for b in backends for p,c in ((1,1),(4,1),(4,4)) for r in range(6)}
+          assert len(rows) == 72 and {tuple(row[:4]) for row in rows} == expected
+          for row in rows:
+              assert len(row) == 10
+              p, c, r, total, elapsed, minimum, maximum, push_retries, pop_retries = map(int, row[1:])
+              assert total == p * 5000 and elapsed > 0
+              assert 0 <= minimum <= maximum <= total
+              assert minimum * c <= total <= maximum * c
+              assert push_retries >= 0 and pop_retries >= 0
+          with (root / "contended.csv").open("w", newline="") as f:
+              out = csv.writer(f)
+              out.writerow(("backend", "producers", "consumers", "round", "deliveries", "elapsed_ns", "min_consumer_deliveries", "max_consumer_deliveries", "push_retries", "pop_retries"))
+              out.writerows(rows)
+          print("PASS: 72 complete contention records")
+          log = (root / "contended.txt").read_text()
+          assert "PASS: 10240 sequential bounded traces" in log
+          seq = list(csv.reader(re.findall(r"PF_FIFO_ALTERNATIVE_SEQ,([^\r\n]+)", log)))
+          assert len(seq) == 24
+          assert {tuple(row[:2]) for row in seq} == {(b, str(r)) for b in backends for r in range(6)}
+          assert all(len(row) == 4 and int(row[2]) > 0 and int(row[3]) > 0 for row in seq)
+          with (root / "alternative-sequential.csv").open("w", newline="") as f:
+              out = csv.writer(f)
+              out.writerow(("backend", "round", "push_ns", "pop_ns"))
+              out.writerows(seq)
+          print("PASS: 24 complete alternative sequential measurements")
+          PY
+      - name: Collect paired diagnostics even after failed release gate
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo run --release --locked -p sidecar-watcher --example queue_performance_diagnostic | tee "$RUNNER_TEMP/fifo-history/paired.csv"
+          python3 - <<'PY'
+          import csv, os
+          from pathlib import Path
+          rows = list(csv.DictReader((Path(os.environ["RUNNER_TEMP"]) / "fifo-history/paired.csv").open()))
+          expected = {(name, state, str(i)) for name in ("production", "std_mutex", "parking_lot_reference", "sequential_control", "crossbeam_arrayqueue") for state in ("fresh", "warm") for i in range(31)}
+          observed = [(r["implementation"], r["allocation_state"], r["round"]) for r in rows]
+          assert len(observed) == 310 and set(observed) == expected
+          assert all(int(r["push_ns"]) > 0 and int(r["pop_ns"]) > 0 for r in rows)
+          PY
+          git diff --exit-code -- Cargo.lock
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: fifo-history-${{ matrix.runner }}-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/fifo-history
+          if-no-files-found: error

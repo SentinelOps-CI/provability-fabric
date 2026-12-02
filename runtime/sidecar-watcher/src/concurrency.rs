@@ -16,56 +16,122 @@
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{hash_map::RandomState, VecDeque};
+use parking_lot::lock_api::{GuardNoSend, Mutex as ApiMutex, RawMutex};
+use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bounded mutex-protected FIFO (legacy type name).
+// Experimental raw lock for short, preallocated FIFO critical sections.
+// Keep this private: no user callbacks, blocking work or allocation while held.
+// lock_api owns the data access and RAII guard; only the atomic lock word is
+// implemented here. This is an unfair mutex, not a lock-free algorithm.
+struct ShortSectionMutex(AtomicBool);
+
+impl ShortSectionMutex {
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) {
+        let mut attempts = 0usize;
+        loop {
+            // Test-and-test-and-set avoids repeatedly writing a contended line.
+            if !self.0.load(Ordering::Relaxed) && self.try_lock() {
+                return;
+            }
+            if attempts < 32 {
+                std::hint::spin_loop();
+            } else if attempts < 40 {
+                thread::yield_now();
+            } else {
+                // A preempted holder must not leave waiters spinning forever.
+                // Sleep is a scheduling hint, not a fairness or latency guarantee.
+                thread::sleep(Duration::from_micros(50));
+            }
+            attempts = attempts.saturating_add(1);
+        }
+    }
+}
+
+// SAFETY: The only successful acquisition is an atomic false-to-true CAS.
+// No second acquisition can succeed until the holder releases the word.
+// Acquire synchronizes with the preceding Release store, publishing protected
+// data. Relaxed observations never confer ownership. lock_api pairs unlock
+// with its unique RAII guard, including during unwind. GuardNoSend keeps
+// ownership thread-local. Neither lock path can panic after taking ownership.
+unsafe impl RawMutex for ShortSectionMutex {
+    const INIT: Self = Self(AtomicBool::new(false));
+    type GuardMarker = GuardNoSend;
+
+    #[inline(always)]
+    fn lock(&self) {
+        if !self.try_lock() {
+            self.lock_slow();
+        }
+    }
+
+    #[inline(always)]
+    fn try_lock(&self) -> bool {
+        self.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    #[inline(always)]
+    unsafe fn unlock(&self) {
+        // SAFETY: RawMutex's caller contract requires the current acquisition.
+        self.0.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Bounded concurrent FIFO, using an experimental short-section mutex.
+/// Historical type name retained for source compatibility; no lock-free,
+/// starvation-free or worst-case time guarantee is claimed.
 ///
-/// Preserve the historical power-of-two slot capacity and one reserved slot.
-/// Ownership moves out on pop; unused slots never retain consumed events.
+/// Preserve rounded capacity, reserved slot and ownership semantics.
+/// The deque is preallocated to the usable limit; accepted pushes never grow
+/// it and pop transfers ownership outside the critical section.
 pub struct LockFreeRingBuffer<T> {
-    buffer: Mutex<VecDeque<T>>,
+    buffer: ApiMutex<ShortSectionMutex, VecDeque<T>>,
     capacity: usize,
 }
 
 impl<T: Default + Clone> LockFreeRingBuffer<T> {
-    /// Create a ring buffer with power-of-two storage capacity.
     pub fn new(capacity: usize) -> Self {
         let actual_capacity = capacity.next_power_of_two();
         Self {
-            buffer: Mutex::new(VecDeque::with_capacity(actual_capacity)),
+            buffer: ApiMutex::new(VecDeque::with_capacity(actual_capacity - 1)),
             capacity: actual_capacity,
         }
     }
 
-    /// Report configured buffer capacity, including the reserved slot.
     pub fn slot_capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Enqueue an item, returning ownership unchanged if the queue is full.
     #[inline(always)]
     pub fn push(&self, item: T) -> Result<(), T> {
-        let mut buffer = self.buffer.lock();
-        if buffer.len() >= self.capacity - 1 {
-            return Err(item);
+        let mut queue = self.buffer.lock();
+        if queue.len() == self.capacity - 1 {
+            Err(item)
+        } else {
+            queue.push_back(item);
+            Ok(())
         }
-        buffer.push_back(item);
-        Ok(())
     }
 
-    /// Remove the oldest item, transferring ownership to the consumer.
     #[inline(always)]
     pub fn pop(&self) -> Option<T> {
         self.buffer.lock().pop_front()
     }
 
-    /// Exact size at the point of lock acquisition.
+    /// Linearizable observation; this does not reserve a subsequent operation.
     #[inline(always)]
     pub fn len(&self) -> usize {
         self.buffer.lock().len()
@@ -73,16 +139,16 @@ impl<T: Default + Clone> LockFreeRingBuffer<T> {
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.buffer.lock().is_empty()
+        self.len() == 0
     }
 
     #[inline(always)]
     pub fn is_full(&self) -> bool {
-        self.buffer.lock().len() >= self.capacity - 1
+        self.len() == self.capacity - 1
     }
 }
 
-/// Event ingress using a bounded mutex-protected FIFO.
+/// Event ingress using a bounded concurrent FIFO.
 pub struct EventIngress<T> {
     ring_buffer: Arc<LockFreeRingBuffer<T>>,
     worker_handles: Vec<thread::JoinHandle<()>>,
@@ -406,6 +472,56 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn short_section_mutex_exclusion_publication_and_unwind() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mutex = ApiMutex::<ShortSectionMutex, usize>::new(0);
+        let guard = mutex.lock();
+        assert!(mutex.try_lock().is_none());
+        thread::scope(|scope| {
+            let held = scope.spawn(|| assert!(mutex.try_lock().is_none()));
+            held.join().unwrap();
+        });
+        drop(guard);
+
+        // Exercise guard drop during unwind. The increment is committed before
+        // panic, so the next acquisition must see it and be able to progress.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut guard = mutex.lock();
+            *guard = 1;
+            panic!("intentional guard unwind");
+        }));
+        assert!(result.is_err());
+        assert_eq!(*mutex.try_lock().expect("released on unwind"), 1);
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mutex = Arc::new(mutex);
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let active = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let (mutex, barrier, active) =
+                    (Arc::clone(&mutex), Arc::clone(&barrier), Arc::clone(&active));
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..2000 {
+                        let mut guard = mutex.lock();
+                        // The separate atomic is an independent overlap oracle.
+                        assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                        *guard += 1;
+                        assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
+                    }
+                }));
+            }
+            for handle in handles { handle.join().unwrap(); }
+            assert_eq!(*mutex.lock(), 16001);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(15)).expect("raw mutex exclusion campaign failed or stalled");
+        println!("PASS: 16000 contended critical sections, try-lock and unwind controls");
+    }
+
+    #[test]
     fn test_lock_free_ring_buffer() {
         let buffer = LockFreeRingBuffer::new(8);
 
@@ -540,6 +656,131 @@ mod tests {
         let mut sorted = consumed;
         sorted.sort_unstable();
         assert_eq!(sorted, (0..4000).collect::<Vec<_>>());
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum QueueOp {
+        Push(usize),
+        Pop,
+        Len,
+        Empty,
+        Full,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum QueueResult {
+        Push(Result<(), usize>),
+        Pop(Option<usize>),
+        Len(usize),
+        Bool(bool),
+    }
+
+    #[derive(Clone, Debug)]
+    struct HistoryEntry {
+        start: usize,
+        end: usize,
+        op: QueueOp,
+        result: QueueResult,
+    }
+
+    fn model_step(model: &mut Vec<usize>, limit: usize, op: QueueOp) -> QueueResult {
+        match op {
+            QueueOp::Push(value) if model.len() == limit => QueueResult::Push(Err(value)),
+            QueueOp::Push(value) => {
+                model.push(value);
+                QueueResult::Push(Ok(()))
+            }
+            QueueOp::Pop => QueueResult::Pop(if model.is_empty() {
+                None
+            } else {
+                Some(model.remove(0))
+            }),
+            QueueOp::Len => QueueResult::Len(model.len()),
+            QueueOp::Empty => QueueResult::Bool(model.is_empty()),
+            QueueOp::Full => QueueResult::Bool(model.len() == limit),
+        }
+    }
+
+    // Exhaustive linearization search for a completed bounded history. Only
+    // reorder overlapping operations; completed-before-invoked order is fixed.
+    fn linearizable(history: &[HistoryEntry], limit: usize, used: u16, model: Vec<usize>) -> bool {
+        if used.count_ones() as usize == history.len() {
+            return true;
+        }
+        for (i, entry) in history.iter().enumerate() {
+            let bit = 1u16 << i;
+            if used & bit != 0 || history.iter().enumerate().any(|(j, prev)| {
+                used & (1u16 << j) == 0 && prev.end < entry.start
+            }) {
+                continue;
+            }
+            let mut next = model.clone();
+            if model_step(&mut next, limit, entry.op) == entry.result
+                && linearizable(history, limit, used | bit, next)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn test_mpmc_bounded_histories() {
+        use std::sync::{Barrier, atomic::AtomicUsize};
+
+        // Nonvacuity: a completed successful pop on an initially empty queue
+        // cannot be explained by any sequential ordering.
+        assert!(!linearizable(&[HistoryEntry {
+            start: 0, end: 1, op: QueueOp::Pop, result: QueueResult::Pop(Some(99)),
+        }], 1, 0, Vec::new()));
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for seed in 0..128usize {
+                let capacity = [1usize, 2, 4, 8][seed % 4];
+                let queue = LockFreeRingBuffer::new(capacity);
+                let clock = AtomicUsize::new(0);
+                let barrier = Barrier::new(3);
+                let history = thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for actor in 0..3 {
+                        let (queue, clock, barrier) = (&queue, &clock, &barrier);
+                        handles.push(scope.spawn(move || {
+                            barrier.wait();
+                            let mut local = Vec::new();
+                            for step in 0..3 {
+                                let choice = (seed / 4 + actor * 3 + step * 7) % 5;
+                                let op = match choice {
+                                    0 => QueueOp::Push(actor * 3 + step),
+                                    1 => QueueOp::Pop,
+                                    2 => QueueOp::Len,
+                                    3 => QueueOp::Empty,
+                                    _ => QueueOp::Full,
+                                };
+                                let start = clock.fetch_add(1, Ordering::SeqCst);
+                                let result = match op {
+                                    QueueOp::Push(value) => QueueResult::Push(queue.push(value)),
+                                    QueueOp::Pop => QueueResult::Pop(queue.pop()),
+                                    QueueOp::Len => QueueResult::Len(queue.len()),
+                                    QueueOp::Empty => QueueResult::Bool(queue.is_empty()),
+                                    QueueOp::Full => QueueResult::Bool(queue.is_full()),
+                                };
+                                let end = clock.fetch_add(1, Ordering::SeqCst);
+                                local.push(HistoryEntry { start, end, op, result });
+                                thread::yield_now();
+                            }
+                            local
+                        }));
+                    }
+                    handles.into_iter().flat_map(|handle| handle.join().unwrap()).collect::<Vec<_>>()
+                });
+                assert_eq!(history.len(), 9);
+                assert!(linearizable(&history, capacity - 1, 0, Vec::new()),
+                    "seed={seed} capacity={capacity} history={history:?}");
+            }
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(15)).expect("bounded history campaign failed or stalled");
+        println!("PASS: 128 completed MPMC histories, including size/full/empty observations");
     }
 
     #[test]
@@ -692,6 +933,344 @@ mod tests {
 
         // Shutdown
         ingress.shutdown().unwrap();
+    }
+
+    // Diagnostic only. Keep the original release test and its threshold intact.
+    // Factor value width, allocation wrapper, and per-call reference opacity in
+    // the SAME optimized test binary; compare the historical mutex backend.
+    #[test]
+    #[ignore = "explicit release-only diagnostic; run via FIFO qualification"]
+    fn test_fifo_release_factorial_diagnostics() {
+        assert!(!cfg!(debug_assertions), "release build required");
+        const N: usize = 100_000;
+        const ROUNDS: usize = 15;
+        struct MutexReference<T> {
+            inner: parking_lot::Mutex<std::collections::VecDeque<T>>,
+            limit: usize,
+        }
+        impl<T> MutexReference<T> {
+            fn new(n: usize) -> Self {
+                let slots = n.next_power_of_two();
+                Self { inner: parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(slots)),
+                    limit: slots - 1 }
+            }
+            #[inline(always)]
+            fn push(&self, value: T) -> Result<(), T> {
+                let mut q = self.inner.lock();
+                if q.len() >= self.limit { Err(value) } else { q.push_back(value); Ok(()) }
+            }
+            #[inline(always)]
+            fn pop(&self) -> Option<T> { self.inner.lock().pop_front() }
+            #[inline(always)]
+            fn is_empty(&self) -> bool { self.inner.lock().is_empty() }
+        }
+        // Preserve the previous candidate as an independent same-binary control.
+        struct CrossbeamReference<T>(Option<crossbeam_queue::ArrayQueue<T>>);
+        impl<T> CrossbeamReference<T> {
+            fn new(n: usize) -> Self {
+                let limit = n.next_power_of_two() - 1;
+                Self((limit != 0).then(|| crossbeam_queue::ArrayQueue::new(limit)))
+            }
+            #[inline(always)]
+            fn push(&self, value: T) -> Result<(), T> {
+                match &self.0 { Some(queue) => queue.push(value), None => Err(value) }
+            }
+            #[inline(always)]
+            fn pop(&self) -> Option<T> { self.0.as_ref().and_then(crossbeam_queue::ArrayQueue::pop) }
+            #[inline(always)]
+            fn is_empty(&self) -> bool { self.0.as_ref().is_none_or(|q| q.is_empty()) }
+        }
+        macro_rules! run {
+            ($queue:expr, $ty:ty, $opaque:expr) => {{
+                let queue = $queue;
+                let start = Instant::now();
+                for i in 0..N {
+                    let value = std::hint::black_box(i as $ty);
+                    let result = if $opaque {
+                        std::hint::black_box(&queue).push(value)
+                    } else { queue.push(value) };
+                    assert!(result.is_ok());
+                }
+                let push = start.elapsed().as_nanos();
+                let start = Instant::now();
+                for i in 0..N {
+                    let result = if $opaque {
+                        std::hint::black_box(&queue).pop()
+                    } else { queue.pop() };
+                    assert_eq!(std::hint::black_box(result), Some(i as $ty));
+                }
+                let pop = start.elapsed().as_nanos();
+                assert!(queue.is_empty());
+                (push, pop)
+            }};
+        }
+        macro_rules! case {
+            ($backend:ident, $ty:ty, $arc:expr, $opaque:expr) => {
+                if $arc {
+                    run!(Arc::new($backend::<$ty>::new(N)), $ty, $opaque)
+                } else {
+                    run!($backend::<$ty>::new(N), $ty, $opaque)
+                }
+            };
+        }
+        // Rotate all 24 cells per round to reduce ordering bias. No warm-up,
+        // no sample deletion, no threshold adjudication from these diagnostics.
+        for round in 0..ROUNDS {
+            for offset in 0..24 {
+                let cell = (round + offset) % 24;
+                let backend = cell / 8;
+                let wide = cell & 4 != 0;
+                let arc = cell & 2 != 0;
+                let opaque = cell & 1 != 0;
+                let (push, pop) = match cell {
+                    0 => case!(LockFreeRingBuffer, i32, false, false),
+                    1 => case!(LockFreeRingBuffer, i32, false, true),
+                    2 => case!(LockFreeRingBuffer, i32, true, false),
+                    3 => case!(LockFreeRingBuffer, i32, true, true),
+                    4 => case!(LockFreeRingBuffer, usize, false, false),
+                    5 => case!(LockFreeRingBuffer, usize, false, true),
+                    6 => case!(LockFreeRingBuffer, usize, true, false),
+                    7 => case!(LockFreeRingBuffer, usize, true, true),
+                    8 => case!(MutexReference, i32, false, false),
+                    9 => case!(MutexReference, i32, false, true),
+                    10 => case!(MutexReference, i32, true, false),
+                    11 => case!(MutexReference, i32, true, true),
+                    12 => case!(MutexReference, usize, false, false),
+                    13 => case!(MutexReference, usize, false, true),
+                    14 => case!(MutexReference, usize, true, false),
+                    15 => case!(MutexReference, usize, true, true),
+                    16 => case!(CrossbeamReference, i32, false, false),
+                    17 => case!(CrossbeamReference, i32, false, true),
+                    18 => case!(CrossbeamReference, i32, true, false),
+                    19 => case!(CrossbeamReference, i32, true, true),
+                    20 => case!(CrossbeamReference, usize, false, false),
+                    21 => case!(CrossbeamReference, usize, false, true),
+                    22 => case!(CrossbeamReference, usize, true, false),
+                    23 => case!(CrossbeamReference, usize, true, true),
+                    _ => unreachable!(),
+                };
+                println!("PF_FIFO_FACTOR,{},{},{},{},{},{},{}",
+                    ["candidate", "mutex", "crossbeam"][backend],
+                    if wide { "usize" } else { "i32" },
+                    if arc { "arc" } else { "stack" },
+                    if opaque { "opaque" } else { "direct" },
+                    round, push, pop);
+            }
+        }
+    }
+
+    // Compare the candidate with the previous Crossbeam implementation under
+    // concurrent workloads, separately from the original release gate. Timing
+    // includes the shared completion counter, barriers and thread joins.
+    #[test]
+    #[ignore = "explicit release-only contention diagnostic"]
+    fn test_fifo_contended_diagnostics() {
+        assert!(!cfg!(debug_assertions), "release build required");
+        const ITEMS: usize = 5000;
+        const ROUNDS: usize = 6;
+        const SLOTS: usize = 128;
+        trait ConcurrentQueue: Send + Sync + 'static {
+            fn push(&self, item: usize) -> Result<(), usize>;
+            fn pop(&self) -> Option<usize>;
+        }
+        impl ConcurrentQueue for LockFreeRingBuffer<usize> {
+            fn push(&self, item: usize) -> Result<(), usize> { self.push(item) }
+            fn pop(&self) -> Option<usize> { self.pop() }
+        }
+        impl ConcurrentQueue for crossbeam_queue::ArrayQueue<usize> {
+            fn push(&self, item: usize) -> Result<(), usize> { self.push(item) }
+            fn pop(&self) -> Option<usize> { self.pop() }
+        }
+
+        // Diagnostic-only safe alternatives. SyncChannel serializes receiver
+        // access and exposes only push/pop; no concurrent size API is inferred.
+        struct ParkingReference(parking_lot::Mutex<VecDeque<usize>>, usize);
+        impl ParkingReference {
+            fn new(usable: usize) -> Self {
+                Self(parking_lot::Mutex::new(VecDeque::with_capacity(usable)), usable)
+            }
+        }
+        impl ConcurrentQueue for ParkingReference {
+            fn push(&self, item: usize) -> Result<(), usize> {
+                let mut q = self.0.lock();
+                if q.len() >= self.1 { Err(item) } else { q.push_back(item); Ok(()) }
+            }
+            fn pop(&self) -> Option<usize> { self.0.lock().pop_front() }
+        }
+        struct SyncChannel {
+            sender: mpsc::SyncSender<usize>,
+            receiver: parking_lot::Mutex<mpsc::Receiver<usize>>,
+        }
+        impl SyncChannel {
+            fn new(usable: usize) -> Self {
+                let (sender, receiver) = mpsc::sync_channel(usable);
+                Self { sender, receiver: parking_lot::Mutex::new(receiver) }
+            }
+        }
+        impl ConcurrentQueue for SyncChannel {
+            fn push(&self, item: usize) -> Result<(), usize> {
+                self.sender.try_send(item).map_err(|err| match err {
+                    mpsc::TrySendError::Full(value) | mpsc::TrySendError::Disconnected(value) => value,
+                })
+            }
+            fn pop(&self) -> Option<usize> { self.receiver.lock().try_recv().ok() }
+        }
+
+        fn validate<Q: ConcurrentQueue>(make: impl Fn(usize) -> Q) {
+            for usable in [0usize, 1, 3, 7, 16] {
+                for trace in 0usize..1024 {
+                    let queue = make(usable);
+                    let mut reference = VecDeque::new();
+                    for i in 0..10 {
+                        if trace & (1 << i) != 0 {
+                            let expected = if reference.len() == usable {
+                                Err(i)
+                            } else { reference.push_back(i); Ok(()) };
+                            assert_eq!(queue.push(i), expected);
+                        } else {
+                            assert_eq!(queue.pop(), reference.pop_front());
+                        }
+                    }
+                    while let Some(expected) = reference.pop_front() {
+                        assert_eq!(queue.pop(), Some(expected));
+                    }
+                    assert_eq!(queue.pop(), None);
+                }
+            }
+        }
+
+        fn sequential<Q: ConcurrentQueue>(queue: Q) -> (u128, u128) {
+            let queue = Arc::new(queue);
+            let start = Instant::now();
+            for i in 0..100_000 {
+                assert_eq!(std::hint::black_box(&queue).push(std::hint::black_box(i)), Ok(()));
+            }
+            let push = start.elapsed().as_nanos();
+            let start = Instant::now();
+            for i in 0..100_000 {
+                assert_eq!(std::hint::black_box(std::hint::black_box(&queue).pop()), Some(i));
+            }
+            let pop = start.elapsed().as_nanos();
+            assert_eq!(queue.pop(), None);
+            (push, pop)
+        }
+
+        fn measure<Q: ConcurrentQueue>(
+            queue: Q, producers: usize, consumers: usize,
+        ) -> (u128, usize, usize, usize, usize) {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let queue = Arc::new(queue);
+                let total = producers * ITEMS;
+                let barrier = Arc::new(std::sync::Barrier::new(producers + consumers + 1));
+                let popped = Arc::new(AtomicUsize::new(0));
+                let mut producers_handles = Vec::new();
+                let mut consumers_handles = Vec::new();
+                for producer in 0..producers {
+                    let (queue, barrier) = (Arc::clone(&queue), Arc::clone(&barrier));
+                    producers_handles.push(thread::spawn(move || {
+                        let mut retries = 0usize;
+                        barrier.wait();
+                        for item in 0..ITEMS {
+                            let mut value = producer * ITEMS + item;
+                            loop {
+                                match queue.push(value) {
+                                    Ok(()) => break,
+                                    Err(returned) => {
+                                        value = returned;
+                                        retries += 1;
+                                        thread::yield_now();
+                                    }
+                                }
+                            }
+                        }
+                        retries
+                    }));
+                }
+                for _ in 0..consumers {
+                    let (queue, barrier, popped) =
+                        (Arc::clone(&queue), Arc::clone(&barrier), Arc::clone(&popped));
+                    consumers_handles.push(thread::spawn(move || {
+                        let mut values = Vec::with_capacity(total);
+                        let mut retries = 0usize;
+                        barrier.wait();
+                        while popped.load(Ordering::Acquire) < total {
+                            if let Some(value) = queue.pop() {
+                                values.push(value);
+                                popped.fetch_add(1, Ordering::AcqRel);
+                            } else {
+                                retries += 1;
+                                thread::yield_now();
+                            }
+                        }
+                        (values, retries)
+                    }));
+                }
+                let start = Instant::now();
+                barrier.wait();
+                let push_retries: usize = producers_handles.into_iter()
+                    .map(|h| h.join().unwrap()).sum();
+                let results: Vec<_> = consumers_handles.into_iter()
+                    .map(|h| h.join().unwrap()).collect();
+                let elapsed = start.elapsed().as_nanos();
+                let min_deliveries = results.iter().map(|r| r.0.len()).min().unwrap();
+                let max_deliveries = results.iter().map(|r| r.0.len()).max().unwrap();
+                let pop_retries = results.iter().map(|r| r.1).sum();
+                // A single consumer has a total dequeue order. Check each
+                // producer's FIFO subsequence before the multiset check.
+                if consumers == 1 {
+                    let mut next = vec![0usize; producers];
+                    for &value in &results[0].0 {
+                        let producer = value / ITEMS;
+                        assert!(producer < producers);
+                        assert_eq!(value % ITEMS, next[producer]);
+                        next[producer] += 1;
+                    }
+                    assert!(next.iter().all(|&n| n == ITEMS));
+                }
+                let mut values: Vec<_> = results.into_iter().flat_map(|r| r.0).collect();
+                values.sort_unstable();
+                assert_eq!(values, (0..total).collect::<Vec<_>>());
+                assert!(queue.pop().is_none());
+                tx.send((elapsed, min_deliveries, max_deliveries, push_retries, pop_retries)).unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(15))
+                .expect("contended diagnostic failed or stalled")
+        }
+
+        validate(ParkingReference::new);
+        validate(SyncChannel::new);
+        println!("PASS: 10240 sequential bounded traces for two safe diagnostic alternatives");
+        let names = ["candidate", "crossbeam", "parking_lot", "sync_channel"];
+        for round in 0..ROUNDS {
+            for offset in 0..4 {
+                let backend = (round + offset) % 4;
+                let (push, pop) = match backend {
+                    0 => sequential(LockFreeRingBuffer::new(131_072)),
+                    1 => sequential(crossbeam_queue::ArrayQueue::new(131_071)),
+                    2 => sequential(ParkingReference::new(131_071)),
+                    3 => sequential(SyncChannel::new(131_071)),
+                    _ => unreachable!(),
+                };
+                println!("PF_FIFO_ALTERNATIVE_SEQ,{},{},{},{}", names[backend], round, push, pop);
+            }
+            for (producers, consumers) in [(1, 1), (4, 1), (4, 4)] {
+                for offset in 0..4 {
+                    let backend = (round + offset) % 4;
+                    let result = match backend {
+                        0 => measure(LockFreeRingBuffer::new(SLOTS), producers, consumers),
+                        1 => measure(crossbeam_queue::ArrayQueue::new(SLOTS - 1), producers, consumers),
+                        2 => measure(ParkingReference::new(SLOTS - 1), producers, consumers),
+                        3 => measure(SyncChannel::new(SLOTS - 1), producers, consumers),
+                        _ => unreachable!(),
+                    };
+                    println!("PF_FIFO_CONTENDED,{},{},{},{},{},{},{},{},{},{}",
+                        names[backend], producers, consumers, round, producers * ITEMS,
+                        result.0, result.1, result.2, result.3, result.4);
+                }
+            }
+        }
+        println!("PASS: 72 contended workload measurements, all deliveries verified");
     }
 
     #[test]

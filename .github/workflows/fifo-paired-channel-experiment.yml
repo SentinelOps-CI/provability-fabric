@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+name: FIFO paired channel backend experiment
+on:
+  pull_request:
+    branches: [security/main-rust-consolidation-20261129]
+    paths:
+      - '.github/workflows/fifo-paired-channel-experiment.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-latest]
+        replicate: [1, 2]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      TARGET: d702119508d1eb986b3fabac25336b8129e57f95
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          persist-credentials: false
+      - name: Verify source and record environment
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          mkdir -p "$RUNNER_TEMP/fifo-channel"
+          { git rev-parse HEAD; rustc --version --verbose; lscpu; cat /etc/os-release; } > "$RUNNER_TEMP/fifo-channel/environment.txt"
+          cp Cargo.lock "$RUNNER_TEMP/fifo-channel/baseline.lock"
+          cargo fetch --locked
+          cat > "$RUNNER_TEMP/fifo-channel/prepare.py" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path("runtime/sidecar-watcher/src/concurrency.rs")
+          source = path.read_text()
+          anchor = "    #[test]\n    fn test_epoch_policy_manager()"
+          assert source.count(anchor) == 1
+          assert "fn test_mpmc_bounded_histories()" not in source
+          source = source.replace(anchor, "    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    enum QueueOp {\n        Push(usize),\n        Pop,\n        Len,\n        Empty,\n        Full,\n    }\n\n    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    enum QueueResult {\n        Push(Result<(), usize>),\n        Pop(Option<usize>),\n        Len(usize),\n        Bool(bool),\n    }\n\n    #[derive(Clone, Debug)]\n    struct HistoryEntry {\n        start: usize,\n        end: usize,\n        op: QueueOp,\n        result: QueueResult,\n    }\n\n    fn model_step(model: &mut Vec<usize>, limit: usize, op: QueueOp) -> QueueResult {\n        match op {\n            QueueOp::Push(value) if model.len() == limit => QueueResult::Push(Err(value)),\n            QueueOp::Push(value) => {\n                model.push(value);\n                QueueResult::Push(Ok(()))\n            }\n            QueueOp::Pop => QueueResult::Pop(if model.is_empty() {\n                None\n            } else {\n                Some(model.remove(0))\n            }),\n            QueueOp::Len => QueueResult::Len(model.len()),\n            QueueOp::Empty => QueueResult::Bool(model.is_empty()),\n            QueueOp::Full => QueueResult::Bool(model.len() == limit),\n        }\n    }\n\n    // Exhaustive linearization search for a completed bounded history. Only\n    // reorder overlapping operations; completed-before-invoked order is fixed.\n    fn linearizable(history: &[HistoryEntry], limit: usize, used: u16, model: Vec<usize>) -> bool {\n        if used.count_ones() as usize == history.len() {\n            return true;\n        }\n        for (i, entry) in history.iter().enumerate() {\n            let bit = 1u16 << i;\n            if used & bit != 0 || history.iter().enumerate().any(|(j, prev)| {\n                used & (1u16 << j) == 0 && prev.end < entry.start\n            }) {\n                continue;\n            }\n            let mut next = model.clone();\n            if model_step(&mut next, limit, entry.op) == entry.result\n                && linearizable(history, limit, used | bit, next)\n            {\n                return true;\n            }\n        }\n        false\n    }\n\n    #[test]\n    fn test_mpmc_bounded_histories() {\n        use std::sync::{Barrier, atomic::AtomicUsize};\n\n        // Nonvacuity: a completed successful pop on an initially empty queue\n        // cannot be explained by any sequential ordering.\n        assert!(!linearizable(&[HistoryEntry {\n            start: 0, end: 1, op: QueueOp::Pop, result: QueueResult::Pop(Some(99)),\n        }], 1, 0, Vec::new()));\n        let (tx, rx) = mpsc::channel();\n        thread::spawn(move || {\n            for seed in 0..128usize {\n                let capacity = [1usize, 2, 4, 8][seed % 4];\n                let queue = LockFreeRingBuffer::new(capacity);\n                let clock = AtomicUsize::new(0);\n                let barrier = Barrier::new(3);\n                let history = thread::scope(|scope| {\n                    let mut handles = Vec::new();\n                    for actor in 0..3 {\n                        let (queue, clock, barrier) = (&queue, &clock, &barrier);\n                        handles.push(scope.spawn(move || {\n                            barrier.wait();\n                            let mut local = Vec::new();\n                            for step in 0..3 {\n                                let choice = (seed / 4 + actor * 3 + step * 7) % 5;\n                                let op = match choice {\n                                    0 => QueueOp::Push(actor * 3 + step),\n                                    1 => QueueOp::Pop,\n                                    2 => QueueOp::Len,\n                                    3 => QueueOp::Empty,\n                                    _ => QueueOp::Full,\n                                };\n                                let start = clock.fetch_add(1, Ordering::SeqCst);\n                                let result = match op {\n                                    QueueOp::Push(value) => QueueResult::Push(queue.push(value)),\n                                    QueueOp::Pop => QueueResult::Pop(queue.pop()),\n                                    QueueOp::Len => QueueResult::Len(queue.len()),\n                                    QueueOp::Empty => QueueResult::Bool(queue.is_empty()),\n                                    QueueOp::Full => QueueResult::Bool(queue.is_full()),\n                                };\n                                let end = clock.fetch_add(1, Ordering::SeqCst);\n                                local.push(HistoryEntry { start, end, op, result });\n                                thread::yield_now();\n                            }\n                            local\n                        }));\n                    }\n                    handles.into_iter().flat_map(|handle| handle.join().unwrap()).collect::<Vec<_>>()\n                });\n                assert_eq!(history.len(), 9);\n                assert!(linearizable(&history, capacity - 1, 0, Vec::new()),\n                    \"seed={seed} capacity={capacity} history={history:?}\");\n            }\n            tx.send(()).unwrap();\n        });\n        rx.recv_timeout(Duration::from_secs(15)).expect(\"bounded history campaign failed or stalled\");\n        println!(\"PASS: 128 completed MPMC histories, including size/full/empty observations\");\n    }\n\n" + anchor)
+          path.write_text(source)
+          if sys.argv[1] == "channel":
+              assert source.count("use crossbeam_queue::ArrayQueue;") == 1
+              source = source.replace("use crossbeam_queue::ArrayQueue;", "use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};")
+              start = source.index("/// Bounded concurrent FIFO using")
+              end = source.index("/// Event ingress using", start)
+              path.write_text(source[:start] + "/// Experimental bounded-channel implementation; same historical capacity contract.\npub struct LockFreeRingBuffer<T> {\n    endpoints: Option<(Sender<T>, Receiver<T>)>,\n    capacity: usize,\n}\n\nimpl<T: Default + Clone> LockFreeRingBuffer<T> {\n    pub fn new(capacity: usize) -> Self {\n        let actual_capacity = capacity.next_power_of_two();\n        let usable = actual_capacity - 1;\n        Self {\n            endpoints: (usable != 0).then(|| bounded(usable)),\n            capacity: actual_capacity,\n        }\n    }\n\n    pub fn slot_capacity(&self) -> usize {\n        self.capacity\n    }\n\n    #[inline(always)]\n    pub fn push(&self, item: T) -> Result<(), T> {\n        match &self.endpoints {\n            Some((sender, _)) => sender.try_send(item).map_err(|e| match e {\n                TrySendError::Full(item) | TrySendError::Disconnected(item) => item,\n            }),\n            None => Err(item),\n        }\n    }\n\n    #[inline(always)]\n    pub fn pop(&self) -> Option<T> {\n        self.endpoints.as_ref().and_then(|(_, receiver)| receiver.try_recv().ok())\n    }\n\n    #[inline(always)]\n    pub fn len(&self) -> usize {\n        self.endpoints.as_ref().map_or(0, |(_, receiver)| receiver.len())\n    }\n\n    #[inline(always)]\n    pub fn is_empty(&self) -> bool {\n        self.len() == 0\n    }\n\n    #[inline(always)]\n    pub fn is_full(&self) -> bool {\n        self.len() == self.capacity - 1\n    }\n}\n\n" + source[end:])
+              manifest = Path("runtime/sidecar-watcher/Cargo.toml")
+              text = manifest.read_text()
+              anchor = 'crossbeam-queue = "=0.3.12"'
+              assert text.count(anchor) == 1 and "crossbeam-channel" not in text
+              manifest.write_text(text.replace(anchor, anchor + '\ncrossbeam-channel = "=0.5.16"'))
+          PY
+      - name: Pair baseline and candidate on same runner
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/fifo-channel"
+          printf 'backend,round,exit_code\n' > "$d/status.csv"
+          candidate_failed=0
+          # Alternate backend order across replicate IDs.
+          if [ "${{ matrix.replicate }}" = "1" ]; then order="array channel"; else order="channel array"; fi
+          for backend in $order; do
+            git restore -- Cargo.lock runtime/sidecar-watcher/Cargo.toml runtime/sidecar-watcher/src/concurrency.rs
+            python3 "$d/prepare.py" "$backend"
+            if [ "$backend" = channel ]; then
+              cargo metadata --offline --all-features --format-version 1 > "$d/channel-metadata.json"
+              python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"]) / "fifo-channel"
+          before = tomllib.loads((root / "baseline.lock").read_text())
+          after = tomllib.loads(Path("Cargo.lock").read_text())
+          def normalize(lock):
+              for package in lock["package"]:
+                  if package["name"] == "sidecar-watcher":
+                      package["dependencies"] = [d for d in package["dependencies"] if d != "crossbeam-channel"]
+              return lock
+          assert normalize(before) == normalize(after), "unexpected dependency graph drift"
+          PY
+              cp Cargo.lock "$d/channel.lock"
+            fi
+            git diff > "$d/$backend.patch"
+            cargo test --locked -p sidecar-watcher --lib concurrency::tests -- --test-threads=1 2>&1 | tee "$d/$backend-correctness.log"
+            grep -F 'test concurrency::tests::test_mpmc_bounded_histories ... ok' "$d/$backend-correctness.log"
+            grep -F 'test concurrency::tests::test_ring_buffer_exhaustive_bounded_traces ... ok' "$d/$backend-correctness.log"
+            cargo test --locked --release -p sidecar-watcher --lib --no-run 2>&1 | tee "$d/$backend-build.log"
+            for round in $(seq 1 10); do
+              log="$d/$backend-$round.log"
+              set +e
+              cargo test --locked --release -p sidecar-watcher --lib concurrency::tests::test_performance_benchmark -- --exact --test-threads=1 --nocapture > "$log" 2>&1
+              code=$?
+              set -e
+              printf '%s,%s,%s\n' "$backend" "$round" "$code" >> "$d/status.csv"
+              cat "$log"
+              if [ "$code" -ne 0 ] || ! grep -Fq 'running 1 test' "$log" || ! grep -Fq '1 passed; 0 failed' "$log"; then
+                if [ "$backend" = channel ]; then candidate_failed=1; fi
+              fi
+            done
+          done
+          git restore -- Cargo.lock runtime/sidecar-watcher/Cargo.toml runtime/sidecar-watcher/src/concurrency.rs
+          git diff --exit-code
+          test "$candidate_failed" -eq 0
+      - name: Retain all backend evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fifo-channel-${{ matrix.runner }}-${{ matrix.replicate }}
+          path: ${{ runner.temp }}/fifo-channel/
+          if-no-files-found: error
