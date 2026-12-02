@@ -6,6 +6,8 @@ on:
     paths:
       - 'runtime/tool-broker/src/durable_plan_ids.rs'
       - 'runtime/tool-broker/src/main.rs'
+      - 'runtime/tool-broker/src/signed_approval.rs'
+      - 'core/policy-kernel/**'
       - '.github/workflows/durable-broker-reservations.yml'
 permissions:
   contents: read
@@ -21,6 +23,40 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.98.1"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/policy-kernel/go.mod
+          cache-dependency-path: core/policy-kernel/go.sum
+      - name: Actual uncached Go kernel to strict Rust approval consumer
+        run: |
+          set -euo pipefail
+          export PF_GO_APPROVAL_FIXTURE="$RUNNER_TEMP/go-kernel-approval"
+          mkdir -m 700 "$PF_GO_APPROVAL_FIXTURE"
+          (cd core/policy-kernel && go test -mod=readonly -count=1 -run '^TestBoundApprovalActualKernel and abrupt-process recovery controls
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          cargo test --locked -p tool-broker durable_plan_ids::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/reservation.txt"
+          grep -F '5 passed; 0 failed; 1 ignored' "$RUNNER_TEMP/reservation.txt"
+          cargo test --locked -p tool-broker signed_approval::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/signed-approval.txt"
+          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/signed-approval.txt"
+          cargo test --locked -p tool-broker -- --test-threads=1
+          cargo check --locked -p tool-broker
+          git diff --exit-code -- Cargo.lock
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: durable-broker-reservation-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/reservation.txt
+            ${{ runner.temp }}/signed-approval.txt
+            ${{ runner.temp }}/go-kernel-approval/
+          if-no-files-found: error
+ -v .) | tee "$PF_GO_APPROVAL_FIXTURE/go-test.txt"
+          grep -F -- '--- PASS: TestBoundApprovalActualKernel' "$PF_GO_APPROVAL_FIXTURE/go-test.txt"
+          cargo test --locked -p tool-broker signed_approval::tests::actual_go_kernel_approval_interoperability -- --exact --ignored --nocapture | tee "$PF_GO_APPROVAL_FIXTURE/rust-test.txt"
+          grep -F '1 passed; 0 failed' "$PF_GO_APPROVAL_FIXTURE/rust-test.txt"
+          git diff --exit-code -- Cargo.lock core/policy-kernel/go.mod core/policy-kernel/go.sum
       - name: Native durable replay and abrupt-process recovery controls
         run: |
           set -euo pipefail
