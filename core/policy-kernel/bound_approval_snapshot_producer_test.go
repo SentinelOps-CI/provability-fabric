@@ -18,7 +18,8 @@ import (
 // producer, not an operational signing endpoint. Only public approval
 // material is exported. The caller supplies the independently provisioned
 // reference fixture identities, not a workload-controlled plan.
-func TestBoundApprovalSnapshotProducer(t *testing.T) {
+func snapshotApprovalFixture(t *testing.T) (*BoundApprovalIssuer, []byte, ed25519.PublicKey) {
+	t.Helper()
 	input := os.Getenv("PF_SNAPSHOT_APPROVAL_INPUT")
 	if input == "" {
 		t.Skip("requires independently provisioned snapshot fixture")
@@ -74,6 +75,11 @@ func TestBoundApprovalSnapshotProducer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return issuer, raw, public
+}
+
+func TestBoundApprovalSnapshotProducer(t *testing.T) {
+	issuer, raw, public := snapshotApprovalFixture(t)
 	envelope, err := issuer.Issue(raw)
 	if err != nil {
 		t.Fatal(err)

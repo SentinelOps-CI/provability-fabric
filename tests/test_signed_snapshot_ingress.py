@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import time
 import unittest
@@ -33,6 +35,115 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
     stop_ingress=ingress.IngressTests.stop_ingress
     workload=ingress.IngressTests.workload
 
+    def broker_approval(self, binary, broker_binary, scope):
+        """Run separate real issuer and broker processes; return the exact export."""
+        issuer_uid, broker_uid = 65520, 65521
+        self.assertEqual(os.geteuid(),0)
+        self.assertNotEqual(issuer_uid,broker_uid)
+        issuer_dir=self.root/"approval-issuer"
+        broker_dir=self.root/"approval-broker"
+        sock_dir=self.root/"approval-socket"
+        for directory,uid in ((issuer_dir,issuer_uid),(broker_dir,broker_uid)):
+            directory.mkdir(mode=0o700)
+            os.chown(directory,uid,uid)
+        sock_dir.mkdir(mode=0o750)
+        os.chown(sock_dir,issuer_uid,broker_uid)
+        sock_dir.chmod(0o2750)
+        sock=sock_dir/"approval.sock"
+        public=issuer_dir/"public.json"
+        producer=self.root/"approval-kernel.test"
+        broker=self.root/"approval-broker-bin"
+        for original,destination in ((binary,producer),(broker_binary,broker)):
+            self.assertTrue(original.is_absolute() and original.is_file())
+            shutil.copyfile(original,destination)
+            destination.chmod(0o555)
+        identity="d"*64
+        store=broker_dir/"store"
+        store.mkdir(mode=0o700)
+        os.chown(store,broker_uid,broker_uid)
+        for name,data in (("identity",(identity+"\n").encode()),("writer.lock",b"")):
+            path=store/name
+            path.write_bytes(data)
+            path.chmod(0o600)
+            os.chown(path,broker_uid,broker_uid)
+        fd=os.open(store,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        env={"PATH":"/usr/bin:/bin","PF_SNAPSHOT_APPROVAL_INPUT":json.dumps(scope,separators=(",",":")),
+             "PF_SNAPSHOT_ISSUER_SOCKET":str(sock),"PF_SNAPSHOT_BROKER_UID":str(broker_uid),
+             "PF_SNAPSHOT_ISSUER_PUBLIC":str(public)}
+        proc=subprocess.Popen([str(producer),"-test.run","^TestBoundApprovalSnapshotService$","-test.v"],
+            cwd=self.root,env=env,user=issuer_uid,group=issuer_uid,extra_groups=[],umask=0o077,
+            stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        try:
+            for _ in range(200):
+                self.assertIsNone(proc.poll(),"issuer terminated before readiness")
+                if public.is_file() and sock.is_socket():
+                    try:
+                        meta=json.loads(public.read_bytes())
+                    except json.JSONDecodeError:
+                        time.sleep(0.05)
+                        continue
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("issuer readiness timeout")
+            self.assertEqual(set(meta),{"public","plan"})
+            socket_stat=sock.stat()
+            self.assertEqual((socket_stat.st_uid,socket_stat.st_gid),(issuer_uid,broker_uid))
+            self.assertEqual(stat.S_IMODE(socket_stat.st_mode),0o660)
+            plan=base64.urlsafe_b64decode(meta["plan"]+"="*((-len(meta["plan"]))%4))
+            plan_path=broker_dir/"plan.json"
+            plan_path.write_bytes(plan)
+            plan_path.chmod(0o600)
+            os.chown(plan_path,broker_uid,broker_uid)
+            output=broker_dir/"approval.json"
+            broker_env={"PATH":"/usr/bin:/bin","PF_KERNEL_APPROVAL_SOCKET":str(sock),
+                "PF_KERNEL_APPROVAL_UID":str(issuer_uid),"PF_KERNEL_APPROVAL_PUBLIC_HEX":meta["public"],
+                "PF_KERNEL_APPROVAL_DEPLOYMENT":scope["deployment"],
+                "PF_KERNEL_APPROVAL_POLICY_SHA256":scope["policy_sha256"],
+                "PF_KERNEL_APPROVAL_TENANT":scope["tenant"],"PF_KERNEL_APPROVAL_SUBJECT":scope["subject"],
+                "PF_BROKER_RESERVATION_DIR":str(store),"PF_BROKER_RESERVATION_ID":identity,
+                "PF_BROKER_PLAN_FILE":str(plan_path),"PF_BROKER_APPROVAL_OUT":str(output)}
+            def run_broker():
+                return subprocess.run([str(broker)],cwd=self.root,env=broker_env,user=broker_uid,
+                    group=broker_uid,extra_groups=[],umask=0o077,capture_output=True,text=True,timeout=20)
+            result=run_broker()
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn("approval verified; effect_status=not_executed",result.stdout)
+            logs,_=proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode,0,logs)
+            self.assertIn("--- PASS: TestBoundApprovalSnapshotService",logs)
+            raw=output.read_bytes()
+            self.assertLessEqual(len(raw),8192)
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode),0o600)
+            self.assertEqual(output.stat().st_uid,broker_uid)
+            package=json.loads(raw)
+            self.assertEqual(set(package),{"public","plan","envelope"})
+            self.assertEqual(package["public"],meta["public"])
+            self.assertEqual(package["plan"],meta["plan"])
+            tombstones=[entry for entry in store.iterdir() if entry.name not in ("identity","writer.lock")]
+            expected=hashlib.sha256(b"signed-plan").hexdigest()
+            self.assertEqual([entry.name for entry in tombstones],[expected])
+            self.assertEqual(tombstones[0].read_text(),"pf-broker-reservation-v1 "+hashlib.sha256(plan).hexdigest()+"\n")
+            replay=run_broker()
+            self.assertNotEqual(replay.returncode,0)
+            self.assertIn("plan ID consumed or reservation unavailable",replay.stderr)
+            self.assertEqual(output.read_bytes(),raw)
+            self.approval_producer={"kind":"actual-go-rust-broker","issuer_uid":issuer_uid,
+                "broker_uid":broker_uid,"binary_sha256":hashlib.sha256(producer.read_bytes()).hexdigest(),
+                "broker_sha256":hashlib.sha256(broker.read_bytes()).hexdigest(),
+                "export_sha256":hashlib.sha256(raw).hexdigest(),
+                "reservation_sha256":hashlib.sha256(tombstones[0].read_bytes()).hexdigest(),
+                "plan_sha256":hashlib.sha256(plan).hexdigest(),"restart_replay_refused":True}
+            return package
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=10)
+
     def additional_authority(self):
         result=super().additional_authority()
         # The real Go producer uses the same independently provisioned
@@ -45,6 +156,9 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
                    "sha256":self.sha,"operation":"signed-op"}
             path=Path(binary)
             self.assertTrue(path.is_absolute() and path.is_file())
+            if broker_binary:=os.environ.get("PF_SNAPSHOT_BROKER_BINARY"):
+                self.approval=self.broker_approval(path,Path(broker_binary),scope)
+                return result|{"kernel_approval_digest":digest(self.approval)}
             process=subprocess.run([str(path),"-test.run","^TestBoundApprovalSnapshotProducer$","-test.v"],
                 env={**os.environ,"PF_SNAPSHOT_APPROVAL_INPUT":json.dumps(scope,separators=(",",":"))},
                 capture_output=True,check=True,timeout=30,text=True)
@@ -56,6 +170,8 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
             self.assertEqual(set(self.approval),{"public","plan","envelope"})
             self.approval_producer={"kind":"actual-go-kernel","binary_sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
             return result|{"kernel_approval_digest":digest(self.approval)}
+        if os.environ.get("PF_SNAPSHOT_BROKER_BINARY"):
+            self.fail("broker qualification requires actual Go issuer binary")
         # The fixture signer is distinct from every runtime role. Only its
         # public bytes and signed payload reach the actuator configuration.
         key=self.root/"kernel-fixture.pem"
