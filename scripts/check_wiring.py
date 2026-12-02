@@ -37,9 +37,14 @@ CODE_DEFAULTS: list[tuple[str, str, str]] = [
         r'LEDGER_URL".*"http://localhost:4000"',
     ),
     (
-        "tool-broker KERNEL_URL default",
-        "runtime/tool-broker/src/main.rs",
-        r'KERNEL_URL".*"http://localhost:8006"',
+        "broker requires socket endpoint",
+        "runtime/tool-broker/src/approval_transport.rs",
+        r'var_os\("PF_KERNEL_APPROVAL_SOCKET"\)\.context\(',
+    ),
+    (
+        "broker requires issuer UID",
+        "runtime/tool-broker/src/approval_transport.rs",
+        r'var\("PF_KERNEL_APPROVAL_UID"\)\.context\(',
     ),
 ]
 
@@ -50,9 +55,28 @@ COMPOSE_EXPECTATIONS: list[tuple[str, str]] = [
     ("ledger PROFILE=dev", r"PROFILE=dev"),
     ("ledger SIDECAR_URL → sidecar:8006", r"SIDECAR_URL=http://runtime-sidecar:8006"),
     ("sidecar LEDGER_URL → ledger:4000", r"LEDGER_URL=http://ledger:4000"),
-    ("tool-broker KERNEL_URL → sidecar:8006", r"KERNEL_URL=http://runtime-sidecar:8006"),
-    ("tool-broker warm restart", r"restart:\s*unless-stopped"),
 ]
+
+
+def broker_wiring_errors(compose_text: str, main_source: str, dockerfile: str) -> list[str]:
+    """Contain the unsupported broker deployment and reject legacy wiring.
+
+    This static guard complements native protocol tests. It is not a
+    demonstration of an installed issuer or production workload mediation.
+    """
+    errors: list[str] = []
+    if re.search(r"(?m)^  (?:tool-broker|['\"]tool-broker['\"]):", compose_text):
+        errors.append("compose: unprovisioned tool-broker must not be a service")
+    if re.search(r"\bKERNEL_URL\b", compose_text):
+        errors.append("compose: obsolete broker HTTP authority configuration")
+    if re.search(r"\bKERNEL_URL\b", dockerfile):
+        errors.append("broker image: obsolete HTTP authority default")
+    if re.search(r'\bKERNEL_URL\b|\.post\s*\(', main_source):
+        errors.append("broker: obsolete HTTP submission path")
+    for name in ("PF_BROKER_PLAN_FILE", "PF_BROKER_RESERVATION_DIR", "PF_BROKER_RESERVATION_ID"):
+        if not re.search(r'var_os?\("' + name + r'"\)\.context\(', main_source):
+            errors.append(f"broker: missing required configuration {name}")
+    return errors
 
 
 def main() -> int:
@@ -90,6 +114,16 @@ def main() -> int:
         text = path.read_text(encoding="utf-8")
         if not re.search(pattern, text, re.DOTALL):
             errors.append(f"code: {label} not found in {rel} (/{pattern}/)")
+
+    broker_main = ROOT / "runtime" / "tool-broker" / "src" / "main.rs"
+    broker_image = ROOT / "runtime" / "tool-broker" / "Dockerfile"
+    if not broker_main.is_file() or not broker_image.is_file():
+        errors.append("missing broker executable source or image definition")
+    else:
+        errors.extend(broker_wiring_errors(
+            compose_text, broker_main.read_text(encoding="utf-8"),
+            broker_image.read_text(encoding="utf-8"),
+        ))
 
     schema = ROOT / "schemas" / "pf-env.schema.json"
     if not schema.is_file():

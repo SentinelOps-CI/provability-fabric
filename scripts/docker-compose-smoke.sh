@@ -51,12 +51,19 @@ import json, sys
 from pathlib import Path
 schema = json.loads(Path("schemas/pf-env.schema.json").read_text(encoding="utf-8"))
 required_keys = {
-    "PF_PROFILE", "PROFILE", "SIDECAR_URL", "LEDGER_URL", "KERNEL_URL", "PORT",
+    "PF_PROFILE", "PROFILE", "SIDECAR_URL", "LEDGER_URL", "PORT",
+    "PF_KERNEL_APPROVAL_SOCKET", "PF_KERNEL_APPROVAL_UID",
+    "PF_KERNEL_APPROVAL_PUBLIC_HEX", "PF_KERNEL_APPROVAL_DEPLOYMENT",
+    "PF_KERNEL_APPROVAL_POLICY_SHA256", "PF_KERNEL_APPROVAL_TENANT",
+    "PF_KERNEL_APPROVAL_SUBJECT", "PF_BROKER_PLAN_FILE",
+    "PF_BROKER_RESERVATION_DIR", "PF_BROKER_RESERVATION_ID",
 }
 missing = required_keys - set(schema.get("properties", {}))
 if missing:
     print(f"pf-env.schema.json missing properties: {sorted(missing)}", file=sys.stderr)
     sys.exit(1)
+if "KERNEL_URL" in schema.get("properties", {}):
+    sys.exit("obsolete broker HTTP default in schema")
 print("pf-env.schema.json: OK")
 PY
 fi

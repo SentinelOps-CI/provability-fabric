@@ -15,6 +15,9 @@ on:
       - "scripts/db/**"
       - "scripts/docker-compose-smoke.sh"
       - "tests/test_compose_receipt_key.py"
+      - "tests/test_broker_wiring.py"
+      - "scripts/check_wiring.py"
+      - "schemas/pf-env.schema.json"
       - "charts/**"
   pull_request:
     paths:
@@ -26,6 +29,9 @@ on:
       - "scripts/db/**"
       - "scripts/docker-compose-smoke.sh"
       - "tests/test_compose_receipt_key.py"
+      - "tests/test_broker_wiring.py"
+      - "scripts/check_wiring.py"
+      - "schemas/pf-env.schema.json"
       - "charts/**"
 
 jobs:
@@ -117,6 +123,11 @@ jobs:
 
       - name: Test ephemeral Compose signing-key contract
         run: python -m unittest discover -s tests -p 'test_compose_receipt_key.py' -v
+
+      - name: Verify broker deployment containment and wiring regressions
+        run: |
+          python -m unittest discover -s tests -p 'test_broker_wiring.py' -v
+          python scripts/check_wiring.py
 
       - name: Docker Compose smoke (F21)
         run: |

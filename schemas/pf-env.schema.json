@@ -30,11 +30,32 @@
       "format": "uri",
       "description": "Sidecar → ledger. Local default http://localhost:4000; compose http://ledger:4000."
     },
-    "KERNEL_URL": {
+    "PF_KERNEL_APPROVAL_SOCKET": {
       "type": "string",
-      "format": "uri",
-      "description": "Tool-broker → policy kernel/sidecar. Local default http://localhost:8006."
+      "pattern": "^/",
+      "description": "Required broker Unix socket path, independently provisioned."
     },
+    "PF_KERNEL_APPROVAL_UID": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*$",
+      "description": "Required expected non-root issuer UID."
+    },
+    "PF_KERNEL_APPROVAL_PUBLIC_HEX": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Required independently pinned Ed25519 public key."
+    },
+    "PF_KERNEL_APPROVAL_POLICY_SHA256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Required independent approval policy digest."
+    },
+    "PF_KERNEL_APPROVAL_DEPLOYMENT": { "type": "string", "minLength": 1 },
+    "PF_KERNEL_APPROVAL_TENANT": { "type": "string", "minLength": 1 },
+    "PF_KERNEL_APPROVAL_SUBJECT": { "type": "string", "minLength": 1 },
+    "PF_BROKER_PLAN_FILE": { "type": "string", "minLength": 1 },
+    "PF_BROKER_RESERVATION_DIR": { "type": "string", "minLength": 1 },
+    "PF_BROKER_RESERVATION_ID": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
     "DATABASE_URL": {
       "type": "string",
       "description": "Postgres connection string for ledger / evidence services."
@@ -79,8 +100,7 @@
       "PROFILE": "dev",
       "PORT": "4000",
       "SIDECAR_URL": "http://localhost:8006",
-      "LEDGER_URL": "http://localhost:4000",
-      "KERNEL_URL": "http://localhost:8006"
+      "LEDGER_URL": "http://localhost:4000"
     }
   ]
 }

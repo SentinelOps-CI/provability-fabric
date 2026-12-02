@@ -272,18 +272,9 @@ services:
       retries: 3
 
   # Tool broker demo (full profile; warm restart under full stack)
-  tool-broker:
-    profiles: ["full"]
-    build:
-      context: .
-      dockerfile: runtime/tool-broker/Dockerfile
-    environment:
-      - KERNEL_URL=http://runtime-sidecar:8006
-      - RUST_LOG=info
-    depends_on:
-      runtime-sidecar:
-        condition: service_healthy
-    restart: unless-stopped
+  # The one-shot signed-approval broker is deliberately not a Compose
+  # service. An independent issuer, durable store and operator-bound plan
+  # must be provisioned before invocation; see runtime/tool-broker/README.md.
 
   # WASM adapter sandbox CLI — not a long-running service. Keep off `full` so
   # `docker compose --profile full up --wait` (demo-up) does not fail when the

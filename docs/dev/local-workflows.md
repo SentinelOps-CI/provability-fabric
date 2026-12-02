@@ -14,7 +14,7 @@ Lean / mathlib builds are out of scope here — see [lean-build.md](lean-build.m
 | Enforcement (egress) | `make enforcement-up` | default + egress-firewall | firewall `:8081` |
 | Full stack (console + demos) | `make full-up` or `just up full` | `--profile full` | console `:3000`, ledger `:4000`, grafana `:3003`, demo `:3001` |
 | Sidecar only (local cargo) | `just up sidecar` | documents `cargo run` in `runtime/sidecar-watcher` | `:8006` |
-| Tool broker (local cargo) | `just up broker` | documents `cargo run` with compose-aligned kernel URL | kernel `http://localhost:8006` |
+| Tool broker (one-shot candidate) | `just up broker` | prints provisioning prerequisites; excluded from Compose | independently provisioned Unix socket |
 | Compose smoke | `make compose-smoke` | postgres, redis, sidecar, ledger, retrieval-gateway | asserts `/health` |
 | Wiring check | `make check-wiring` | none (static) | compose ↔ code defaults |
 
@@ -25,7 +25,7 @@ Warm paths omit `--build`. Health readiness uses `docker compose up --wait` (no 
 | Service | Host URL | Notes |
 |---------|----------|-------|
 | Ledger | `http://localhost:4000` | GraphQL + `/health`; compose sets `PROFILE=dev` |
-| Sidecar / policy kernel | `http://localhost:8006` | MCP and tool-broker check this port |
+| Sidecar / policy kernel | `http://localhost:8006` | MCP checks this port |
 | API gateway | `http://localhost:8000` | Default platform (`services/api-gateway` + backends) |
 | Console | `http://localhost:3000` | **Full profile only** — nginx proxies `/api` to the gateway |
 | Egress firewall | `http://localhost:8081` | Enforcement / full profile |
@@ -101,14 +101,9 @@ Point MCP / SDK clients at `http://localhost:4000`. Sidecar for local MCP checks
 
 Docs site (repo root, after `pip install -r docs/requirements.txt`): `make docs-serve` → `http://127.0.0.1:8002`.
 
-## Tool broker (warm path)
+## Tool broker (one-shot candidate)
 
-Under compose `--profile full`, tool-broker restarts with `unless-stopped`. Locally:
-
-```bash
-cd runtime/tool-broker
-KERNEL_URL=http://localhost:8006 cargo run
-```
+The broker is not a long-running Compose service. The full profile excludes it until an independent issuer host, distinct runtime identities, private durable reservation store and exact plan are provisioned. See [the broker contract](../../runtime/tool-broker/README.md). The locked binary remains buildable independently. A successful approval is not execution of a protected effect.
 
 ## Just wrappers
 
