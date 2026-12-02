@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Exact-head FIFO machine campaign (hosted diagnostic)
+on:
+  pull_request:
+    branches: [security/main-rust-consolidation-20261129]
+    paths:
+      - 'tools/ci/fifo_machine_qualification.py'
+      - 'tests/test_fifo_machine_qualification.py'
+      - '.github/workflows/fifo-machine-qualification.yml'
+permissions:
+  contents: read
+jobs:
+  machine:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Reject incomplete or threshold-missing timing evidence
+        run: python3 -m unittest discover -s tests -p test_fifo_machine_qualification.py -v
+      - name: Execute exact original optimized test twenty times
+        env:
+          EXPECTED_SOURCE: ${{ github.event.pull_request.head.sha }}
+          PROFILE: hosted-${{ matrix.runner }}
+        run: |
+          python3 tools/ci/fifo_machine_qualification.py --source "$EXPECTED_SOURCE" \
+            --hardware-profile "$PROFILE" --out "$RUNNER_TEMP/fifo-machine"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: fifo-machine-${{ matrix.runner }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fifo-machine/
+          if-no-files-found: error
