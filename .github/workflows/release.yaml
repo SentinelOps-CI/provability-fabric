@@ -30,6 +30,8 @@ on:
       - "tests/test_release_campaign.py"
       - "tools/ci/release_qualification.py"
       - "tests/test_release_qualification.py"
+      - "tools/ci/release_qualification_observation.py"
+      - "tests/test_release_qualification_observation.py"
       - "core/lean-libs/Runtime/ReleaseEvidence.lean"
       - "docs/security/release-evidence-contract.md"
   workflow_dispatch:
@@ -79,6 +81,8 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_release_campaign.py -v
       - name: Exercise independent qualification evidence semantics
         run: python3 -m unittest discover -s tests -p test_release_qualification.py -v
+      - name: Authenticate independent qualification collector and adjudicate exact records
+        run: python3 -m unittest discover -s tests -p test_release_qualification_observation.py -v
       - name: Verify signed artifact provenance with disposable Ed25519 keys
         run: python3 -m unittest discover -s tests -p test_release_artifact_provenance.py -v
 
