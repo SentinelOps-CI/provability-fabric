@@ -267,3 +267,73 @@ func TestEvidenceDatabaseOutageCannotDowngradeToFilesystem(t *testing.T) {
 		t.Fatalf("failed database search returned unverified fallback results: %+v", result)
 	}
 }
+
+
+// The runtime DSN is a separately authenticated login. Temporary role and
+// schema mutations are made only against the disposable fixture database.
+func TestEvidenceRuntimeRejectsPrivilegeAndSchemaDrift(t *testing.T) {
+	admin := openDisposablePostgres(t)
+	if err := (&EvidenceService{db: admin}).initializeSchema(); err != nil {
+		t.Fatal(err)
+	}
+	role := "evidence_drift_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	group := role + "_group"
+	password := uuid.NewString()
+	if _, err := admin.Exec("CREATE ROLE " + group + " NOLOGIN; CREATE ROLE " + role +
+		" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION PASSWORD '" + password + "'"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec("DROP OWNED BY " + role + "; DROP ROLE " + role + "; DROP ROLE " + group); err != nil {
+			t.Errorf("cleanup fixture roles: %v", err)
+		}
+	})
+	if _, err := admin.Exec("GRANT USAGE ON SCHEMA public TO " + role +
+		"; GRANT SELECT, INSERT ON public.certificates TO " + role); err != nil {
+		t.Fatal(err)
+	}
+	dsn, err := url.Parse(os.Getenv("EVIDENCE_TEST_DATABASE_URL"))
+	if err != nil { t.Fatal(err) }
+	dsn.User = url.UserPassword(role, password)
+	db, err := sql.Open("postgres", dsn.String())
+	if err != nil { t.Fatal(err) }
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	service := &EvidenceService{db: db}
+	if err := service.validateRuntimeDatabase(); err != nil { t.Fatalf("positive role: %v", err) }
+	for _, tc := range []struct { name, change, restore string }{
+		{"createrole", "ALTER ROLE " + role + " CREATEROLE", "ALTER ROLE " + role + " NOCREATEROLE"},
+		{"createdb", "ALTER ROLE " + role + " CREATEDB", "ALTER ROLE " + role + " NOCREATEDB"},
+		{"membership", "GRANT " + group + " TO " + role, "REVOKE " + group + " FROM " + role},
+		{"update", "GRANT UPDATE ON public.certificates TO " + role, "REVOKE UPDATE ON public.certificates FROM " + role},
+		{"extra policy", "CREATE POLICY fixture_wide ON public.certificates FOR SELECT USING (true)", "DROP POLICY fixture_wide ON public.certificates"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := admin.Exec(tc.change); err != nil { t.Fatal(err) }
+			t.Cleanup(func() {
+				if _, err := admin.Exec(tc.restore); err != nil { t.Errorf("restore fixture: %v", err) }
+			})
+			if err := service.validateRuntimeDatabase(); err == nil { t.Fatal("unsafe role/schema accepted") }
+		})
+		if err := service.validateRuntimeDatabase(); err != nil { t.Fatalf("restored role: %v", err) }
+	}
+	// A temp relation shadows the unqualified name in this pooled session.
+	// Both the startup inspection and actual storage query must resolve public.
+	if _, err := db.Exec("CREATE TEMP TABLE certificates (cert_data jsonb)"); err != nil { t.Fatal(err) }
+	if err := service.validateRuntimeDatabase(); err != nil { t.Fatalf("qualified startup: %v", err) }
+	cert := validStorageTestCertificate()
+	cert.TenantID = "schema-shadow-" + uuid.NewString()
+	if err := service.StoreCertificate(context.Background(), cert); err != nil { t.Fatal(err) }
+	t.Cleanup(func() {
+		if _, err := admin.Exec("DELETE FROM public.certificates WHERE tenant_id = $1", cert.TenantID); err != nil { t.Errorf("cleanup fixture: %v", err) }
+	})
+	result, err := service.SearchCertificates(context.Background(), CertSearchRequest{TenantID: cert.TenantID})
+	if err != nil || result.Total != 1 || len(result.Certificates) != 1 || result.Certificates[0].TenantID != cert.TenantID {
+		t.Fatalf("qualified table isolation failed: result=%+v err=%v", result, err)
+	}
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM pg_temp.certificates").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("shadow table was used: count=%d err=%v", count, err)
+	}
+}
