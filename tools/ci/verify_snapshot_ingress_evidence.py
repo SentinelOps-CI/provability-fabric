@@ -17,8 +17,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-CONTRACT = "pf-disposable-ingress-observation-v3"
-WIRE = "pf-snapshot-ingress-v1"
+CONTRACT = "pf-disposable-ingress-observation-v4"
+WIRE = "pf-snapshot-ingress-v2"
 PREFIX = b"pf-reference-snapshot-"
 # (case, status, reason, resource observed, coordinator/actuator/ledger deltas)
 PLAN = [
@@ -194,7 +194,9 @@ def verify_report(report,source,run,attempt):
         outcome=case["outcome"]
         expected={"contract":WIRE,"status":status,"request_digest":None if status=="invalid" else digest(req)}
         if status=="committed":
-            expected|={"sha256":req["sha256"],"size":65536}
+            proof=outcome.get("commitment")
+            require(exact(proof,{"receipt","coordinator_observation","ack"}),"missing workload commitment")
+            expected|={"sha256":req["sha256"],"size":65536,"commitment":proof}
         elif reason is not None:
             expected["reason"]=reason
         if reason and reason.startswith("live_"):
@@ -255,6 +257,11 @@ def verify_report(report,source,run,attempt):
                       "status":"snapshot_ledger_committed",
                       "coordinator_observation_digest":digest(row["coordinator_observation"])},"ledger acknowledgment mismatch")
         observed_rows[identity]=cost
+        for case in report["cases"]:
+            request=case["request"]
+            if case["outcome"]["status"]=="committed" and (request["tenant"],request["operation"])==identity:
+                require(case["outcome"]["commitment"]=={k:row[k] for k in ("receipt","coordinator_observation","ack")},
+                        "workload proof differs from independently verified persistent evidence")
     expected_charges=[[*k,v] for k,v in sorted(observed_rows.items())]
     require(sorted(report["charges"])==expected_charges,"charge reconciliation mismatch")
     for account in policy["accounts"]:
@@ -292,7 +299,10 @@ def mutation_controls(report,source,run,attempt):
     rejected(lambda r:r["cases"][3]["client"].update(uid=65529))
     rejected(lambda r:r["cases"][0].update(extra_fields=[]))
     rejected(lambda r:r.update(boundary="production qualified"))
-    return 19
+    rejected(lambda r:r["cases"][12]["outcome"]["commitment"]["ack"].update(signature="0"*128))
+    rejected(lambda r:r["cases"][13]["outcome"].update(commitment=r["cases"][12]["outcome"]["commitment"]))
+    rejected(lambda r:r["cases"][18]["outcome"].pop("commitment"))
+    return 22
 
 
 def main():

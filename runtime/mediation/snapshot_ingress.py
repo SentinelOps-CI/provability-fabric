@@ -16,18 +16,20 @@ import subprocess
 import sys
 import time
 
-from .bound_snapshot import MAX_CONTENT, identity, ledger_key, run, transaction, validate_request
+from .bound_snapshot import MAX_CONTENT, grant_for, identity, ledger_key, run, transaction, validate_request, verify_result
 from .effect_protocol import ID, MAX_MESSAGE, canonical, decode, digest
 from .signed_protocol import public_key
 from .snapshot_ledger_transport import exchange as ledger_exchange
 from .snapshot_monitor import exchange as monitor_exchange
 from .snapshot_monitor_protocol import monitor_binding
-from .snapshot_policy import validate_policy
+from .snapshot_policy import decision, validate_policy
+from .snapshot_ledger_protocol import verify_ack
+from .snapshot_monitor_protocol import verify_observation
 from .snapshot_refusal import LIVE_REASONS, PolicyRefusal, REASONS
 from .snapshot_socket import check_peer, exchange as actuator_exchange, read_frame, write_frame
 from .signed_socket import PEER
 
-CONTRACT = "pf-snapshot-ingress-v1"
+CONTRACT = "pf-snapshot-ingress-v2"
 CONFIG_FIELDS = {"authority", "allowed", "policy", "store", "grant_private", "principals",
                  "socket", "actuator_uid", "monitor_socket", "monitor_uid",
                  "ledger_port", "ledger_ca", "ingress_socket", "peer_principals"}
@@ -98,12 +100,52 @@ def validate_config(cfg):
     return allowed, tuple(tokens), peers
 
 
+def verify_commitment(authority, request, content, proof, expected_cost):
+    """Verify historical commitment against independently pinned public authority.
+
+    This is not a fresh health attestation. Recovered historical snapshots
+    intentionally retain their original monitor observations and acknowledgment.
+    """
+    if type(proof) is not dict or set(proof) != {"receipt", "coordinator_observation", "ack"}:
+        raise ValueError("invalid committed proof inventory")
+    if type(expected_cost) is not int or not 1 <= expected_cost <= 10**12:
+        raise ValueError("invalid independently provisioned cost")
+    if authority.get("monitor_evidence_contract") != "bound-observations-v1":
+        raise ValueError("independent monitor authority required")
+    grant = grant_for(authority, request)
+    observation = verify_observation(authority, grant, "coordinator", proof["coordinator_observation"])
+    verify_result(authority, grant, (content, proof["receipt"]))
+    verify_ack(authority, grant, proof["receipt"], expected_cost, proof["ack"], observation=observation)
+    actuator = proof["receipt"]["payload"]["actuator_observation"]["payload"]
+    coordinator = observation["payload"]
+    if coordinator["nonce"] == actuator["nonce"] or coordinator["issued_at"] > actuator["issued_at"]:
+        raise ValueError("incoherent commitment observations")
+    return proof
+
+
+def committed_proof(cfg, allowed, request, content):
+    """Read already committed evidence; never issue a second external effect."""
+    authority = cfg["authority"]
+    grant = grant_for(authority, request)
+    key = request["tenant"], request["operation"]
+    approved = decision(cfg["policy"], allowed, request, authority["policy_digest"])
+    with transaction(Path(cfg["store"]), authority, "coordinator") as db:
+        row = db.execute("SELECT grant,content,receipt FROM snapshots WHERE tenant=? AND operation=?", key).fetchone()
+        co = db.execute("SELECT observation FROM monitor_observations WHERE tenant=? AND operation=?", key).fetchone()
+        ack = db.execute("SELECT acknowledgment FROM ledger_acks WHERE tenant=? AND operation=?", key).fetchone()
+        if row is None or row[0] != canonical(grant) or row[1] != content or row[2] is None or co is None or ack is None:
+            raise ValueError("incomplete durable commitment")
+        proof = {"receipt": decode(row[2]), "coordinator_observation": decode(co[0]), "ack": decode(ack[0])}
+        return verify_commitment(authority, request, content, proof, approved[0])
+
+
 def response(status, request_digest, reason=None, content=None, proof=None):
     result = {"contract": CONTRACT, "status": status, "request_digest": request_digest}
     if status == "committed":
-        if type(content) is not bytes:
-            raise ValueError("missing committed bytes")
-        result |= {"sha256": hashlib.sha256(content).hexdigest(), "size": len(content)}
+        if type(content) is not bytes or type(proof) is not dict:
+            raise ValueError("missing committed bytes or proof")
+        result |= {"sha256": hashlib.sha256(content).hexdigest(), "size": len(content),
+                   "commitment": proof}
     elif reason is not None:
         result["reason"] = reason
         if proof is not None:
@@ -134,7 +176,11 @@ def handle(cfg, allowed, tokens, peers, peer):
                       monitor_transport=lambda grant,nonce: monitor_exchange(cfg["monitor_socket"],cfg["monitor_uid"],grant,nonce),
                       ledger_transport=lambda grant,receipt,observation: ledger_exchange(
                           cfg["ledger_port"],cfg["ledger_ca"],grant,receipt,observation))
-        return response("committed",request_digest,content=content),content
+        proof = committed_proof(cfg, allowed, request, content)
+        metadata = response("committed", request_digest, content=content, proof=proof)
+        if len(canonical(metadata)) > MAX_MESSAGE:
+            raise ValueError("committed proof exceeds wire bound")
+        return metadata, content
     except PolicyRefusal as exc:
         if exc.reason in LIVE_REASONS and exc.proof is None:
             return response("unavailable",request_digest,"unconfirmed"),None
@@ -165,8 +211,8 @@ def serve(cfg):
                     continue
 
 
-def exchange(path, coordinator_uid, data):
-    """Workload client; verify server UID, exact request binding and bytes."""
+def exchange(path, coordinator_uid, data, *, authority, expected_cost):
+    """Verify pinned server UID and independent commitment before returning bytes."""
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as peer:
         peer.settimeout(5)
         peer.connect(str(path))
@@ -187,7 +233,8 @@ def exchange(path, coordinator_uid, data):
             raise ValueError("unrelated ingress response")
         if status == "committed":
             content = read_frame(peer,MAX_CONTENT,deadline,allow_empty=True)
-            if metadata != response("committed",binding,content=content) or metadata["sha256"] != request["sha256"]:
+            proof = verify_commitment(authority, request, content, metadata.get("commitment"), expected_cost)
+            if metadata != response("committed", binding, content=content, proof=proof):
                 raise ValueError("committed content mismatch")
             return metadata,content
         if status == "denied" and metadata.get("reason") in REASONS:

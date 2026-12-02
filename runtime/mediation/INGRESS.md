@@ -10,7 +10,7 @@ arbitrary filesystem, process, network or model effects.
 ## Wire and outcome contract
 
 One 4-byte big-endian length followed by bounded JSON:
-{contract:"pf-snapshot-ingress-v1",token,request}. The request contains exactly
+{contract:"pf-snapshot-ingress-v2",token,request}. The request contains exactly
 tenant, subject, operation, resource and sha256. No path, cost, risk score,
 authority, executable, endpoint or configuration selector is accepted.
 The operator maps Linux peer UIDs to exact tenant/subject identities;
@@ -18,7 +18,7 @@ the coordinator independently validates the bearer token and allowed scope.
 The client verifies the coordinator's kernel UID, response request digest,
 content size and digest.
 
-A committed response has the metadata frame and a raw content frame
+A committed response has a metadata frame including the three signed commitment envelopes and a raw content frame
 (possibly empty). Invalid requests and denied requests return metadata only.
 A denial is a specific evaluated policy refusal. Live monitor denials are
 signed under a separate refusal domain, bound to the grant, role, configuration
@@ -91,3 +91,22 @@ The v2 disposable observation contract replaces inferred os.access checks with a
 ### Workload-side observations and independent plan binding
 
 The v3 report retains each actual subprocess effective UID, returned byte length and SHA-256 (including empty denial/unavailable responses), and envelope extra-field names. The separate consumer fixes the expected resource scope, content digest, request identities, role and output bytes for every planned case rather than accepting arbitrary requests associated with case labels. It rejects mismatched role, nonempty denial, mutated content digest, changed case request and scope relabeling. These measurements are produced by the disposable trusted fixture; they do not authenticate a production observer or prove that a model prompt executed. The legacy production red-team obligation remains blocking.
+
+### Workload-verifiable durable commitment (wire v2)
+
+A successful workload client now receives and verifies the persisted actuator
+receipt (including its monitor observation), coordinator monitor observation
+and separate ledger acknowledgment against operator-provisioned public
+authority and expected cost. The ingress reads the already committed row and
+proof from its bound store, verifies the exact request/content/acknowledgment,
+and refuses oversized proofs. No extra effect is issued. The client must
+supply the trusted authority and cost independently; no response-supplied key
+or cost is trusted. No bytes are returned by the client API on proof failure.
+Historical replay retains original signatures; it is not fresh authorization
+or a rollback-resistance guarantee. This is a breaking reference wire/client
+change, requiring coordinated deployment; no v1 success downgrade is accepted.
+The v4 independent report compares every workload-visible proof with the
+separately authenticated persistent operation inventory, including recovery
+and replay, and rejects substituted, mutated or missing proof. The disposable
+fixture uses its own provisioned public authority and cost; this does not
+establish production-independent trust roots or general model mediation.

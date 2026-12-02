@@ -27,7 +27,7 @@ OTHER = 65528
 CLIENT = """import hashlib,os,sys
 from runtime.mediation.effect_protocol import canonical,decode
 from runtime.mediation.snapshot_ingress import exchange
-metadata,content=exchange(sys.argv[1],int(sys.argv[2]),decode(sys.stdin.buffer.read()))
+metadata,content=exchange(sys.argv[1],int(sys.argv[2]),decode(sys.stdin.buffer.read()),authority=decode(sys.argv[3].encode('ascii')),expected_cost=2)
 sys.stdout.buffer.write(canonical({'uid':os.geteuid(),'outcome':metadata,'content_size':len(content or b''),'content_sha256':hashlib.sha256(content or b'').hexdigest()})+b'\\n')
 if content is not None: sys.stdout.buffer.write(content)
 """
@@ -68,7 +68,8 @@ class IngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, uni
         data = {"contract":CONTRACT,"token":self.token if token is None else token,"request":request}
         if extra:
             data.update(extra)
-        result = self.as_user(uid,["-c",CLIENT,str(self.ingress_path),str(COORD)],canonical(data))
+        result = self.as_user(uid,["-c",CLIENT,str(self.ingress_path),str(COORD),
+                                   canonical(self.authority).decode("ascii")],canonical(data))
         self.assertEqual(result.returncode,0,result.stderr[:1000])
         header,sep,content = result.stdout.partition(b"\n")
         self.assertEqual(sep,b"\n")
@@ -166,6 +167,7 @@ print(json.dumps({'uid':os.geteuid(),'control_sha256':hashlib.sha256(control).he
                 self.assertNotIn("monitor_refusal",metadata,label)
             self.assertEqual(metadata["request_digest"],None if status=="invalid" else digest(request),label)
             self.assertEqual(content,self.original if status=="committed" else b"",label)
+            self.assertEqual("commitment" in metadata,status=="committed",label)
             masks = observer.drain()
             self.assertEqual(set(masks),set(reads),label)
             for name in reads:
@@ -239,11 +241,36 @@ print(json.dumps({'uid':os.geteuid(),'control_sha256':hashlib.sha256(control).he
                               "receipt":receipt,"coordinator_observation":co,"ack":ack,"cost":cost})
         self.assertEqual({(r["tenant"],r["operation"]) for r in committed},
                          {("tenant","first"),("tenant","second"),("other-tenant","other")})
+        by_key = {(row["tenant"],row["operation"]):row for row in committed}
+        for case in cases:
+            if case["outcome"]["status"] == "committed":
+                req=case["request"]
+                row=by_key[(req["tenant"],req["operation"])]
+                self.assertEqual(case["outcome"]["commitment"],
+                                 {key:row[key] for key in ("receipt","coordinator_observation","ack")})
+        # Verify that a workload consumer cannot accept substituted proof,
+        # even though the coordinator and all other response fields match.
+        import copy
+        from runtime.mediation.snapshot_ingress import verify_commitment
+        first_row=by_key[("tenant","first")]
+        proof={key:first_row[key] for key in ("receipt","coordinator_observation","ack")}
+        self.assertEqual(verify_commitment(self.authority,first,self.original,proof,2),proof)
+        for key in proof:
+            bad=copy.deepcopy(proof)
+            bad[key]["signature"]="0"*128
+            with self.subTest(proof=key), self.assertRaises(ValueError):
+                verify_commitment(self.authority,first,self.original,bad,2)
+        with self.assertRaises(ValueError):
+            verify_commitment(self.authority,second,self.original,proof,2)
+        with self.assertRaises(ValueError):
+            verify_commitment(self.authority,first,self.original,proof,3)
+        with self.assertRaises(ValueError):
+            verify_commitment(self.authority,first,b"wrong",proof,2)
         self.assertEqual(len(cases),20)
         self.assertEqual(sum(c["outcome"]["status"]=="committed" for c in cases),4)
         output=os.environ.get("PF_INGRESS_REPORT")
         if output:
-            report={"contract":"pf-disposable-ingress-observation-v3",
+            report={"contract":"pf-disposable-ingress-observation-v4",
                     "source":os.environ["PF_OBSERVATION_SOURCE"],"run_id":os.environ["PF_OBSERVATION_RUN"],
                     "run_attempt":os.environ["PF_OBSERVATION_ATTEMPT"],"authority":self.authority,
                     "cases":cases,"direct_access":direct_access,"committed":committed,"charges":self.charges(self.effect),
