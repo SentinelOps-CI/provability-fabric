@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Seeded shared PostgreSQL cross-service authority
+on:
+  pull_request:
+    branches: [main, security/evidence-tenant-access-20261125]
+    paths:
+      - 'runtime/retrieval-gateway/**'
+      - 'services/evidence-service/**'
+      - 'scripts/ci/combined-seeded-*'
+      - 'scripts/test_combined_seeded_authority.py'
+      - '.github/workflows/combined-seeded-authority.yml'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Seed distinct roles and exercise both real service images
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          umask 077
+          out="$RUNNER_TEMP/combined-seeded-report"
+          mkdir "$out"
+          fixture="$(mktemp -d "$RUNNER_TEMP/combined-seeded.XXXXXX")"
+          export PF_EVIDENCE_ACCESS_FILE="$fixture/access.json"
+          export PF_EVIDENCE_RUNTIME_PASSWORD="$(openssl rand -hex 32)"
+          export PF_RETRIEVAL_RUNTIME_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$PF_EVIDENCE_RUNTIME_PASSWORD"
+          echo "::add-mask::$PF_RETRIEVAL_RUNTIME_PASSWORD"
+          project="pf-seeded-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          compose=(docker compose --project-name "$project" --profile full -f docker-compose.yml -f scripts/ci/combined-seeded-compose.yml)
+          cleanup() {
+            status=$?
+            trap - EXIT
+            "${compose[@]}" down --volumes --remove-orphans || status=1
+            rm -rf "$fixture"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          python3 - "$fixture" <<'PY'
+          import base64, hashlib, json, secrets, sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          tokens, entries={},[]
+          for name in ("a","b"):
+              raw=secrets.token_bytes(32)
+              token=base64.urlsafe_b64encode(raw).decode().rstrip("=")
+              print("::add-mask::"+token)
+              tokens[name]=token
+              entries.append(dict(tenant="tenant-"+name,token_sha256=hashlib.sha256(raw).hexdigest(),read=True,write=True))
+          (root/"access.json").write_text(json.dumps(entries))
+          (root/"tokens.json").write_text(json.dumps(tokens))
+          PY
+          export PF_RECEIPT_SIGNING_KEY_FILE="$fixture/receipt.pem"
+          export PF_RETRIEVAL_JWT_SIGNING_KEY_FILE="$fixture/issuer.pem"
+          openssl genpkey -algorithm Ed25519 -out "$PF_RECEIPT_SIGNING_KEY_FILE"
+          openssl genpkey -algorithm Ed25519 -out "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE"
+          openssl pkey -in "$PF_RECEIPT_SIGNING_KEY_FILE" -pubout -out "$out/receipt-public.pem"
+          chmod 600 "$PF_RECEIPT_SIGNING_KEY_FILE" "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE"
+          export PF_RETRIEVAL_JWT_ISSUER=pf-compose-smoke
+          export PF_RETRIEVAL_JWT_VERIFY_KEYS_JSON
+          PF_RETRIEVAL_JWT_VERIFY_KEYS_JSON="$(python3 scripts/retrieval_auth_smoke.py export-public "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE")"
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up -d --wait --wait-timeout 120 postgres
+          admin() {
+            "${compose[@]}" exec -T postgres psql -X -v ON_ERROR_STOP=1 -U sentinelops -d sentinelops "$@"
+          }
+          "${compose[@]}" exec -T -e PF_RETRIEVAL_RUNTIME_PASSWORD postgres psql -X -v ON_ERROR_STOP=1 -U sentinelops -d sentinelops < scripts/ci/combined-seeded-retrieval.sql
+          "${compose[@]}" up -d --build --wait --wait-timeout 240 postgres redis runtime-sidecar ledger retrieval-gateway evidence-service
+          python3 scripts/test_evidence_compose_migration.py --tokens "$fixture/tokens.json" --phase seed
+          test "$(admin -Atc 'SELECT count(*) FROM public.documents')" = 6
+          test "$(admin -Atc 'SELECT count(*) FROM public.certificates')" = 2
+          # Exercise actual independently authenticated database login roles.
+          role_query() {
+            local role="$1" password="$2"; shift 2
+            "${compose[@]}" exec -T -e "PGPASSWORD=$password" postgres psql -h 127.0.0.1 -X -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -U "$role" -d sentinelops "$@"
+          }
+          for role in pf_evidence_runtime pf_retrieval_runtime; do
+            if [[ "$role" == pf_evidence_runtime ]]; then
+              password="$PF_EVIDENCE_RUNTIME_PASSWORD"; allowed=certificates; forbidden=documents
+            else
+              password="$PF_RETRIEVAL_RUNTIME_PASSWORD"; allowed=documents; forbidden=certificates
+            fi
+            test "$(role_query "$role" "$password" -Atc 'SELECT current_user')" = "$role"
+            test "$(role_query "$role" "$password" -Atc "SELECT count(*) FROM public.$allowed")" = 0
+            if role_query "$role" "$password" -Atc "SELECT count(*) FROM public.$forbidden" > "$out/$role-denied.txt" 2>&1; then
+              echo "unexpected cross-service database access" >&2; exit 1
+            fi
+            grep -q '42501' "$out/$role-denied.txt"
+          done
+          probe() {
+            python3 scripts/test_combined_seeded_authority.py "$fixture/tokens.json" "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE" "$out/receipt-public.pem" "$1" "$out/$1.json"
+          }
+          probe initial
+          admin -c "UPDATE public.documents SET labels=ARRAY['secret'] WHERE id='a-change'"
+          probe reclassified
+          admin -c "UPDATE public.documents SET labels=ARRAY['public'] WHERE id='a-change'"
+          retrieval_before="$("${compose[@]}" ps -q retrieval-gateway)"
+          test -n "$retrieval_before"
+          "${compose[@]}" stop evidence-service
+          "${compose[@]}" rm -f evidence-service evidence-db-role evidence-migrate
+          "${compose[@]}" up -d --wait --wait-timeout 180 evidence-service
+          test "$("${compose[@]}" ps -q retrieval-gateway)" = "$retrieval_before"
+          python3 scripts/test_evidence_compose_migration.py --tokens "$fixture/tokens.json" --phase verify
+          probe restored
+          test "$(admin -Atc 'SELECT count(*) FROM public.documents')" = 6
+          test "$(admin -Atc 'SELECT count(*) FROM public.certificates')" = 2
+          git rev-parse HEAD > "$out/source.txt"
+          printf '%s/%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$out/run.txt"
+          (cd "$out" && sha256sum ./*.json ./*.txt ./receipt-public.pem > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: combined-seeded-authority-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/combined-seeded-report/
+          if-no-files-found: error
