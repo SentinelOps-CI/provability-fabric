@@ -17,6 +17,7 @@ on:
       - 'runtime/tool-broker/**'
       - 'core/crypto/dsse/**'
       - 'tools/ci/verify_snapshot_ingress_evidence.py'
+      - 'tools/ci/verify_signed_snapshot_evidence.py'
       - 'tests/test_snapshot_live_monitor.py'
       - 'tests/test_snapshot_role_isolation.py'
       - 'tests/fixtures/snapshot_role_client.py'
@@ -99,7 +100,7 @@ jobs:
             PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
             PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
             PF_SIGNED_PROFILE_REPORT="$RUNNER_TEMP/snapshot-ingress/signed-profile.json" \
-            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
             /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
             | tee "$RUNNER_TEMP/snapshot-ingress/signed-profile.txt"
           grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/signed-profile.txt"
@@ -127,7 +128,7 @@ jobs:
             PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
             PF_SIGNED_PROFILE_REPORT="$RUNNER_TEMP/snapshot-ingress/go-signed-profile.json" \
             PF_SNAPSHOT_GO_APPROVAL_BINARY="$RUNNER_TEMP/snapshot-kernel.test" \
-            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
             /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
             | tee "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.txt"
           grep -Fx 'APPROVAL PRODUCER: actual-go-kernel' "$RUNNER_TEMP/snapshot-ingress/go-signed-profile.txt"
@@ -146,13 +147,21 @@ jobs:
             PF_SIGNED_PROFILE_REPORT="$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.json" \
             PF_SNAPSHOT_GO_APPROVAL_BINARY="$RUNNER_TEMP/snapshot-kernel.test" \
             PF_SNAPSHOT_BROKER_BINARY="$PWD/target/debug/tool-broker" \
-            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
             /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
             | tee "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.txt"
           grep -Fx 'APPROVAL PRODUCER: actual-go-rust-broker' "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.txt"
           grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.txt"
           test -s "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.json"
           sha256sum "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.json"
+      - name: Independently verify broker export and full signed commitment
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tools/ci/verify_signed_snapshot_evidence.py \
+            "$RUNNER_TEMP/snapshot-ingress/broker-signed-profile.json" \
+            --source "${{ github.event.pull_request.head.sha }}" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --go-binary "$RUNNER_TEMP/snapshot-kernel.test" --broker-binary "$PWD/target/debug/tool-broker" \
+            | tee "$RUNNER_TEMP/snapshot-ingress/broker-verification.txt"
       - name: Independently verify ingress evidence and mutation sensitivity
         run: |
           set -euo pipefail

@@ -135,7 +135,7 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
             self.approval_producer={"kind":"actual-go-rust-broker","issuer_uid":issuer_uid,
                 "broker_uid":broker_uid,"binary_sha256":hashlib.sha256(producer.read_bytes()).hexdigest(),
                 "broker_sha256":hashlib.sha256(broker.read_bytes()).hexdigest(),
-                "export_sha256":hashlib.sha256(raw).hexdigest(),
+                "export_sha256":hashlib.sha256(raw).hexdigest(),"export_bytes":b64(raw),
                 "reservation_sha256":hashlib.sha256(tombstones[0].read_bytes()).hexdigest(),
                 "plan_sha256":hashlib.sha256(plan).hexdigest(),"restart_replay_refused":True}
             return package
@@ -251,7 +251,8 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         bad,content=self.workload(request,uid=OTHER)
         self.assertEqual(bad["outcome"]["status"],"denied")
         self.assertEqual(content,b"")
-        self.assertEqual(observer.drain(),{})
+        wrong_peer_masks=observer.drain()
+        self.assertEqual(wrong_peer_masks,{})
         good,content=self.workload(request,uid=WORKLOAD)
         self.assertEqual(good["outcome"]["status"],"committed")
         self.assertEqual(content,self.original)
@@ -265,7 +266,8 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         self.assertEqual(again["outcome"]["status"],"committed")
         self.assertEqual(content,self.original)
         self.assertEqual(again["outcome"]["commitment"],good["outcome"]["commitment"])
-        self.assertEqual(observer.drain(),{})
+        replay_masks=observer.drain()
+        self.assertEqual(replay_masks,{})
         self.assertEqual(len(self.rows(self.effect)),1)
         self.assertEqual(self.charges(self.effect),[("tenant","signed-op",2)])
         self.assertEqual(self.charges(self.control),self.charges(self.effect))
@@ -281,6 +283,10 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         if path:=os.environ.get("PF_SIGNED_PROFILE_REPORT"):
             Path(path).write_bytes(canonical({"contract":"pf-signed-profile-observation-v1",
                 "source":os.environ["PF_OBSERVATION_SOURCE"],"run":os.environ["PF_OBSERVATION_RUN"],
+                "attempt":os.environ["PF_OBSERVATION_ATTEMPT"],
+                "allowed":self.allowed,"policy":self.policy,"monitor_config":self.config,
+                "row_counts":{"coordinator":len(self.rows(self.control)),"actuator":len(self.rows(self.effect)),"ledger":len(rows)},
+                "charges":self.charges(self.effect),"wrong_peer_masks":wrong_peer_masks,"replay_masks":replay_masks,
                 "authority":self.authority,"approval":self.approval,"approval_producer":self.approval_producer,"request":request,
                 "observed_mask":observed["document"],"content_sha256":hashlib.sha256(content).hexdigest(),
                 "ledger":{"grant":grant,"receipt":receipt,"cost":cost},
