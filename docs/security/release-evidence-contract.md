@@ -176,3 +176,7 @@ The original individual semantic entry point remains a partial diagnostic.
 ### Uncached Go native transcript adjudication
 
 The release qualification consumer now accepts a bounded JSON event stream from an independently specified Go test population. It requires exact package and test names, start/run/pass lifecycle, valid pause/continue transitions, package completion and process exit zero. Cached, skipped, failed, duplicate, omitted and unexpected tests reject. The signed collector and source-bound path use the same fixed semantic consumer. A dedicated PR-only native smoke runs all seven Go DSSE tests with count=1, readonly module resolution and the repository checkout. This extends the native obligation coverage; it is not a complete release test inventory, a proof of executed command semantics, or production collector authentication. The production fence is unchanged.
+
+### Artifact availability boundary
+
+Run 46907908942 successfully uploaded its fixture and read matching metadata, but the ZIP endpoint returned HTTP 404. The smoke now separates upload and authenticated retrieval into dependent jobs, using the exact uploader outputs and the independently reconstructed fixture bytes. This tests whether the completed producer-job boundary resolves availability; it does not establish the original cause or guarantee download availability before the entire workflow completes. Non-302 archive endpoint errors retain a redacted stage and numeric status, fail closed and do not retry. Same-workflow trust remains shared. No release approval path changes.

@@ -138,6 +138,39 @@ class ArtifactEvidenceTests(unittest.TestCase):
                 api.open.assert_called_once()
                 self.assertTrue(body.closed)
 
+    def test_zip_http_failure_remains_blocking_without_retry(self):
+        from unittest.mock import Mock, patch
+        from urllib.error import HTTPError
+        import json
+        import traceback
+
+        class Response(io.BytesIO):
+            status = 200
+
+        for status in (403, 404, 429, 503):
+            with self.subTest(status=status):
+                api = Mock()
+                body = io.BytesIO(b"private-body")
+                api.open.side_effect = [
+                    Response(json.dumps(fixture()).encode()),
+                    HTTPError("https://api.github.com/private-url", status,
+                              "private-message", {"X-Private": "private-header"}, body),
+                ]
+                with patch("tools.ci.github_artifact_evidence.build_opener", return_value=api) as opener:
+                    try:
+                        retrieve(POLICY, "private-token")
+                    except EvidenceError as error:
+                        self.assertEqual(str(error), f"artifact retrieval failed: redirect_transport HTTP {status}")
+                        rendered = "".join(traceback.format_exception(error))
+                        for value in ("private-body", "private-url", "private-message",
+                                      "private-header", "private-token"):
+                            self.assertNotIn(value, rendered)
+                    else:
+                        self.fail("archive retrieval failure accepted")
+                    opener.assert_called_once()
+                self.assertEqual(api.open.call_count, 2)
+                self.assertTrue(body.closed)
+
     def test_redacted_transport_stage_diagnostics(self):
         from http.client import IncompleteRead
         from unittest.mock import Mock, patch

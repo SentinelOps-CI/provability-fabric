@@ -142,7 +142,9 @@ def _retrieve(policy, token, *, capture):
                 raise EvidenceError("expected signed archive redirect")
         except HTTPError as exc:
             try:
-                _check(exc.code == 302, "unexpected archive redirect status")
+                if exc.code != 302:
+                    # Let the outer HTTP handler redact the stage and status.
+                    raise
                 url = _signed_url(exc.headers.get("Location"))
             finally:
                 exc.close()

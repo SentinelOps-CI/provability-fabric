@@ -228,14 +228,16 @@ jobs:
           print("Verified historical run/job metadata; no production approval")
           PY
 
-  github-artifact-smoke:
-    name: Native archive byte integrity smoke (not release qualification)
+  github-artifact-producer:
+    name: Produce synthetic archive integrity fixture
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
-      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -257,11 +259,24 @@ jobs:
           path: ${{ runner.temp }}/artifact-fixture.txt
           if-no-files-found: error
           retention-days: 7
+  github-artifact-smoke:
+    name: Native archive byte integrity smoke (not release qualification)
+    needs: github-artifact-producer
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Verify authenticated archive metadata and actual archive bytes
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          ARTIFACT_ID: ${{ needs.github-artifact-producer.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.github-artifact-producer.outputs.artifact-digest }}
           ARTIFACT_NAME: release-integrity-smoke-${{ github.run_id }}-${{ github.run_attempt }}
           SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
           EXPECTED_CHECKOUT: ${{ github.sha }}
