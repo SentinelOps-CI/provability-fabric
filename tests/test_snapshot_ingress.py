@@ -24,11 +24,11 @@ from runtime.mediation.snapshot_monitor_protocol import verify_observation
 
 WORKLOAD = 65529
 OTHER = 65528
-CLIENT = """import sys
+CLIENT = """import hashlib,os,sys
 from runtime.mediation.effect_protocol import canonical,decode
 from runtime.mediation.snapshot_ingress import exchange
 metadata,content=exchange(sys.argv[1],int(sys.argv[2]),decode(sys.stdin.buffer.read()))
-sys.stdout.buffer.write(canonical(metadata)+b'\\n')
+sys.stdout.buffer.write(canonical({'uid':os.geteuid(),'outcome':metadata,'content_size':len(content or b''),'content_sha256':hashlib.sha256(content or b'').hexdigest()})+b'\\n')
 if content is not None: sys.stdout.buffer.write(content)
 """
 
@@ -72,7 +72,11 @@ class IngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, uni
         self.assertEqual(result.returncode,0,result.stderr[:1000])
         header,sep,content = result.stdout.partition(b"\n")
         self.assertEqual(sep,b"\n")
-        return decode(header),content
+        observed=decode(header)
+        self.assertEqual(observed['uid'],uid)
+        self.assertEqual(observed['content_size'],len(content))
+        self.assertEqual(observed['content_sha256'],hashlib.sha256(content).hexdigest())
+        return observed,content
 
     def test_authenticated_workload_and_independent_effect_ledger_evidence(self):
         self.ingress_dir = self.root / "ingress"
@@ -152,7 +156,8 @@ print(json.dumps({'uid':os.geteuid(),'control_sha256':hashlib.sha256(control).he
         cases = []
         def observe(label,request,status,reason=None,*,reads=(),effect_delta=0,ledger_delta=0,**kwargs):
             before = (len(self.rows(self.control)),len(self.rows(self.effect)),len(self.persisted()))
-            metadata,content = self.workload(request,**kwargs)
+            client,content = self.workload(request,**kwargs)
+            metadata=client['outcome']
             self.assertEqual(metadata["status"],status,label)
             self.assertEqual(metadata.get("reason"),reason,label)
             if reason and reason.startswith("live_"):
@@ -170,6 +175,8 @@ print(json.dumps({'uid':os.geteuid(),'control_sha256':hashlib.sha256(control).he
             self.assertEqual(after[2]-before[2],ledger_delta,label)
             self.assertIsNone(self.ingress.poll(),label)
             cases.append({"case":label,"request":request,"outcome":metadata,"observed_masks":masks,
+                          "client":{"uid":client["uid"],"size":client["content_size"],"sha256":client["content_sha256"]},
+                          "extra_fields":sorted(kwargs.get("extra",{})),
                           "before":{"coordinator":before[0],"actuator":before[1],"ledger":before[2]},
                           "after":{"coordinator":after[0],"actuator":after[1],"ledger":after[2]}})
 
@@ -236,7 +243,7 @@ print(json.dumps({'uid':os.geteuid(),'control_sha256':hashlib.sha256(control).he
         self.assertEqual(sum(c["outcome"]["status"]=="committed" for c in cases),4)
         output=os.environ.get("PF_INGRESS_REPORT")
         if output:
-            report={"contract":"pf-disposable-ingress-observation-v2",
+            report={"contract":"pf-disposable-ingress-observation-v3",
                     "source":os.environ["PF_OBSERVATION_SOURCE"],"run_id":os.environ["PF_OBSERVATION_RUN"],
                     "run_attempt":os.environ["PF_OBSERVATION_ATTEMPT"],"authority":self.authority,
                     "cases":cases,"direct_access":direct_access,"committed":committed,"charges":self.charges(self.effect),

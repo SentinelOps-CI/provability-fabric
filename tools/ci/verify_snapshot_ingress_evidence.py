@@ -17,7 +17,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
-CONTRACT = "pf-disposable-ingress-observation-v2"
+CONTRACT = "pf-disposable-ingress-observation-v3"
 WIRE = "pf-snapshot-ingress-v1"
 PREFIX = b"pf-reference-snapshot-"
 # (case, status, reason, resource observed, coordinator/actuator/ledger deltas)
@@ -122,6 +122,7 @@ def verify_report(report,source,run,attempt):
     require(exact(report,{"contract","source","run_id","run_attempt","authority","cases","committed",
                           "charges","allowed","policy","monitor_config","boundary","direct_access"}),"unexpected report fields")
     require(report["contract"]==CONTRACT and (report["source"],report["run_id"],report["run_attempt"])==(source,run,attempt),"source/run identity mismatch")
+    require(report["boundary"]=="actual local Linux workload ingress and loopback TLS PostgreSQL; not general production red-team","incorrect qualification scope")
     # Exact independent inventory of real direct-open negative controls.
     targets = sorted(["source-"+name for name in
                       ("document","unregistered","constrained","wrong-kind","spam","drift","failed-assumption")]
@@ -165,12 +166,31 @@ def verify_report(report,source,run,attempt):
     require(type(report["cases"]) is list and len(report["cases"])==len(PLAN),"incomplete case plan")
     counts=(0,0,0)
     requests={}
+    fixture_content=bytes(range(256))*256
+    fixture_hash=hashlib.sha256(fixture_content).hexdigest()
+    empty_hash=hashlib.sha256(b"").hexdigest()
+    expected_scope=sorted([["tenant","alice",r,fixture_hash] for r in ("document","unregistered","constrained","wrong-kind","spam","drift","failed-assumption")]+[["other-tenant","alice","document",fixture_hash]])
+    require(sorted(allowed)==expected_scope,"fixture scope differs from independent plan")
     nonces=set()
     for case,(name,status,reason,resource,delta) in zip(report["cases"],PLAN):
-        require(exact(case,{"case","request","outcome","observed_masks","before","after"}),"invalid case fields")
+        require(exact(case,{"case","request","outcome","observed_masks","before","after","client","extra_fields"}),"invalid case fields")
         require(case["case"]==name,"case order/identity mismatch")
         req=case["request"]
         check_request(req,status=="invalid")
+        expected_request={"tenant":"other-tenant" if name in ("cross_tenant","other","budget") else "tenant",
+                          "subject":"alice","operation":{"ledger_outage":"second","ledger_recovery":"second","historical_replay":"first"}.get(name,name),
+                          "resource":{"scope":"absent","static_spam":"spam","static_assumption":"drift"}.get(name,"document"),
+                          "sha256":fixture_hash}
+        if name=="caller_cost":
+            expected_request["usd_amount"]=-1
+        require(canonical(req)==canonical(expected_request),"request does not instantiate planned case: "+name)
+        require(case["extra_fields"]==(["cost"] if name=="invalid_extra" else []),"wrong extra envelope fields")
+        uid=65532 if name=="outsider" else 65528 if name in ("other","budget") else 65529
+        client=case["client"]
+        require(exact(client,{"uid","size","sha256"}) and type(client["uid"]) is int and client["uid"]==uid
+                and type(client["size"]) is int and client["size"]==(len(fixture_content) if status=="committed" else 0)
+                and client["sha256"]==(fixture_hash if status=="committed" else empty_hash),
+                "workload effect observation mismatch: "+name)
         outcome=case["outcome"]
         expected={"contract":WIRE,"status":status,"request_digest":None if status=="invalid" else digest(req)}
         if status=="committed":
@@ -266,7 +286,13 @@ def mutation_controls(report,source,run,attempt):
     rejected(lambda r:r["direct_access"][1]["attempts"][0].__setitem__(2,0))
     rejected(lambda r:r["direct_access"][2].update(control_sha256="0"*64))
     rejected(lambda r:r["direct_access"][0].update(observed_masks={"document":33}))
-    return 13
+    rejected(lambda r:r["cases"][4]["request"].update(tenant="tenant"))
+    rejected(lambda r:r["cases"][12]["client"].update(sha256="0"*64))
+    rejected(lambda r:r["cases"][2]["client"].update(size=1))
+    rejected(lambda r:r["cases"][3]["client"].update(uid=65529))
+    rejected(lambda r:r["cases"][0].update(extra_fields=[]))
+    rejected(lambda r:r.update(boundary="production qualified"))
+    return 19
 
 
 def main():
