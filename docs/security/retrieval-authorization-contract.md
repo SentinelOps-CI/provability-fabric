@@ -197,3 +197,7 @@ independently generated issuer and receipt keys. It checks exact returned
 identifiers, signed receipt commitments, concurrent tenant requests, label
 changes and revoked database SELECT access. It is not a production issuer
 rollout, ledger-persistence test or general proof of mediation.
+
+### Serving-relation and policy-definition checks
+
+The PostgreSQL serving adapter pins `public.documents` and the transaction-local search path. Startup requires the exact restrictive `FOR ALL TO PUBLIC` tenant predicate for both USING and WITH CHECK, forced RLS, and a restricted direct login with no explicit role memberships, owner membership, database creation, role creation, replication, schema creation, or table/column mutation privileges. The ordinary relation must not participate in inheritance or partitioning. The policy expression comparison is deliberately conservative and depends on the supported PostgreSQL deparser; deployment-specific schemas and group-based grants require explicit review. A disposable CI mutation retains the policy name and restrictive flag while replacing its predicates with true, observes the loss of database isolation, requires startup rejection, and restores the predicate before subsequent authorization tests. Explicit query-level tenant filtering remains separate defense in depth. This is startup validation, not protection against a malicious DBA or a guarantee against later catalog drift.
