@@ -239,6 +239,7 @@ impl ToolBroker {
 
     async fn submit_plan(&self, plan_json: &str) -> Result<KernelDecision> {
         let start_time = Instant::now();
+        anyhow::ensure!(!plan_json.is_empty() && plan_json.len() <= 256 * 1024, "Invalid submitted plan size");
         let plan_id = self.extract_plan_id(plan_json)?;
         let tenant_id = Self::extract_tenant_from_plan(plan_json).context("Missing or conflicting plan tenant")?;
         self.reserve_plan(&plan_id, plan_json.as_bytes()).await?;
@@ -346,9 +347,10 @@ impl ToolBroker {
                     Some(step) => {
                         let step = step.clone();
                         let tenant = plan.tenant_id.clone();
+                        let expires_at = plan.expires_at;
                         drop(plans);
                         let result = self
-                            .execute_approved_tool(tool_call, &step, plan_id, tenant.as_deref(), ctx)
+                            .execute_approved_tool(tool_call, &step, plan_id, tenant.as_deref(), ctx, expires_at)
                             .await?;
 
                         let latency = start_time.elapsed();
@@ -399,7 +401,9 @@ impl ToolBroker {
         plan_id: &str,
         bound_tenant: Option<&str>,
         ctx: Option<&ExecutionContext>,
+        expires_at: Instant,
     ) -> Result<ToolResult> {
+        anyhow::ensure!(Instant::now() < expires_at, "Approval expired before evaluation");
         let execution_id = Uuid::new_v4().to_string();
         let timestamp = UtcTimestamp::now();
 
@@ -489,6 +493,7 @@ impl ToolBroker {
             }
         }
 
+        anyhow::ensure!(Instant::now() < expires_at, "Approval expired during evaluation");
         // This broker currently has no qualified effect adapter. Passing
         // admission, receipt and rate-limit checks is not tool execution.
         if let Some(ref receipts) = step.receipts {
@@ -496,6 +501,7 @@ impl ToolBroker {
                 self.verify_receipt(receipt)?;
             }
         }
+        anyhow::ensure!(Instant::now() < expires_at, "Approval expired during receipt verification");
         Ok(ToolResult {
             success: false,
             result: Some(serde_json::json!({

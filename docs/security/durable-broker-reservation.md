@@ -35,3 +35,9 @@ requires a pre-provisioned store and its fixed demo ID is consumed after
 first submission; it is not a production service. Native tests exercise
 reopen, concurrent reservation, partial tombstone and abrupt process exit
 (not simulated disk power loss). No production state is touched.
+
+The broker-level test exercises its real persistent reservation hook across
+reopen, verifies a fresh ID remains available, and verifies that no approval
+is reconstructed. The input bound is checked before JSON parsing; expiry is
+also checked after throttling and receipt verification before the candidate
+returns authorization-only. These tests do not send a kernel approval request.

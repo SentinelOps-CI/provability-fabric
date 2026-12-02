@@ -26,7 +26,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           cargo test --locked -p tool-broker durable_plan_ids::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/reservation.txt"
-          grep -F '4 passed; 0 failed; 1 ignored' "$RUNNER_TEMP/reservation.txt"
+          grep -F '5 passed; 0 failed; 1 ignored' "$RUNNER_TEMP/reservation.txt"
           cargo test --locked -p tool-broker -- --test-threads=1
           cargo check --locked -p tool-broker
           git diff --exit-code -- Cargo.lock

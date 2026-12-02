@@ -143,9 +143,26 @@ mod tests {
         let store = ReservationStore::open(&f.0, ID).unwrap();
         let wins = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..16).map(|_| scope.spawn(|| store.reserve("race", b"plan").is_ok())).collect();
-            threads.into_iter().map(|t| usize::from(t.join().unwrap())).sum::<usize>()
+            threads.into_iter().map(|t| if t.join().unwrap() { 1usize } else { 0 }).sum::<usize>()
         });
         assert_eq!(wins, 1);
+    }
+
+    #[tokio::test]
+    async fn broker_reservation_hook_survives_reopen() {
+        let f = Fixture::new();
+        let url = "http://127.0.0.1:1".to_string();
+        let raw = br#"{"plan_id":"broker-reopen","tenant":"tenant-a","steps":[]}"#;
+        let broker = crate::ToolBroker::open(url.clone(), &f.0, ID).unwrap();
+        broker.reserve_plan("broker-reopen", raw).await.unwrap();
+        assert!(broker.reserve_plan("broker-reopen", raw).await.is_err());
+        drop(broker);
+        let reopened = crate::ToolBroker::open(url, &f.0, ID).unwrap();
+        assert!(reopened.reserve_plan("broker-reopen", raw).await.is_err());
+        assert!(reopened.reserve_plan("new-plan", b"new submission").await.is_ok());
+        // No kernel request or reconstructed approval is necessary to test this hook.
+        let call = crate::ToolCall {tool:"email".to_string(),args:std::collections::HashMap::new(),step_index:Some(0)};
+        assert!(reopened.execute_tool(&call, "broker-reopen").await.is_err());
     }
 
     #[test]
