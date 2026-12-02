@@ -304,7 +304,7 @@ func (s *EvidenceService) initializeSchema() error {
 	}
 
 	schema := `
-	CREATE TABLE IF NOT EXISTS certificates (
+	CREATE TABLE IF NOT EXISTS public.certificates (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 		bundle_id VARCHAR(255) NOT NULL,
 		policy_hash VARCHAR(64) NOT NULL,
@@ -321,20 +321,20 @@ func (s *EvidenceService) initializeSchema() error {
 		created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 	);
 	
-	CREATE INDEX IF NOT EXISTS idx_certificates_tenant_id ON certificates(tenant_id);
-	CREATE INDEX IF NOT EXISTS idx_certificates_policy_hash ON certificates(policy_hash);
-	CREATE INDEX IF NOT EXISTS idx_certificates_session_id ON certificates(session_id);
-	CREATE INDEX IF NOT EXISTS idx_certificates_timestamp ON certificates(timestamp);
-	CREATE INDEX IF NOT EXISTS idx_certificates_ni_monitor ON certificates(ni_monitor);
+	CREATE INDEX IF NOT EXISTS idx_certificates_tenant_id ON public.certificates(tenant_id);
+	CREATE INDEX IF NOT EXISTS idx_certificates_policy_hash ON public.certificates(policy_hash);
+	CREATE INDEX IF NOT EXISTS idx_certificates_session_id ON public.certificates(session_id);
+	CREATE INDEX IF NOT EXISTS idx_certificates_timestamp ON public.certificates(timestamp);
+	CREATE INDEX IF NOT EXISTS idx_certificates_ni_monitor ON public.certificates(ni_monitor);
 	
 	-- Row Level Security for multi-tenant isolation
-	ALTER TABLE certificates ENABLE ROW LEVEL SECURITY;
+	ALTER TABLE public.certificates ENABLE ROW LEVEL SECURITY;
 	
 	-- PostgreSQL does not implement CREATE POLICY IF NOT EXISTS.
 	-- Replace only this service-owned policy within a single transaction,
 	-- preventing stale or overly permissive definitions from being reused.
-	DROP POLICY IF EXISTS tenant_isolation ON certificates;
-	CREATE POLICY tenant_isolation ON certificates
+	DROP POLICY IF EXISTS tenant_isolation ON public.certificates;
+	CREATE POLICY tenant_isolation ON public.certificates
 		FOR ALL TO PUBLIC
 		USING (tenant_id = current_setting('app.current_tenant', true))
 		WITH CHECK (tenant_id = current_setting('app.current_tenant', true));
@@ -521,7 +521,7 @@ func (s *EvidenceService) storeCertInDB(ctx context.Context, cert CertV1) error 
 	}
 	defer tx.Rollback()
 	query := `
-		INSERT INTO certificates (
+		INSERT INTO public.certificates (
 			bundle_id, policy_hash, proof_hash, automata_hash, labeler_hash,
 			ni_claim, ni_monitor, sidecar_build, tenant_id, session_id,
 			timestamp, cert_data
@@ -710,7 +710,7 @@ func (s *EvidenceService) searchCertsInDB(ctx context.Context, req CertSearchReq
 	}
 
 	// Count query
-	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM certificates %s", whereClause)
+	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM public.certificates %s", whereClause)
 	var total int
 	err = tx.QueryRowContext(ctx, countQuery, args...).Scan(&total)
 	if err != nil {
@@ -719,7 +719,7 @@ func (s *EvidenceService) searchCertsInDB(ctx context.Context, req CertSearchReq
 
 	// Data query
 	dataQuery := fmt.Sprintf(`
-		SELECT cert_data FROM certificates %s 
+		SELECT cert_data, tenant_id, session_id, policy_hash, ni_monitor FROM public.certificates %s 
 		ORDER BY timestamp DESC 
 		LIMIT $%d OFFSET $%d
 	`, whereClause, argIndex, argIndex+1)
@@ -734,8 +734,8 @@ func (s *EvidenceService) searchCertsInDB(ctx context.Context, req CertSearchReq
 
 	var certificates []CertV1
 	for rows.Next() {
-		var certData string
-		if err := rows.Scan(&certData); err != nil {
+		var certData, storedTenant, storedSession, storedPolicy, storedMonitor string
+		if err := rows.Scan(&certData, &storedTenant, &storedSession, &storedPolicy, &storedMonitor); err != nil {
 			return nil, 0, fmt.Errorf("scan certificate row: %w", err)
 		}
 
@@ -744,8 +744,10 @@ func (s *EvidenceService) searchCertsInDB(ctx context.Context, req CertSearchReq
 			return nil, 0, fmt.Errorf("decode stored certificate row: %w", err)
 		}
 
-		if req.TenantID != "" && cert.TenantID != req.TenantID {
-			return nil, 0, fmt.Errorf("stored certificate tenant does not match query scope")
+		if cert.TenantID != storedTenant || cert.SessionID != storedSession ||
+			cert.PolicyHash != storedPolicy || cert.NIMonitor != storedMonitor ||
+			storedTenant != req.TenantID {
+			return nil, 0, fmt.Errorf("stored certificate does not match indexed authority or query scope")
 		}
 		certificates = append(certificates, cert)
 	}
