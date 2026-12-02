@@ -9,7 +9,8 @@ import test_release_artifact_provenance as fixture
 from tools.ci.github_run_evidence import EvidenceError
 from tools.ci.release_archive_contents import MemberPolicy, VerifiedMember
 from tools.ci.release_qualification import digest
-from tools.ci.release_qualification_observation import DOMAIN, QualificationPlan, plan_binding, witness_bindings, adjudicate
+from tools.ci.release_source_binding import SourcePolicy
+from tools.ci.release_qualification_observation import DOMAIN, QualificationPlan, plan_binding, witness_bindings, adjudicate, adjudicate_source_bound
 
 NOW=fixture.NOW
 
@@ -64,6 +65,33 @@ class CollectorTests(unittest.TestCase):
         _,members=self.evidence()
         with self.assertRaises(EvidenceError): witness_bindings(self.provenance,self.plan,members,"0"*64)
         with self.assertRaises(EvidenceError): witness_bindings(self.provenance,replace(self.plan,collector_public_key=self.provenance.producer_public_key),members,self.pin)
+
+
+    def test_source_bound_composition_and_drift(self):
+        records,members=self.evidence()
+        raw=json.dumps(witness_bindings(self.provenance,self.plan,members,self.pin)|{
+            "started_at":(NOW-timedelta(minutes=2)).isoformat(),
+            "completed_at":(NOW-timedelta(minutes=1)).isoformat(),"issued_at":NOW.isoformat()}).encode()
+        sig=self.signer.sign(raw,key="other",domain=DOMAIN)
+        p=self.provenance
+        source=SourcePolicy(p.run.repository,p.run.repository_id,p.release_tag,p.run.commit,
+                            p.run.commit,self.plan.source_tree,p.run.workflow_path,self.plan.workflow_sha256)
+        def invoke(policy):
+            return adjudicate_source_bound(policy,p,self.plan,members,self.pin,b"producer",b"sig",
+                                           raw,sig,"fixture",now=NOW)
+        module="tools.ci.release_qualification_observation."
+        with patch(module+"retrieve_source",return_value={"commit":p.run.commit}) as get_source, \
+             patch(module+"retrieve_verified_contents",return_value=records) as get_records:
+            self.assertEqual(invoke(source)["qualification"]["result"]["test_count"],1)
+            self.assertEqual(get_source.call_count,2)
+            get_records.assert_called_once()
+        with patch(module+"retrieve_source") as get_source:
+            with self.assertRaises(EvidenceError):
+                invoke(replace(source,tree="0"*40))
+            get_source.assert_not_called()
+        with patch(module+"retrieve_source",side_effect=[{"commit":"a"},{"commit":"b"}]), \
+             patch(module+"retrieve_verified_contents",return_value=records):
+            with self.assertRaises(EvidenceError): invoke(source)
 
 if __name__=="__main__":
     unittest.main()

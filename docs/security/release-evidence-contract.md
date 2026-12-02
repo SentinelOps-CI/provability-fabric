@@ -165,3 +165,10 @@ the tag object, expected tree and workflow digest, authenticate the collector,
 and protect the tag against movement before publication. The provider is in
 the trust base; a tag reread is not atomic publication authorization, nor
 proof of actual runner checkout. No tag is created and no release gate opens.
+
+The source-bound qualification entry point additionally compares the operator's
+source policy with the collector/provenance policies before network access,
+authenticates the collector, verifies provider source binding, adjudicates the
+authenticated archive and rechecks the provider binding before returning.
+It refuses observed source drift and never produces a publication verdict.
+The original individual semantic entry point remains a partial diagnostic.

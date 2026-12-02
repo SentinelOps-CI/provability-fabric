@@ -14,6 +14,7 @@ import re
 from tools.ci.github_run_evidence import _check, _timestamp
 from tools.ci.release_artifact_provenance import ProvenancePolicy, _verify_ed25519, retrieve_verified_contents
 from tools.ci.release_archive_contents import validate_members
+from tools.ci.release_source_binding import SourcePolicy, retrieve as retrieve_source
 from tools.ci.release_qualification import NPM_CASES, adjudicate_npm, adjudicate_libtest, adjudicate_lean_axioms, parse, digest
 
 DOMAIN = b"PF-RELEASE-QUALIFICATION-OBSERVATION-V1\x00"
@@ -163,3 +164,31 @@ def adjudicate(provenance, plan, members, trusted_plan_sha256, producer_statemen
         else:
             result=adjudicate_lean_axioms(data["execution.log"],dict(plan.expected),exits["execution"])
     return {"kind":plan.kind,"plan_sha256":trusted_plan_sha256,"result":result}
+
+
+def adjudicate_source_bound(source, provenance, plan, members, trusted_plan_sha256,
+                            producer_statement, producer_signature, witness_statement,
+                            witness_signature, token, *, now):
+    """Compose provider source identity with two-authority semantic evidence.
+
+    The caller supplies the independently pinned SourcePolicy and plan digest.
+    This is a partial qualification result, never a publication decision.
+    """
+    _check(type(source) is SourcePolicy, "independent source policy required")
+    source.validate()
+    witness_bindings(provenance,plan,members,trusted_plan_sha256)
+    run=provenance.run
+    _check((source.repository,source.repository_id,source.release_tag,source.commit,
+            source.tree,source.workflow_path,source.workflow_sha256)==
+           (run.repository,run.repository_id,provenance.release_tag,run.commit,
+            plan.source_tree,run.workflow_path,plan.workflow_sha256),
+           "source and collector policies disagree")
+    # Authenticate the independently provisioned collector before any network I/O.
+    verify_witness(provenance,plan,members,trusted_plan_sha256,witness_statement,witness_signature,now=now)
+    binding=retrieve_source(source,token)
+    result=adjudicate(provenance,plan,members,trusted_plan_sha256,producer_statement,
+                      producer_signature,witness_statement,witness_signature,token,now=now)
+    # Detect observable tag drift during evidence retrieval. Protected tags and
+    # atomic publication must still be enforced outside this verifier.
+    _check(retrieve_source(source,token)==binding,"release source changed during adjudication")
+    return {"source":binding,"qualification":result}
