@@ -151,3 +151,17 @@ sets were checked against the actual historical Lean Offline Build run
 46773222071. This is a format/consumer execution smoke on the candidate, not
 full cryptographic or formal release qualification, authenticated independent
 collector execution or proof of production deployment.
+
+### Independent provider source binding (candidate)
+
+A separate read-only verifier resolves the independently pinned exact release
+tag through the repository Git-object API. It accepts lightweight or one-level
+annotated tags only, checks repository numeric identity, exact tag object and
+commit/tree, walks ordinary Git trees to the pinned workflow, rejects symlinks
+and truncated/ambiguous trees, and recomputes Git blob identity plus SHA-256
+of the actual workflow bytes. It rereads the tag before returning. Tests use
+synthetic API responses; the production composition must independently supply
+the tag object, expected tree and workflow digest, authenticate the collector,
+and protect the tag against movement before publication. The provider is in
+the trust base; a tag reread is not atomic publication authorization, nor
+proof of actual runner checkout. No tag is created and no release gate opens.
