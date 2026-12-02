@@ -13,7 +13,7 @@ use sidecar_watcher::{
     concurrency::{LockFreeRingBuffer, EpochPolicyManager},
 };
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 
 /// Performance benchmarks for Provability Fabric Core
 pub fn performance_benchmarks(c: &mut Criterion) {
@@ -161,8 +161,9 @@ pub fn sub_millisecond_benchmarks(c: &mut Criterion) {
         };
         
         let mut pipeline = AsyncSigningPipeline::new(config);
-        let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let mut seed = [0u8; 32];
+        OsRng.try_fill_bytes(&mut seed).expect("fixture OS RNG unavailable");
+        let signing_key = SigningKey::from_bytes(&seed);
         
         b.iter(|| {
             let rt = Runtime::new().unwrap();

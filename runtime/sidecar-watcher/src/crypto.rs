@@ -654,7 +654,7 @@ pub async fn verify_single_signature(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use rand::rngs::OsRng;
+    use rand::{rngs::OsRng, RngCore};
 
     #[tokio::test]
     async fn test_batch_verifier_creation() {
@@ -665,8 +665,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_single_signature_verification() {
-        let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let mut seed = [0u8; 32];
+        OsRng.try_fill_bytes(&mut seed).expect("fixture OS RNG unavailable");
+        let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
 
         let message = b"test message";
@@ -687,8 +688,9 @@ mod tests {
         let mut verifier = BatchVerifier::new(config);
 
         // Generate test data
-        let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let mut seed = [0u8; 32];
+        OsRng.try_fill_bytes(&mut seed).expect("fixture OS RNG unavailable");
+        let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
 
         let message = b"test message";
@@ -741,8 +743,9 @@ mod tests {
         let mut pipeline = AsyncSigningPipeline::new(config);
 
         // Generate test data
-        let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let mut seed = [0u8; 32];
+        OsRng.try_fill_bytes(&mut seed).expect("fixture OS RNG unavailable");
+        let signing_key = SigningKey::from_bytes(&seed);
 
         // Create certificate core
         let cert_core = CertCore {
@@ -789,8 +792,9 @@ mod tests {
         let mut pipeline = AsyncSigningPipeline::new(config);
 
         // Generate test data
-        let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let mut seed = [0u8; 32];
+        OsRng.try_fill_bytes(&mut seed).expect("fixture OS RNG unavailable");
+        let signing_key = SigningKey::from_bytes(&seed);
 
         // Benchmark signing requests
         let start = Instant::now();
@@ -877,7 +881,9 @@ mod tests {
             metrics: Arc::new(SigningMetrics::default()),
             running: Arc::new(RwLock::new(true)),
         };
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let mut seed = [0u8; 32];
+        OsRng.try_fill_bytes(&mut seed).expect("fixture OS RNG unavailable");
+        let signing_key = SigningKey::from_bytes(&seed);
         let request = SigningRequest {
             cert_core: CertCore {
                 content_hash: [1; 32],
@@ -914,8 +920,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_cose_sign1_structure() {
-        let mut rng = OsRng;
-        let signing_key = SigningKey::generate(&mut rng);
+        let mut seed = [0u8; 32];
+        OsRng.try_fill_bytes(&mut seed).expect("fixture OS RNG unavailable");
+        let signing_key = SigningKey::from_bytes(&seed);
 
         let cert_core = CertCore {
             content_hash: [1u8; 32],
