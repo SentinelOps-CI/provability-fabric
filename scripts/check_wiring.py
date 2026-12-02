@@ -74,7 +74,7 @@ def broker_wiring_errors(compose_text: str, main_source: str, dockerfile: str) -
     if re.search(r'\bKERNEL_URL\b|\.post\s*\(', main_source):
         errors.append("broker: obsolete HTTP submission path")
     for name in ("PF_BROKER_PLAN_FILE", "PF_BROKER_RESERVATION_DIR", "PF_BROKER_RESERVATION_ID"):
-        if not re.search(r'var_os?\("' + name + r'"\)\.context\(', main_source):
+        if not re.search(r'var(?:_os)?\("' + name + r'"\)\.context\(', main_source):
             errors.append(f"broker: missing required configuration {name}")
     return errors
 
