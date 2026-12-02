@@ -1,0 +1,25 @@
+# CLI advisory and JWKS authority containment
+
+The historical SBOM scan on consolidated revision a02b9689dbfc0cc2f659e6828753d3300ed165b8 reported vulnerable CLI oauth2 and protobuf and Rust jsonwebtoken. Exact tracked CLI go.mod selects oauth2 v0.11.0 and protobuf v1.31.0. The Go vulnerability database GO-2025-3488 and GHSA-8r3f-844c-mc37 identify first fixed versions v0.27.0 and v1.33.0. Run a native resolution experiment at these minima, preserving exact before/after module graphs, checksums, tests, vet and build; no go.mod/go.sum is imported until evidence is recovered and checked. This is targeted remediation, not a fresh comprehensive advisory guarantee.
+
+Inspection of runtime/jwks-manager shows a more fundamental trust failure:
+the previous service generated placeholder RSA moduli, certificate strings
+and fingerprints, and accepted tokens based on header kid presence, without
+cryptographic verification. It also exposed a rotation endpoint and wrote
+placeholder keys to Vault when configured. jsonwebtoken was a direct
+manifest dependency, not used by that validation implementation. The
+candidate disables all three authority operations (HTTP 503 with no-store),
+preserves malformed request and size-limit controls, and emits no key
+material, valid result, rotation success, or Vault write. The prior source
+is preserved in Git history. This is explicit containment, not a functional
+JWKS service or successful token verification. Existing integrations relying
+on those routes must remain blocked until replaced with real operator-bound
+authority; no production deployment is authorized.
+
+Native candidate removal of the unused jsonwebtoken edge is performed only
+on the disposable runner. The verifier rejects changed surviving lock
+entries, requires actual removal of jsonwebtoken from all-feature metadata
+and preserves the generated lock/manifest evidence. Full existing cargo-deny
+policy still applies. This avoids an unnecessary major-version migration
+for unused code. Native graph removal and source containment qualification
+remain pending; do not infer a complete dependency or production release pass.
