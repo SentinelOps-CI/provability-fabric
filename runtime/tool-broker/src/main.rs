@@ -15,6 +15,7 @@ use crate::utc_timestamp::UtcTimestamp;
 mod ratelimit;
 mod approvals;
 mod utc_timestamp;
+mod signed_approval;
 #[cfg(unix)]
 mod durable_plan_ids;
 #[cfg(not(unix))]
@@ -30,6 +31,7 @@ use ratelimit::{RateLimiter, RateLimitConfig, RateLimitDecision};
 use approvals::ApprovalManager;
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct KernelDecision {
     approved_steps: Vec<ApprovedStep>,
     reason: String,
@@ -39,6 +41,7 @@ struct KernelDecision {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ApprovedStep {
     step_index: usize,
     tool: String,
@@ -47,6 +50,7 @@ struct ApprovedStep {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct AccessReceipt {
     receipt_id: String,
     tenant: String,
@@ -107,6 +111,7 @@ struct ToolBroker {
     // None is reserved or rejected; IDs never re-enter approval in this process.
     plans: Arc<RwLock<HashMap<String, Option<ApprovedPlan>>>>,
     reservations: Option<Arc<ReservationStore>>,
+    approval_authority: Option<signed_approval::Authority>,
     violation_log: Arc<RwLock<Vec<Violation>>>,
     rate_limiter: RateLimiter,
     approval_manager: ApprovalManager,
@@ -142,6 +147,7 @@ impl ToolBroker {
             http_client,
             plans: Arc::new(RwLock::new(HashMap::new())),
             reservations,
+            approval_authority: None,
             violation_log: Arc::new(RwLock::new(Vec::new())),
             rate_limiter,
             approval_manager,
@@ -240,12 +246,14 @@ impl ToolBroker {
     async fn submit_plan(&self, plan_json: &str) -> Result<KernelDecision> {
         let start_time = Instant::now();
         anyhow::ensure!(!plan_json.is_empty() && plan_json.len() <= 256 * 1024, "Invalid submitted plan size");
-        let plan_id = self.extract_plan_id(plan_json)?;
+        let authority = self.approval_authority.as_ref().context("Independent approval authority required")?;
+        let started = signed_approval::wall_now()?;
+        let plan_id = authority.check_submission(plan_json.as_bytes())?;
         let tenant_id = Self::extract_tenant_from_plan(plan_json).context("Missing or conflicting plan tenant")?;
         self.reserve_plan(&plan_id, plan_json.as_bytes()).await?;
         let expires_at = start_time + APPROVAL_LIFETIME;
 
-        let response = self
+        let mut response = self
             .http_client
             .post(format!("{}/approve", self.kernel_url))
             .header("Content-Type", "application/json")
@@ -260,10 +268,14 @@ impl ToolBroker {
         if !response.status().is_success() {
             return Err(anyhow::anyhow!("Kernel approval request returned non-success status"));
         }
-        let decision: KernelDecision = response
-            .json()
-            .await
-            .context("Failed to parse kernel decision")?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("Approval response unavailable")? {
+            anyhow::ensure!(chunk.len() <= signed_approval::MAX_RESPONSE - body.len(), "Oversized approval response");
+            body.extend_from_slice(&chunk);
+        }
+        let now = signed_approval::wall_now()?;
+        let (decision, signed_expiry) = authority.verify(&body, plan_json.as_bytes(), started, now)?;
+        let expires_at = expires_at.min(Instant::now() + Duration::from_secs(signed_expiry - now));
 
         if decision.valid {
             anyhow::ensure!(Instant::now() < expires_at, "Approval expired before installation");
@@ -562,7 +574,9 @@ async fn main() -> Result<()> {
         std::env::var("KERNEL_URL").unwrap_or_else(|_| "http://localhost:8006".to_string());
     let root = std::env::var_os("PF_BROKER_RESERVATION_DIR").context("PF_BROKER_RESERVATION_DIR required")?;
     let identity = std::env::var("PF_BROKER_RESERVATION_ID").context("PF_BROKER_RESERVATION_ID required")?;
-    let broker = ToolBroker::open(kernel_url.clone(), std::path::Path::new(&root), &identity)?;
+    let authority = signed_approval::Authority::from_env()?;
+    let mut broker = ToolBroker::open(kernel_url.clone(), std::path::Path::new(&root), &identity)?;
+    broker.approval_authority = Some(authority);
 
     info!("Tool broker started with kernel URL: {}", kernel_url);
 

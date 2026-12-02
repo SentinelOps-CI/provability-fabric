@@ -118,6 +118,36 @@ fn verify_signature(message: &[u8], sig_b64: &str, pem_pub: &[u8]) -> Result<(),
         .map_err(|_| VerifyError::Message("signature_mismatch".into()))
 }
 
+/// Strict, domain-separated verification for the broker approval contract.
+///
+/// The caller supplies independently provisioned raw public key bytes. This
+/// deliberately does not use the legacy receipt environment or opt-out path.
+pub fn verify_kernel_approval_signature(
+    public: &[u8; 32], payload: &[u8], signature: &[u8; 64],
+) -> Result<(), VerifyError> {
+    if payload.is_empty() || payload.len() > 256 * 1024 {
+        return Err(VerifyError::Message("invalid approval payload size".into()));
+    }
+    let key = VerifyingKey::from_bytes(public)
+        .map_err(|_| VerifyError::Message("invalid approval key".into()))?;
+    if key.is_weak() {
+        return Err(VerifyError::Message("weak approval key".into()));
+    }
+    let mut message = b"PF-KERNEL-APPROVAL-V1\0".to_vec();
+    message.extend_from_slice(payload);
+    key.verify_strict(&message, &Signature::from_bytes(signature))
+        .map_err(|_| VerifyError::Message("approval signature rejected".into()))
+}
+
+pub fn validate_kernel_approval_key(public: &[u8; 32]) -> Result<(), VerifyError> {
+    let key = VerifyingKey::from_bytes(public)
+        .map_err(|_| VerifyError::Message("invalid approval key".into()))?;
+    if key.is_weak() {
+        return Err(VerifyError::Message("weak approval key".into()));
+    }
+    Ok(())
+}
+
 pub fn verify_envelope(envelope: &Envelope, expected_payload_type: &str) -> VerifyResult {
     if !expected_payload_type.is_empty() && envelope.payload_type != expected_payload_type {
         return VerifyResult {
