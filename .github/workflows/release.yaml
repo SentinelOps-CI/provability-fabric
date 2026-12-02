@@ -112,7 +112,7 @@ jobs:
           mkdir -p "$dir"
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
           test -z "$(git status --porcelain --untracked-files=all)"
-          { git rev-parse HEAD; git rev-parse HEAD^{tree}; rustc -Vv; cargo -V; sha256sum Cargo.lock rust-toolchain.toml lean-toolchain .github/workflows/release.yaml core/lean-libs/Runtime/ReleaseEvidence.lean; } > "$dir/checkout.txt"
+          { git rev-parse HEAD; git rev-parse 'HEAD^{tree}'; rustc -Vv; cargo -V; sha256sum Cargo.lock rust-toolchain.toml lean-toolchain .github/workflows/release.yaml core/lean-libs/Runtime/ReleaseEvidence.lean; } > "$dir/checkout.txt"
       - name: Execute exact native DSSE test inventory
         run: |
           set -euo pipefail
