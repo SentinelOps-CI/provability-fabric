@@ -15,6 +15,9 @@ on:
       - "scripts/db/**"
       - "scripts/docker-compose-smoke.sh"
       - "tests/test_compose_receipt_key.py"
+      - "tests/test_broker_wiring.py"
+      - "scripts/check_wiring.py"
+      - "schemas/pf-env.schema.json"
       - "scripts/retrieval_auth_smoke.py"
       - "tests/test_retrieval_auth_smoke.py"
       - "charts/**"
@@ -28,6 +31,9 @@ on:
       - "scripts/db/**"
       - "scripts/docker-compose-smoke.sh"
       - "tests/test_compose_receipt_key.py"
+      - "tests/test_broker_wiring.py"
+      - "scripts/check_wiring.py"
+      - "schemas/pf-env.schema.json"
       - "scripts/retrieval_auth_smoke.py"
       - "tests/test_retrieval_auth_smoke.py"
       - "charts/**"
@@ -124,6 +130,11 @@ jobs:
 
       - name: Test disposable Ed25519 JWT smoke contract
         run: python -m unittest discover -s tests -p 'test_retrieval_auth_smoke.py' -v
+
+      - name: Verify broker deployment containment and wiring regressions
+        run: |
+          python -m unittest discover -s tests -p 'test_broker_wiring.py' -v
+          python scripts/check_wiring.py
 
       - name: Docker Compose smoke (F21)
         run: |
