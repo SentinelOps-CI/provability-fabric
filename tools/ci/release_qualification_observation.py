@@ -13,7 +13,7 @@ import re
 
 from tools.ci.github_run_evidence import _check, _timestamp
 from tools.ci.release_artifact_provenance import ProvenancePolicy, _verify_ed25519, retrieve_verified_contents
-from tools.ci.release_archive_contents import validate_members
+from tools.ci.release_archive_contents import MemberPolicy, validate_members
 from tools.ci.release_source_binding import SourcePolicy, retrieve as retrieve_source
 from tools.ci.release_qualification import NPM_CASES, adjudicate_npm, adjudicate_libtest, adjudicate_lean_axioms, adjudicate_go_test, validate_go_population, parse, digest
 
@@ -46,7 +46,7 @@ def plan_binding(provenance, plan):
     _check(type(provenance) is ProvenancePolicy and type(plan) is QualificationPlan,
            "invalid qualification policy")
     p = provenance.bindings()
-    _check(type(plan.kind) is str and plan.kind in ("npm", "rust-libtest", "lean-axioms", "go-test-json")
+    _check(type(plan.kind) is str and plan.kind in ("npm", "rust-libtest", "lean-axioms", "go-test-json", "release-artifacts")
            and type(plan.collector_id) is str and ID.fullmatch(plan.collector_id)
            and plan.collector_id != provenance.producer_id
            and type(plan.collector_public_key) is bytes and len(plan.collector_public_key) == 32
@@ -65,6 +65,14 @@ def plan_binding(provenance, plan):
         _check(set(expected) == {path for path,_ in NPM_CASES.values()}
                and all(type(x) is str and SHA.fullmatch(x) for x in expected.values()),
                "invalid npm lock plan")
+    elif plan.kind == "release-artifacts":
+        # The deliverable population and hashes are fixed independently of
+        # the archive, not inferred from its manifest or a producer assertion.
+        _check(all(type(v) is tuple and len(v)==2 and type(v[0]) is int
+                   and v[0]>0 and type(v[1]) is str for v in expected.values())
+               and all(name.startswith("deliverables/") for name in expected),
+               "invalid release deliverable plan")
+        validate_members(tuple(MemberPolicy(name, size, sha) for name,(size,sha) in expected.items()))
     else:
         _check(all(type(v) is tuple and all(type(x) is str for x in v)
                    for v in expected.values()), "invalid qualification population")
@@ -99,6 +107,11 @@ def witness_bindings(provenance, plan, members, trusted_plan_sha256):
     if plan.kind == "npm":
         expected_names |= {"locks/"+p for p,_ in NPM_CASES.values()}
         expected_names |= {"reports/"+case+".json" for case in NPM_CASES}
+    elif plan.kind == "release-artifacts":
+        expected_names |= set(dict(plan.expected))
+        pins=dict(plan.expected)
+        _check(all((m.size,m.sha256)==pins[m.name] for m in members
+                   if m.name in pins), "release deliverable differs from independent pin")
     else:
         expected_names.add("execution.log")
     _check({m.name for m in members} == expected_names, "qualification archive inventory mismatch")
@@ -160,6 +173,11 @@ def adjudicate(provenance, plan, members, trusted_plan_sha256, producer_statemen
         result=adjudicate_npm({p:data["locks/"+p] for p,_ in NPM_CASES.values()},
                               dict(plan.expected),
                               {case:(data["reports/"+case+".json"],exits[case]) for case in NPM_CASES})
+    elif plan.kind == "release-artifacts":
+        _check(set(exits)=={"execution"} and type(exits["execution"]) is int
+               and exits["execution"]==0, "release artifact collection failed")
+        result={"deliverables":[{"name":name,"size":len(data[name]),"sha256":digest(data[name])}
+                                for name in sorted(dict(plan.expected))]}
     else:
         _check(set(exits)=={"execution"},"missing execution status")
         if plan.kind=="rust-libtest":

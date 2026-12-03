@@ -81,6 +81,32 @@ class CollectorTests(unittest.TestCase):
             with self.subTest(stamp=stamp), self.assertRaises(EvidenceError):
                 run("pass", stamp)
 
+    def test_artifact_population_is_independently_pinned(self):
+        content=b"disposable binary bytes"
+        name="deliverables/pf"
+        plan=replace(self.plan,kind="release-artifacts",expected=((name,(len(content),digest(content))),))
+        pin=plan_binding(self.signer.policy,plan)
+        provenance=replace(self.signer.policy,policy_sha256=pin)
+        execution=json.dumps({"contract":"pf-release-qualification-execution-v1","kind":plan.kind,
+            "source_commit":provenance.run.commit,"source_tree":plan.source_tree,
+            "workflow_sha256":plan.workflow_sha256,"toolchain_sha256":plan.toolchain_sha256,
+            "exits":{"execution":0}}).encode()
+        records=tuple(VerifiedMember(n,b,digest(b)) for n,b in (("execution.json",execution),(name,content)))
+        members=tuple(MemberPolicy(r.name,len(r.data),r.sha256) for r in records)
+        raw=json.dumps(witness_bindings(provenance,plan,members,pin)|{
+            "started_at":(NOW-timedelta(minutes=2)).isoformat(),
+            "completed_at":(NOW-timedelta(minutes=1)).isoformat(),"issued_at":NOW.isoformat()}).encode()
+        sig=self.signer.sign(raw,key="other",domain=DOMAIN)
+        with patch("tools.ci.release_qualification_observation.retrieve_verified_contents",return_value=records):
+            result=adjudicate(provenance,plan,members,pin,b"producer",b"sig",raw,sig,"fixture",now=NOW)
+            self.assertEqual(result["result"]["deliverables"],[{"name":name,"size":len(content),"sha256":digest(content)}])
+        for altered in (members[:1],members+(MemberPolicy("deliverables/extra",1,"a"*64),),
+                        (members[0],replace(members[1],sha256="a"*64))):
+            with self.assertRaises(EvidenceError):
+                witness_bindings(provenance,plan,altered,pin)
+        with self.assertRaises(EvidenceError):
+            plan_binding(provenance,replace(plan,expected=(("execution.json",(1,"a"*64)),)))
+
     def test_wrong_authority_or_checkout_never_retrieves(self):
         for changes,key in (({"checkout_tree":"0"*40},"other"),({"members_sha256":"0"*64},"other"),
                             ({"started_at":(NOW-timedelta(days=2)).isoformat()},"other"),(None,"trusted")):
