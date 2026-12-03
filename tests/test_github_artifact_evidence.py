@@ -147,6 +147,8 @@ class ArtifactEvidenceTests(unittest.TestCase):
         class Response(io.BytesIO):
             status = 200
 
+        # Keep the fixture credential out of the traceback source line.
+        token = "private-token"
         for status in (403, 404, 429, 503):
             with self.subTest(status=status):
                 api = Mock()
@@ -158,12 +160,12 @@ class ArtifactEvidenceTests(unittest.TestCase):
                 ]
                 with patch("tools.ci.github_artifact_evidence.build_opener", return_value=api) as opener:
                     try:
-                        retrieve(POLICY, "private-token")
+                        retrieve(POLICY, token)
                     except EvidenceError as error:
                         self.assertEqual(str(error), f"artifact retrieval failed: redirect_transport HTTP {status}")
                         rendered = "".join(traceback.format_exception(error))
                         for value in ("private-body", "private-url", "private-message",
-                                      "private-header", "private-token"):
+                                      "private-header", token):
                             self.assertNotIn(value, rendered)
                     else:
                         self.fail("archive retrieval failure accepted")
