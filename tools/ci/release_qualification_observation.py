@@ -127,12 +127,13 @@ def verify_witness(provenance, plan, members, trusted_plan_sha256, statement, si
     start,end,issued = (_timestamp(observed[k]) for k in ("started_at","completed_at","issued_at"))
     _check(start <= end <= issued <= now and now-start <= plan.max_age,
            "collector observation outside freshness window")
+    return start, end
 
 
 def adjudicate(provenance, plan, members, trusted_plan_sha256, producer_statement,
                producer_signature, witness_statement, witness_signature, token, *, now):
     """Authenticate both authorities before fetching and adjudicating exact bytes."""
-    verify_witness(provenance,plan,members,trusted_plan_sha256,witness_statement,witness_signature,now=now)
+    window = verify_witness(provenance,plan,members,trusted_plan_sha256,witness_statement,witness_signature,now=now)
     records = retrieve_verified_contents(provenance,members,producer_statement,producer_signature,token,now=now)
     _check(type(records) is tuple and len(records)==len(members), "invalid verified records")
     expected = {m.name:m for m in members}
@@ -164,7 +165,7 @@ def adjudicate(provenance, plan, members, trusted_plan_sha256, producer_statemen
         if plan.kind=="rust-libtest":
             result=adjudicate_libtest(data["execution.log"],dict(plan.expected)["tests"],exits["execution"])
         elif plan.kind=="go-test-json":
-            result=adjudicate_go_test(data["execution.log"],dict(plan.expected),exits["execution"])
+            result=adjudicate_go_test(data["execution.log"],dict(plan.expected),exits["execution"],window=window)
         else:
             result=adjudicate_lean_axioms(data["execution.log"],dict(plan.expected),exits["execution"])
     return {"kind":plan.kind,"plan_sha256":trusted_plan_sha256,"result":result}

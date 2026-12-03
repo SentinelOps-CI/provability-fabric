@@ -88,22 +88,46 @@ function main() {
     return;
   }
   if (process.argv[3] !== undefined) throw new Error("Unknown audit mode");
+  capture(root, out);
+}
+
+export function capture(root, out, runAudit = spawnSync) {
   mkdirSync(out, { recursive: false });
   const summary = {};
+  const attempts = {};
+  const failed = [];
   for (const [name, cwd, flags] of cases) {
     const lock = resolve(root, cwd, "package-lock.json");
     const before = hash(readFileSync(lock));
-    const run = spawnSync("npm", ["audit", "--package-lock-only", "--json", ...flags], {
+    const run = runAudit("npm", ["audit", "--package-lock-only", "--json", ...flags], {
       cwd: resolve(root, cwd), encoding: "utf8", timeout: 120_000, maxBuffer: 16 * 1024 * 1024,
     });
-    writeFileSync(resolve(out, name + ".json"), run.stdout ?? "");
-    writeFileSync(resolve(out, name + ".stderr.txt"), run.stderr ?? "");
-    if (run.error || ![0, 1].includes(run.status)) throw new Error("npm audit process failed: " + name);
-    const entry = validateCase(root, out, name, cwd, run.status);
-    if (entry.lock_sha256 !== before) throw new Error("Audit mutated lockfile: " + name);
-    summary[name] = entry;
-    console.log(name, JSON.stringify(entry));
+    const stdout = run.stdout ?? "";
+    const stderr = run.stderr ?? "";
+    writeFileSync(resolve(out, name + ".json"), stdout);
+    writeFileSync(resolve(out, name + ".stderr.txt"), stderr);
+    const after = hash(readFileSync(lock));
+    const row = { lock_before_sha256: before, lock_after_sha256: after,
+      report_sha256: hash(stdout), stderr_sha256: hash(stderr),
+      npm_exit: run.status ?? null, signal: run.signal ?? null,
+      status: "invalid" };
+    attempts[name] = row;
+    try {
+      if (run.error || ![0, 1].includes(run.status)) throw new Error("process");
+      if (after !== before) throw new Error("lock_mutation");
+      const entry = validateCase(root, out, name, cwd, run.status);
+      if (entry.lock_sha256 !== before) throw new Error("lock_mutation");
+      summary[name] = entry;
+      row.status = "valid";
+      console.log(name, JSON.stringify(entry));
+    } catch {
+      failed.push(name);
+      console.error("Invalid or unavailable npm audit evidence: " + name);
+    }
+    // Persist partial accounting after every attempt, even on later failure.
+    writeFileSync(resolve(out, "attempts.json"), JSON.stringify(attempts, null, 2) + "\n");
   }
+  if (failed.length) throw new Error("Incomplete or invalid audit evidence: " + failed.join(", "));
   writeFileSync(resolve(out, "summary.json"), JSON.stringify(summary, null, 2) + "\n");
 }
 

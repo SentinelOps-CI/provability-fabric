@@ -62,9 +62,9 @@ class CollectorTests(unittest.TestCase):
             "source_commit":provenance.run.commit,"source_tree":plan.source_tree,
             "workflow_sha256":plan.workflow_sha256,"toolchain_sha256":plan.toolchain_sha256,
             "exits":{"execution":0}}).encode()
-        def run(terminal):
+        def run(terminal, stamp=NOW-timedelta(seconds=90)):
             events=[("start",{}),("run",{"Test":"TestOne"}),(terminal,{"Test":"TestOne"}),("pass",{})]
-            log=b"".join(json.dumps({"Time":"2026-12-02T00:00:00Z","Package":"example/go",
+            log=b"".join(json.dumps({"Time":stamp.isoformat(),"Package":"example/go",
                 "Action":action,**fields}).encode()+b"\n" for action,fields in events)
             records=tuple(VerifiedMember(name,data,digest(data)) for name,data in
                           (("execution.json",execution),("execution.log",log)))
@@ -77,6 +77,9 @@ class CollectorTests(unittest.TestCase):
                 return adjudicate(provenance,plan,members,pin,b"producer",b"sig",raw,sig,"fixture",now=NOW)
         self.assertEqual(run("pass")["result"]["test_count"],1)
         with self.assertRaises(EvidenceError): run("skip")
+        for stamp in (NOW-timedelta(days=1), NOW+timedelta(seconds=1)):
+            with self.subTest(stamp=stamp), self.assertRaises(EvidenceError):
+                run("pass", stamp)
 
     def test_wrong_authority_or_checkout_never_retrieves(self):
         for changes,key in (({"checkout_tree":"0"*40},"other"),({"members_sha256":"0"*64},"other"),

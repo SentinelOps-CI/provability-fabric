@@ -179,7 +179,7 @@ def validate_go_population(expected):
            "invalid Go test population")
 
 
-def adjudicate_go_test(raw, expected, exit_code):
+def adjudicate_go_test(raw, expected, exit_code, *, window=None):
     """Validate a bounded Go JSON event stream against an independent plan.
 
     Parallel events and package interleaving are permitted, not cached,
@@ -191,6 +191,7 @@ def adjudicate_go_test(raw, expected, exit_code):
     text = _log(raw)
     _check(text.endswith("\n"), "truncated Go event stream")
     states = {}
+    last_event = {}
     planned = {pkg: set(tests) for pkg, tests in expected.items()}
     completed = set()
     total = 0
@@ -201,12 +202,16 @@ def adjudicate_go_test(raw, expected, exit_code):
         _check({"Time","Action","Package"} <= set(row)
                and set(row) <= {"Time","Action","Package","Test","Elapsed","Output"},
                "invalid Go event fields")
-        _timestamp(row["Time"])
+        stamp = _timestamp(row["Time"])
+        if window is not None:
+            _check(window[0] <= stamp <= window[1], "Go event outside authenticated execution window")
         pkg, action = row["Package"], row["Action"]
         _check(type(pkg) is str and pkg in planned and pkg not in completed
                and type(action) is str and action in
                ("start","run","pause","cont","output","pass"),
                "unexpected Go package or action")
+        _check(pkg not in last_event or last_event[pkg] <= stamp, "Go event chronology mismatch")
+        last_event[pkg] = stamp
         test = row.get("Test")
         _check("Test" not in row or (type(test) is str and test in planned[pkg]),
                "unexpected Go test name")
