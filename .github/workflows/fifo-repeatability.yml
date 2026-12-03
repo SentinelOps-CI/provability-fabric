@@ -7,6 +7,8 @@ on:
       - 'runtime/sidecar-watcher/**'
       - 'Cargo.lock'
       - '.github/workflows/fifo-repeatability.yml'
+      - 'tools/ci/fifo_repeatability_evidence.py'
+      - 'tests/test_fifo_repeatability_evidence.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -71,6 +73,16 @@ jobs:
         run: |
           set -euo pipefail
           cargo run --locked --release -p sidecar-watcher --example queue_performance_diagnostic | tee "$RUNNER_TEMP/fifo-repeat/paired.csv"
+      - name: Independently adjudicate complete gate and diagnostic evidence
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p test_fifo_repeatability_evidence.py -v
+          python3 tools/ci/fifo_repeatability_evidence.py "$RUNNER_TEMP/fifo-repeat" \
+            --source "${{ github.event.pull_request.head.sha || github.sha }}" \
+            --tree "$(git rev-parse 'HEAD^{tree}')" --run "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" --replica "${{ matrix.replica }}" \
+            > "$RUNNER_TEMP/fifo-repeat/adjudication.json"
       - name: Retain all trials, never select a passing subset
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
