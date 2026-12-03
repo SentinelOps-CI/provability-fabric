@@ -51,9 +51,10 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         sock_dir.chmod(0o2750)
         sock=sock_dir/"approval.sock"
         public=issuer_dir/"public.json"
-        producer=self.root/"approval-kernel.test"
+        host_binary=os.environ.get("PF_SNAPSHOT_ISSUER_HOST_BINARY")
+        producer=self.root/("approval-issuer-bin" if host_binary else "approval-kernel.test")
         broker=self.root/"approval-broker-bin"
-        for original,destination in ((binary,producer),(broker_binary,broker)):
+        for original,destination in ((Path(host_binary) if host_binary else binary,producer),(broker_binary,broker)):
             self.assertTrue(original.is_absolute() and original.is_file())
             shutil.copyfile(original,destination)
             destination.chmod(0o555)
@@ -74,13 +75,69 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         env={"PATH":"/usr/bin:/bin","PF_SNAPSHOT_APPROVAL_INPUT":json.dumps(scope,separators=(",",":")),
              "PF_SNAPSHOT_ISSUER_SOCKET":str(sock),"PF_SNAPSHOT_BROKER_UID":str(broker_uid),
              "PF_SNAPSHOT_ISSUER_PUBLIC":str(public)}
-        proc=subprocess.Popen([str(producer),"-test.run","^TestBoundApprovalSnapshotService$","-test.v"],
-            cwd=self.root,env=env,user=issuer_uid,group=issuer_uid,extra_groups=[],umask=0o077,
+        host_meta=None
+        if host_binary:
+            # The test producer provides plan bytes only; the supervisor
+            # provisions a separate private key and root-owned policy files.
+            provision=subprocess.run([str(binary),"-test.run","^TestBoundApprovalSnapshotProvisioning$","-test.v"],
+                env=env,capture_output=True,check=True,timeout=30,text=True)
+            prefix="PF_SNAPSHOT_PROVISIONING="
+            records=[line[len(prefix):] for line in provision.stdout.splitlines() if line.startswith(prefix)]
+            self.assertEqual(len(records),1)
+            self.assertIn("--- PASS: TestBoundApprovalSnapshotProvisioning",provision.stdout)
+            inputs=json.loads(records[0])
+            self.assertEqual(set(inputs),{"policy","plan"})
+            raw_plan=base64.urlsafe_b64decode(inputs["plan"]+"="*((-len(inputs["plan"]))%4))
+            self.assertEqual(hashlib.sha256(raw_plan).hexdigest(),inputs["policy"]["PlanSHA256"])
+            key=issuer_dir/"signer.pem"
+            subprocess.run(["openssl","genpkey","-algorithm","ED25519","-out",str(key)],
+                           check=True,capture_output=True,timeout=10)
+            key.chmod(0o600)
+            os.chown(key,issuer_uid,issuer_uid)
+            host_meta={"public":public_key(key)[-32:].hex(),"plan":inputs["plan"]}
+            provision_dir=self.root/"approval-provision"
+            provision_dir.mkdir(mode=0o750)
+            os.chown(provision_dir,0,issuer_uid)
+            provision_dir.chmod(0o750)
+            trusted_plan=provision_dir/"plan.json"
+            config=provision_dir/"config.json"
+            trusted_plan.write_bytes(raw_plan)
+            settings={"policy":inputs["policy"],"plan_file":str(trusted_plan),"key_file":str(key),
+                      "public_hex":host_meta["public"],"socket":str(sock),"broker_uid":broker_uid}
+            def configure(value):
+                config.write_text(json.dumps(value,separators=(",",":"),ensure_ascii=True))
+                os.chown(config,0,issuer_uid)
+                config.chmod(0o640)
+            os.chown(trusted_plan,0,issuer_uid)
+            trusted_plan.chmod(0o640)
+            def refused():
+                result=subprocess.run([str(producer),str(config)],cwd=self.root,env={"PATH":"/usr/bin:/bin"},
+                    user=issuer_uid,group=issuer_uid,extra_groups=[],umask=0o077,
+                    capture_output=True,text=True,timeout=10)
+                self.assertNotEqual(result.returncode,0)
+                self.assertEqual(result.stderr.strip(),"bound issuer did not complete")
+                self.assertFalse(sock.exists())
+            configure(settings|{"public_hex":"0"*64})
+            refused()
+            configure(settings)
+            key.chmod(0o640)
+            refused()
+            key.chmod(0o600)
+            command=[str(producer),str(config)]
+            producer_env={"PATH":"/usr/bin:/bin"}
+        else:
+            command=[str(producer),"-test.run","^TestBoundApprovalSnapshotService$","-test.v"]
+            producer_env=env
+        proc=subprocess.Popen(command,cwd=self.root,env=producer_env,
+            user=issuer_uid,group=issuer_uid,extra_groups=[],umask=0o077,
             stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
         try:
             for _ in range(200):
                 self.assertIsNone(proc.poll(),"issuer terminated before readiness")
-                if public.is_file() and sock.is_socket():
+                if host_meta is not None and sock.is_socket() and stat.S_IMODE(sock.stat().st_mode)==0o660:
+                    meta=host_meta
+                    break
+                if host_meta is None and public.is_file() and sock.is_socket():
                     try:
                         meta=json.loads(public.read_bytes())
                     except json.JSONDecodeError:
@@ -115,7 +172,8 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
             self.assertIn("approval verified; effect_status=not_executed",result.stdout)
             logs,_=proc.communicate(timeout=10)
             self.assertEqual(proc.returncode,0,logs)
-            self.assertIn("--- PASS: TestBoundApprovalSnapshotService",logs)
+            if not host_binary:
+                self.assertIn("--- PASS: TestBoundApprovalSnapshotService",logs)
             raw=output.read_bytes()
             self.assertLessEqual(len(raw),8192)
             self.assertEqual(stat.S_IMODE(output.stat().st_mode),0o600)
@@ -132,12 +190,14 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
             self.assertNotEqual(replay.returncode,0)
             self.assertIn("plan ID consumed or reservation unavailable",replay.stderr)
             self.assertEqual(output.read_bytes(),raw)
-            self.approval_producer={"kind":"actual-go-rust-broker","issuer_uid":issuer_uid,
+            self.approval_producer={"kind":"provisioned-go-issuer-rust-broker" if host_binary else "actual-go-rust-broker","issuer_uid":issuer_uid,
                 "broker_uid":broker_uid,"binary_sha256":hashlib.sha256(producer.read_bytes()).hexdigest(),
                 "broker_sha256":hashlib.sha256(broker.read_bytes()).hexdigest(),
                 "export_sha256":hashlib.sha256(raw).hexdigest(),"export_bytes":b64(raw),
                 "reservation_sha256":hashlib.sha256(tombstones[0].read_bytes()).hexdigest(),
                 "plan_sha256":hashlib.sha256(plan).hexdigest(),"restart_replay_refused":True}
+            if host_binary:
+                self.approval_producer["provisioning_refusals"]=["wrong_public_pin","unsafe_key_mode"]
             return package
         finally:
             if proc.poll() is None:
@@ -150,6 +210,8 @@ class SignedIngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixtur
         # fixture scope and a fresh in-memory key. The original OpenSSL
         # fixture remains a separate qualification, not a fallback.
         self.approval_producer={"kind":"openssl-disposable-fixture"}
+        if os.environ.get("PF_SNAPSHOT_ISSUER_HOST_BINARY") and not (os.environ.get("PF_SNAPSHOT_GO_APPROVAL_BINARY") and os.environ.get("PF_SNAPSHOT_BROKER_BINARY")):
+            self.fail("provisioned issuer requires plan generator and broker")
         if binary:=os.environ.get("PF_SNAPSHOT_GO_APPROVAL_BINARY"):
             scope={"deployment":"snapshot-isolation","policy_sha256":digest(self.policy),
                    "tenant":"tenant","subject":"alice","resource":"document",

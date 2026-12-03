@@ -162,6 +162,33 @@ jobs:
             --source "${{ github.event.pull_request.head.sha }}" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
             --go-binary "$RUNNER_TEMP/snapshot-kernel.test" --broker-binary "$PWD/target/debug/tool-broker" \
             | tee "$RUNNER_TEMP/snapshot-ingress/broker-verification.txt"
+      - name: Qualify actual provisioned issuer executable through full separated path
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          (cd core/policy-kernel && go build -mod=readonly -o "$RUNNER_TEMP/pf-bound-issuer" ./cmd/pf-bound-issuer)
+          sha256sum "$RUNNER_TEMP/pf-bound-issuer" > "$RUNNER_TEMP/snapshot-ingress/issuer-host.sha256"
+          git diff --exit-code -- core/policy-kernel/go.mod core/policy-kernel/go.sum Cargo.lock
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" \
+            PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_LEDGER_DISPOSABLE=1 \
+            PF_SNAPSHOT_LEDGER_OWNER_DSN="host=127.0.0.1 port=5432 dbname=pf_snapshot_fixture user=pf_snapshot_owner password=disposable" \
+            PF_SIGNED_PROFILE_REPORT="$RUNNER_TEMP/snapshot-ingress/issuer-host-profile.json" \
+            PF_SNAPSHOT_GO_APPROVAL_BINARY="$RUNNER_TEMP/snapshot-kernel.test" \
+            PF_SNAPSHOT_ISSUER_HOST_BINARY="$RUNNER_TEMP/pf-bound-issuer" \
+            PF_SNAPSHOT_BROKER_BINARY="$PWD/target/debug/tool-broker" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            /usr/bin/python3 -m unittest discover -s tests -p test_signed_snapshot_ingress.py -v 2>&1 \
+            | tee "$RUNNER_TEMP/snapshot-ingress/issuer-host-profile.txt"
+          grep -Fx 'APPROVAL PRODUCER: provisioned-go-issuer-rust-broker' "$RUNNER_TEMP/snapshot-ingress/issuer-host-profile.txt"
+          grep -F 'PASS: independent signed profile' "$RUNNER_TEMP/snapshot-ingress/issuer-host-profile.txt"
+          test -s "$RUNNER_TEMP/snapshot-ingress/issuer-host-profile.json"
+          /usr/bin/python3 tools/ci/verify_signed_snapshot_evidence.py \
+            "$RUNNER_TEMP/snapshot-ingress/issuer-host-profile.json" \
+            --source "${{ github.event.pull_request.head.sha }}" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --go-binary "$RUNNER_TEMP/pf-bound-issuer" --broker-binary "$PWD/target/debug/tool-broker" \
+            --producer provisioned-go-issuer-rust-broker | tee "$RUNNER_TEMP/snapshot-ingress/issuer-host-verification.txt"
       - name: Independently verify ingress evidence and mutation sensitivity
         run: |
           set -euo pipefail

@@ -44,7 +44,7 @@ def obj(raw):
     return json.loads(raw,object_pairs_hook=unique)
 
 
-def verify_report(report, source, run, attempt, go_sha, broker_sha):
+def verify_report(report, source, run, attempt, go_sha, broker_sha, expected_producer="actual-go-rust-broker"):
     require(exact(report,{"contract","source","run","attempt","allowed","policy","monitor_config",
         "row_counts","charges","wrong_peer_masks","replay_masks","authority","approval","approval_producer",
         "request","observed_mask","content_sha256","ledger","committed","replay","wrong_peer"}),
@@ -53,10 +53,15 @@ def verify_report(report, source, run, attempt, go_sha, broker_sha):
             and (report["source"],report["run"],report["attempt"])==(source,run,attempt),
             "wrong source or run identity")
     producer=report["approval_producer"]
-    require(exact(producer,{"kind","issuer_uid","broker_uid","binary_sha256","broker_sha256",
-            "export_sha256","export_bytes","reservation_sha256","plan_sha256","restart_replay_refused"}),
-            "unexpected producer inventory")
-    require(producer["kind"]=="actual-go-rust-broker"
+    fields={"kind","issuer_uid","broker_uid","binary_sha256","broker_sha256",
+            "export_sha256","export_bytes","reservation_sha256","plan_sha256","restart_replay_refused"}
+    require(expected_producer in ("actual-go-rust-broker","provisioned-go-issuer-rust-broker"),"unknown producer profile")
+    if expected_producer=="provisioned-go-issuer-rust-broker":
+        fields.add("provisioning_refusals")
+    require(exact(producer,fields),"unexpected producer inventory")
+    if expected_producer=="provisioned-go-issuer-rust-broker":
+        require(producer["provisioning_refusals"]==["wrong_public_pin","unsafe_key_mode"],"missing provisioning refusal observations")
+    require(producer["kind"]==expected_producer
             and (producer["issuer_uid"],producer["broker_uid"])==(65520,65521)
             and producer["binary_sha256"]==go_sha and producer["broker_sha256"]==broker_sha
             and producer["restart_replay_refused"] is True,"producer identity mismatch")
@@ -185,11 +190,12 @@ def main():
     parser.add_argument("report")
     for name in ("source","run","attempt","go-binary","broker-binary"):
         parser.add_argument("--"+name,required=True)
+    parser.add_argument("--producer",choices=("actual-go-rust-broker","provisioned-go-issuer-rust-broker"),default="actual-go-rust-broker")
     args=parser.parse_args()
     require(re.fullmatch("[0-9a-f]{40}",args.source) and args.run.isdigit() and args.attempt.isdigit(),
             "invalid external run identity")
     report=read_report(args.report)
-    external=(args.source,args.run,args.attempt,file_sha(args.go_binary),file_sha(args.broker_binary))
+    external=(args.source,args.run,args.attempt,file_sha(args.go_binary),file_sha(args.broker_binary),args.producer)
     result=verify_report(report,*external)
     mutations=(
         lambda r:r.update(attempt="0"),
@@ -205,6 +211,8 @@ def main():
         lambda r:r["charges"].clear(),
         lambda r:r["wrong_peer"]["outcome"].update(status="committed"),
     )
+    if args.producer=="provisioned-go-issuer-rust-broker":
+        mutations+=(lambda r:r["approval_producer"].update(provisioning_refusals=[]),)
     for mutate in mutations:
         changed=copy.deepcopy(report)
         mutate(changed)
