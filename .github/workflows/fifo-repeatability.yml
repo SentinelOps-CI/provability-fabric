@@ -2,7 +2,7 @@
 name: FIFO independent runner repeatability
 on:
   pull_request:
-    branches: [main]
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
     paths:
       - 'runtime/sidecar-watcher/**'
       - 'Cargo.lock'
@@ -30,6 +30,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/fifo-repeat"
           {
             git rev-parse HEAD
+            git rev-parse 'HEAD^{tree}'
+            sha256sum Cargo.lock rust-toolchain.toml
+            printf 'run=%s attempt=%s replica=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${{ matrix.replica }}"
             rustc --version --verbose
             cargo --version
             uname -a

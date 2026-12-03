@@ -84,6 +84,20 @@ jobs:
           cargo test --locked -p tool-broker signed_approval::tests::actual_go_kernel_approval_interoperability -- --exact --ignored --nocapture | tee "$PF_GO_APPROVAL_FIXTURE/rust-test.txt"
           grep -F '1 passed; 0 failed' "$PF_GO_APPROVAL_FIXTURE/rust-test.txt"
           git diff --exit-code -- Cargo.lock core/policy-kernel/go.mod core/policy-kernel/go.sum
+      - name: Build and test provisioned issuer executable
+        working-directory: core/policy-kernel
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -count=1 -v ./cmd/pf-bound-issuer | tee "$RUNNER_TEMP/issuer-host.txt"
+          for case in ReadOwnedRejectsUnsafeFiles SignerRequiresPinnedEd25519Key ConfigRejectsAmbiguousFields SocketRefusesExistingPath; do
+            grep -F -- "--- PASS: Test$case" "$RUNNER_TEMP/issuer-host.txt"
+          done
+          go build -mod=readonly -o "$RUNNER_TEMP/pf-bound-issuer" ./cmd/pf-bound-issuer
+          sha256sum "$RUNNER_TEMP/pf-bound-issuer" >> "$RUNNER_TEMP/issuer-host.txt"
+          git diff --exit-code -- go.mod go.sum
       - name: Verify restricted issuer service lifecycle
         env:
           GOWORK: "off"
@@ -141,4 +155,5 @@ jobs:
             ${{ runner.temp }}/kernel-socket-broker.txt
             ${{ runner.temp }}/kernel-socket-go.txt
             ${{ runner.temp }}/issuer-service.txt
+            ${{ runner.temp }}/issuer-host.txt
           if-no-files-found: error
