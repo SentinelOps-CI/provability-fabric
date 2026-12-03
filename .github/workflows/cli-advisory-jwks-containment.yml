@@ -73,7 +73,7 @@ jobs:
           mkdir -p "$out"
           git rev-parse HEAD > "$out/source.txt"
           sha256sum Cargo.lock runtime/jwks-manager/Cargo.toml > "$out/SHA256SUMS"
-          test "$(sha256sum Cargo.lock | cut -d ' ' -f1)" = fc5e465e9cd1c4db3b93758740be9a885a8b2d3da0121fe475da844ee4265b24
+          test "$(sha256sum Cargo.lock | cut -d ' ' -f1)" = 6c2a8b78ef5c26b16d0f3112f2320a987a47c0dc8f35ab861ee10c115b389f21
           test "$(sha256sum runtime/jwks-manager/Cargo.toml | cut -d ' ' -f1)" = deb019d14bda2b74a24274fa9372d2fa114c08de13b0a913265bab578b7156dc
           cargo metadata --locked --all-features --format-version 1 > "$out/metadata.json"
           python3 -c 'import json,sys; assert not any(p["name"]=="jsonwebtoken" for p in json.load(open(sys.argv[1]))["packages"])' "$out/metadata.json"

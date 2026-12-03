@@ -52,8 +52,9 @@ class LivenessWiringTests(unittest.TestCase):
         self.assertEqual(wiring.liveness_wiring_errors(self.compose, self.watcher), [])
 
     def test_rejects_retired_sidecar_ledger_wiring(self):
-        changed = self.compose.replace("  runtime-sidecar:\n",
-                                       "  runtime-sidecar:\n    environment: [LEDGER_URL=http://ledger:4000]\n", 1)
+        changed = self.compose.replace("\n  runtime-sidecar:\n",
+                                       "\n  runtime-sidecar:\n    environment: [LEDGER_URL=http://ledger:4000]\n", 1)
+        self.assertNotEqual(changed, self.compose)
         self.assertTrue(wiring.liveness_wiring_errors(changed, self.watcher))
 
     def test_rejects_retired_usage_publisher_symbols(self):
@@ -62,7 +63,8 @@ class LivenessWiringTests(unittest.TestCase):
                 self.assertTrue(wiring.liveness_wiring_errors(self.compose, self.watcher + "\n" + name))
 
     def test_rejects_missing_sidecar_service(self):
-        changed = self.compose.replace("  runtime-sidecar:\n", "  retired-sidecar:\n", 1)
+        changed = self.compose.replace("\n  runtime-sidecar:\n", "\n  retired-sidecar:\n", 1)
+        self.assertNotEqual(changed, self.compose)
         self.assertTrue(wiring.liveness_wiring_errors(changed, self.watcher))
 
 
