@@ -32,11 +32,6 @@ CODE_DEFAULTS: list[tuple[str, str, str]] = [
         r"SIDECAR_URL\s*\|\|\s*'http://localhost:8006'",
     ),
     (
-        "sidecar LEDGER_URL default",
-        "runtime/sidecar-watcher/src/main.rs",
-        r'LEDGER_URL".*"http://localhost:4000"',
-    ),
-    (
         "broker requires socket endpoint",
         "runtime/tool-broker/src/approval_transport.rs",
         r'var_os\("PF_KERNEL_APPROVAL_SOCKET"\)\.context\(',
@@ -54,7 +49,6 @@ COMPOSE_EXPECTATIONS: list[tuple[str, str]] = [
     ("ledger host port 4000", r'"4000:4000"'),
     ("ledger PROFILE=dev", r"PROFILE=dev"),
     ("ledger SIDECAR_URL → sidecar:8006", r"SIDECAR_URL=http://runtime-sidecar:8006"),
-    ("sidecar LEDGER_URL → ledger:4000", r"LEDGER_URL=http://ledger:4000"),
 ]
 
 
@@ -76,6 +70,23 @@ def broker_wiring_errors(compose_text: str, main_source: str, dockerfile: str) -
     for name in ("PF_BROKER_PLAN_FILE", "PF_BROKER_RESERVATION_DIR", "PF_BROKER_RESERVATION_ID"):
         if not re.search(r'var(?:_os)?\("' + name + r'"\)\.context\(', main_source):
             errors.append(f"broker: missing required configuration {name}")
+    return errors
+
+
+def liveness_wiring_errors(compose_text: str, watcher_source: str) -> list[str]:
+    """Reject obsolete usage-publisher wiring; this is a static regression guard."""
+    errors: list[str] = []
+    block = re.search(
+        r"(?ms)^  runtime-sidecar:\n(.*?)(?=^  [a-z0-9-]+:|\Z)",
+        compose_text,
+    )
+    if not block:
+        errors.append("compose: missing runtime-sidecar service")
+    elif re.search(r"\bLEDGER_URL\b", block.group(1)):
+        errors.append("compose: retired sidecar LEDGER_URL wiring")
+    for name in ("LEDGER_URL", "UsageEvent", "cpu_usage_ms", "network_bytes"):
+        if re.search(r"\b" + re.escape(name) + r"\b", watcher_source):
+            errors.append(f"watcher: retired usage-publisher symbol {name}")
     return errors
 
 
@@ -124,6 +135,12 @@ def main() -> int:
             compose_text, broker_main.read_text(encoding="utf-8"),
             broker_image.read_text(encoding="utf-8"),
         ))
+
+    watcher = ROOT / "runtime/sidecar-watcher/src/main.rs"
+    if not watcher.is_file():
+        errors.append("missing sidecar watcher source")
+    else:
+        errors.extend(liveness_wiring_errors(compose_text, watcher.read_text(encoding="utf-8")))
 
     schema = ROOT / "schemas" / "pf-env.schema.json"
     if not schema.is_file():

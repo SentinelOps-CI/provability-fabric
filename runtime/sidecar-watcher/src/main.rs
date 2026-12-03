@@ -10,7 +10,9 @@ use prometheus_client::{
     metrics::{counter::Counter, gauge::Gauge, histogram::Histogram},
     registry::Registry,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
+#[cfg(test)]
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use std::{
@@ -27,6 +29,8 @@ use tracing::{error, info, warn};
 mod deterministic_egress;
 mod dfa;
 mod http_health;
+#[path = "../../shared/heartbeat.rs"]
+mod heartbeat;
 mod ifc_labels;
 mod ni_monitor;
 mod privacy;
@@ -62,20 +66,10 @@ struct GuardTrip {
     timestamp: String,
 }
 
-#[derive(Debug, Serialize)]
-struct UsageEvent {
-    tenant_id: String,
-    cpu_ms: i64,
-    net_bytes: i64,
-    ts: String,
-}
-
 struct Metrics {
     total_actions: Counter,
     violations: Counter,
     assumption_violations: Counter,
-    cpu_usage_ms: Counter,
-    network_bytes: Counter,
     privacy_budget_remaining: Gauge, // i64 gauge; we'll store epsilon*1000 for precision
     privacy_violations: Counter,
 
@@ -92,8 +86,6 @@ impl Metrics {
         let total_actions = Counter::default();
         let violations = Counter::default();
         let assumption_violations = Counter::default();
-        let cpu_usage_ms = Counter::default();
-        let network_bytes = Counter::default();
         let privacy_budget_remaining = Gauge::default();
         let privacy_violations = Counter::default();
 
@@ -120,16 +112,6 @@ impl Metrics {
             "assumption_violations_total",
             "Total number of assumption violations",
             assumption_violations.clone(),
-        );
-        registry.register(
-            "cpu_usage_ms",
-            "Total CPU usage in milliseconds",
-            cpu_usage_ms.clone(),
-        );
-        registry.register(
-            "network_bytes",
-            "Total network bytes transferred",
-            network_bytes.clone(),
         );
         registry.register(
             "privacy_budget_remaining",
@@ -173,8 +155,6 @@ impl Metrics {
             total_actions,
             violations,
             assumption_violations,
-            cpu_usage_ms,
-            network_bytes,
             privacy_budget_remaining,
             privacy_violations,
             time_to_first_cert,
@@ -204,10 +184,7 @@ struct Watcher {
     spam_score_limit: f64,
     running_spend: f64,
     tenant_id: String,
-    ledger_url: String,
 
-    // HTTP
-    http_client: Client,
 
 }
 
@@ -256,9 +233,6 @@ impl Watcher {
             .parse()
             .unwrap_or(0.8);
         let tenant_id = env::var("TENANT_ID").unwrap_or_default();
-        let ledger_url =
-            env::var("LEDGER_URL").unwrap_or_else(|_| "http://localhost:4000".to_string());
-        let http_client = Client::new();
 
         Ok(Self {
             registry,
@@ -272,8 +246,6 @@ impl Watcher {
             spam_score_limit,
             running_spend: 0.0,
             tenant_id,
-            ledger_url,
-            http_client,
         })
     }
 
@@ -559,38 +531,6 @@ impl Watcher {
         self.metrics.replay_pass_rate.set(pass_rate as i64);
     }
 
-    async fn publish_usage_metrics(&self) -> Result<()> {
-        // Allow disabling by leaving LEDGER_URL empty
-        if self.ledger_url.trim().is_empty() {
-            return Ok(());
-        }
-
-        let usage_event = UsageEvent {
-            tenant_id: self.tenant_id.clone(),
-            cpu_ms: 100,     // Mock CPU usage
-            net_bytes: 1024, // Mock network usage
-            ts: UtcTimestamp::now().legacy_offset_wire().ok_or_else(|| anyhow::anyhow!("Usage timestamp outside supported domain"))?,
-        };
-
-        let resp = self
-            .http_client
-            .post(format!("{}/api/usage", self.ledger_url))
-            .json(&usage_event)
-            .send()
-            .await?;
-
-        if resp.status().is_success() {
-            // ok
-        } else if resp.status() == StatusCode::NOT_FOUND {
-            // Likely no usage endpoint — keep logs quiet in dev
-            tracing::debug!("Usage endpoint not found (404); skipping publish");
-        } else {
-            warn!("Failed to publish usage metrics: {}", resp.status());
-        }
-
-        Ok(())
-    }
-
     async fn watch_container_logs(&mut self) -> Result<()> {
         let log_file =
             env::var("LOG_FILE").unwrap_or_else(|_| "/var/log/container.log".to_string());
@@ -704,21 +644,6 @@ async fn main() -> Result<()> {
     // Background tasks
     let watcher = Arc::new(tokio::sync::Mutex::new(watcher));
 
-    let usage_task = {
-        let watcher = watcher.clone();
-        tokio::spawn(async move {
-            loop {
-                {
-                    let watcher = watcher.lock().await;
-                    if let Err(e) = watcher.publish_usage_metrics().await {
-                        error!("Failed to publish usage metrics: {}", e);
-                    }
-                }
-                sleep(Duration::from_secs(60)).await;
-            }
-        })
-    };
-
     let log_watch_task = {
         let watcher = watcher.clone();
         tokio::spawn(async move {
@@ -738,40 +663,27 @@ async fn main() -> Result<()> {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
     {
-        let attestor_url =
-            env::var("ATTESTOR_URL").unwrap_or_else(|_| "http://attestor-service:8080".to_string());
-        let capsule_hash =
-            env::var("CAPSULE_HASH").unwrap_or_else(|_| "unknown-capsule".to_string());
-        let budget_limit = env::var("BUDGET_LIMIT")
-            .unwrap_or_else(|_| "100.0".to_string())
-            .parse()
-            .unwrap_or(100.0);
-        let spam_score_limit = env::var("SPAM_SCORE_LIMIT")
-            .unwrap_or_else(|_| "0.5".to_string())
-            .parse()
-            .unwrap_or(0.5);
-        let client = Client::new();
+        let attestor_url = env::var("ATTESTOR_URL")?;
+        let base = reqwest::Url::parse(&attestor_url)?;
+        anyhow::ensure!(matches!(base.scheme(),"http"|"https") && base.host().is_some()
+            && base.username().is_empty() && base.password().is_none() && base.path()=="/"
+            && base.query().is_none() && base.fragment().is_none(), "invalid attestor endpoint");
+        let endpoint = base.join("heartbeat")?;
+        let capsule_hash = env::var("CAPSULE_HASH")?;
+        anyhow::ensure!(heartbeat::valid_capsule(&capsule_hash),"invalid heartbeat capsule identity");
+        let key = heartbeat::decode_key(&env::var("PF_HEARTBEAT_KEY")?)
+            .ok_or_else(|| anyhow::anyhow!("invalid heartbeat key"))?;
+        let client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3)).build()?;
         Some(tokio::spawn(async move {
             loop {
-                let body = serde_json::json!({
-                    "capsule_hash": capsule_hash,
-                    "timestamp": UtcTimestamp::now().timestamp(),
-                    "metrics": {
-                        "total_actions": 0u64,
-                        "violations": 0u64,
-                        "assumption_violations": 0u64,
-                        "running_spend": 0.0,
-                        "budget_limit": budget_limit,
-                        "spam_score_limit": spam_score_limit
+                if let Some(signal) = heartbeat::Signal::sign(heartbeat::Kind::Heartbeat,
+                    capsule_hash.clone(),UtcTimestamp::now().timestamp(),None,&key) {
+                    match client.post(endpoint.clone()).json(&signal).send().await {
+                        Ok(response) if response.status().is_success() => {},
+                        Ok(response) => warn!("Heartbeat refused: {}",response.status()),
+                        Err(_) => warn!("Heartbeat delivery unavailable"),
                     }
-                });
-                if let Err(e) = client
-                    .post(format!("{}/heartbeat", attestor_url))
-                    .json(&body)
-                    .send()
-                    .await
-                {
-                    warn!("Failed to send heartbeat: {}", e);
                 }
                 sleep(Duration::from_secs(5)).await;
             }
@@ -783,7 +695,6 @@ async fn main() -> Result<()> {
     // Wait for server or tasks to complete
     tokio::select! {
         _ = metrics_server => info!("Metrics server stopped"),
-        _ = usage_task => info!("Usage task stopped"),
         _ = log_watch_task => info!("Log watch task stopped"),
         _ = async {
             if let Some(task) = heartbeat_task {

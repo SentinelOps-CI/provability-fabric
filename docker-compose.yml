@@ -225,7 +225,6 @@ services:
       - PF_ENFORCE_DSSE=1
       - PF_ENABLED_TOOLS=
       - TENANT_ID=demo-tenant
-      - LEDGER_URL=http://ledger:4000
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9090/metrics"]
       interval: 30s

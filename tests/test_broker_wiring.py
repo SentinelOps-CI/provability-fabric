@@ -43,5 +43,28 @@ class BrokerWiringTests(unittest.TestCase):
                 ))
 
 
+class LivenessWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.compose = (ROOT / "docker-compose.yml").read_text()
+        self.watcher = (ROOT / "runtime/sidecar-watcher/src/main.rs").read_text()
+
+    def test_tracked_contract(self):
+        self.assertEqual(wiring.liveness_wiring_errors(self.compose, self.watcher), [])
+
+    def test_rejects_retired_sidecar_ledger_wiring(self):
+        changed = self.compose.replace("  runtime-sidecar:\n",
+                                       "  runtime-sidecar:\n    environment: [LEDGER_URL=http://ledger:4000]\n", 1)
+        self.assertTrue(wiring.liveness_wiring_errors(changed, self.watcher))
+
+    def test_rejects_retired_usage_publisher_symbols(self):
+        for name in ("LEDGER_URL", "UsageEvent", "cpu_usage_ms", "network_bytes"):
+            with self.subTest(name=name):
+                self.assertTrue(wiring.liveness_wiring_errors(self.compose, self.watcher + "\n" + name))
+
+    def test_rejects_missing_sidecar_service(self):
+        changed = self.compose.replace("  runtime-sidecar:\n", "  retired-sidecar:\n", 1)
+        self.assertTrue(wiring.liveness_wiring_errors(changed, self.watcher))
+
+
 if __name__ == "__main__":
     unittest.main()
