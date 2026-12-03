@@ -70,11 +70,25 @@ func TestConfigRejectsAmbiguousFields(t *testing.T) {
 }
 
 func TestSocketRefusesExistingPath(t *testing.T) {
+	// Go's testing directory permissions are not the issuer provisioning contract.
 	dir := t.TempDir()
 	path := filepath.Join(dir,"approval.sock")
 	uid := uint32(os.Geteuid())
+	if err:=os.Chmod(dir,0755); err!=nil { t.Fatal(err) }
+	if l,err:=listen(path,uid); err==nil {
+		l.Close()
+		t.Fatal("public socket directory accepted")
+	} else if err.Error()!="unsafe issuer socket directory" {
+		t.Fatal("wrong refusal boundary:",err)
+	}
+	if err:=os.Chmod(dir,0700); err!=nil { t.Fatal(err) }
 	if err:=os.WriteFile(path,[]byte("preserve"),0600); err!=nil { t.Fatal(err) }
-	if l,err:=listen(path,uid); err==nil { l.Close(); t.Fatal("existing path accepted") }
+	if l,err:=listen(path,uid); err==nil {
+		l.Close()
+		t.Fatal("existing path accepted")
+	} else if err.Error()!="approval socket path already exists or unavailable" {
+		t.Fatal("wrong refusal boundary:",err)
+	}
 	raw,err:=os.ReadFile(path)
 	if err!=nil || string(raw)!="preserve" { t.Fatal("existing path modified") }
 	if err:=os.Remove(path); err!=nil { t.Fatal(err) }
