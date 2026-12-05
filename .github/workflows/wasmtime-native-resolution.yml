@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-name: Wasmtime native patched resolution experiment
+name: Wasmtime imported native resolution qualification
 on:
   pull_request:
     branches: [security/combined-rust-ledger-qualification-20261129]
@@ -23,7 +23,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.99.1"
-      - name: Resolve only the two Wasmtime pins with native Cargo
+      - name: Verify imported native resolution and exact source
         id: resolve
         run: |
           set -euo pipefail
@@ -33,37 +33,12 @@ jobs:
           git rev-parse HEAD > "$d/source.txt"
           cargo +1.99.1 --version > "$d/cargo.txt"
           rustc +1.99.1 --version > "$d/rustc.txt"
-          cp Cargo.lock "$d/before-lock"
-          cp runtime/wasm-sandbox/Cargo.toml "$d/before-manifest"
-          python3 - <<'PY'
-          from pathlib import Path
-          path=Path("runtime/wasm-sandbox/Cargo.toml")
-          source=path.read_text()
-          old='version = "=36.0.22"'
-          assert source.count(old)==2
-          path.write_text(source.replace(old,'version = "=36.0.24"'))
-          PY
-          cargo +1.99.1 update -p wasmtime@36.0.22 --precise 36.0.24 2>&1 | tee "$d/resolver.txt"
-          test "$(git diff --name-only | sort)" = "$(printf '%s\n' Cargo.lock runtime/wasm-sandbox/Cargo.toml)"
+          printf '%s  %s\n' \
+            'a39faa5cfecfceb378d91b876fcee14916f36d4ca3e4d5fee53d100f7c567ab1' Cargo.lock \
+            'a8f09d136782858f4b38d7a0429aa2f8aeca045b8869d020fc473540c2913ff3' runtime/wasm-sandbox/Cargo.toml > "$d/SHA256SUMS"
+          sha256sum -c "$d/SHA256SUMS"
           cp Cargo.lock "$d/Cargo.lock"
           cp runtime/wasm-sandbox/Cargo.toml "$d/Cargo.toml"
-          git diff -- Cargo.lock runtime/wasm-sandbox/Cargo.toml > "$d/candidate.patch"
-          python3 - "$d" <<'PY'
-          import json, sys, tomllib
-          from pathlib import Path
-          root=Path(sys.argv[1])
-          def packages(name):
-              return {(x["name"],x["version"],x.get("source","")): x
-                      for x in tomllib.loads((root/name).read_text())["package"]}
-          old,new=packages("before-lock"),packages("Cargo.lock")
-          selected=[k for k in new if k[0]=="wasmtime"]
-          assert len(selected)==1 and selected[0][1]=="36.0.24", selected
-          delta=[{"identity":k,"before":old.get(k),"after":new.get(k)}
-                 for k in sorted(old.keys()|new.keys()) if old.get(k)!=new.get(k)]
-          (root/"graph-delta.json").write_text(json.dumps(delta,indent=2)+"\n")
-          print("Native changed package entries:",len(delta))
-          PY
-          sha256sum Cargo.lock runtime/wasm-sandbox/Cargo.toml > "$d/SHA256SUMS"
           cargo +1.99.1 tree --locked -p wasm-sandbox > "$d/tree.txt"
           cargo +1.99.1 metadata --locked --no-deps > "$d/metadata.json"
           sha256sum -c "$d/SHA256SUMS"
