@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check the recovered native ws-only update against its immutable baseline."""
+"""Verify historical native ws import and exact subsequent standalone correction."""
 import hashlib
 import json
 from pathlib import Path
@@ -33,19 +33,30 @@ def original(path):
     return json.loads(subprocess.check_output(["git", "show", BASELINE + ":" + path]))
 
 
+HISTORICAL = "82ab53340620d3263ec1ee08743eb276b4349049"
+
+
+def historical_bytes(path):
+    return subprocess.check_output(["git", "show", HISTORICAL + ":" + path])
+
+
+def historical(path):
+    return json.loads(historical_bytes(path))
+
+
 def check(registry):
     expected = read(registry)
     tarball = f"https://registry.npmjs.org/ws/-/ws-{VERSION}.tgz"
     assert expected["tarball"] == tarball and expected["integrity"] == INTEGRITY
     for path, digest in HASHES.items():
-        assert hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest, path
+        assert hashlib.sha256(historical_bytes(path)).hexdigest() == digest, path
     for path in MANIFESTS:
-        before, after = original(path), read(path)
+        before, after = original(path), historical(path)
         assert before["dependencies"]["ws"] in ("8.21.0", "^8.22.0"), path
         before["dependencies"]["ws"] = VERSION
         assert before == after, f"unexpected manifest change: {path}"
     for path, (owner, target) in FILES.items():
-        old, new = original(path), read(path)
+        old, new = original(path), historical(path)
         op = old["packages"]
         # Exact consumer inventory; relocation is allowed only to this workspace
         # and only because no other package declares a ws runtime/peer edge.
@@ -68,5 +79,40 @@ def check(registry):
         print(digest + "  " + path)
 
 
+def check_cross_spawn(registry):
+    """Verify only the three standalone cross-spawn corrections after ws import."""
+    expected = read(registry)
+    workspace = historical("package-lock.json")
+    assert read("package-lock.json") == workspace
+    assert Path("package-lock.json").read_bytes() == historical_bytes("package-lock.json")
+    source = workspace["packages"]["node_modules/cross-spawn"]
+    assert source["version"] == "7.1.2"
+    assert source["resolved"] == expected["tarball"]
+    assert source["integrity"] == expected["integrity"]
+    assert source["resolved"] == "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz"
+    for directory in ("runtime/ledger", "core/sdk/typescript", "demos/verifiable-mcp-fraud"):
+        manifest = directory + "/package.json"
+        lock = directory + "/package-lock.json"
+        before = historical(manifest)
+        assert before["overrides"]["cross-spawn@^7.0.0"] == "7.1.0"
+        before["overrides"]["cross-spawn@^7.0.0"] = "7.1.2"
+        assert before == read(manifest), manifest
+        graph = historical(lock)
+        packages = graph["packages"]
+        nodes = [key for key in packages if key.endswith("/cross-spawn")]
+        assert nodes == ["node_modules/cross-spawn"], (lock, nodes)
+        entry = packages[nodes[0]]
+        assert entry["version"] == "7.1.0"
+        for field in ("dependencies", "engines", "license"):
+            assert entry[field] == source[field], (lock, field)
+        for field in ("version", "resolved", "integrity"):
+            entry[field] = source[field]
+        assert graph == read(lock), lock
+        print("PASS exact standalone cross-spawn delta", lock, flush=True)
+    assert hashlib.sha256(Path("demos/verifiable-mcp-fraud/package-lock.json").read_bytes()).hexdigest() == "1114d1be256e026c86e91aa43941de1dffe3be817c2529e39eb764d543c93aaa"
+    assert hashlib.sha256(Path("runtime/ledger/package-lock.json").read_bytes()).hexdigest() == "a759556e4615550af5cc3a3efcf6e5dc977346a421a237821eb64c95f6988c2e"
+
+
 if __name__ == "__main__":
     check(sys.argv[1])
+    check_cross_spawn(sys.argv[2])

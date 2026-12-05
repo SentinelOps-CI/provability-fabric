@@ -7,6 +7,7 @@ on:
       - 'scripts/ci/verify_ws_resolution.py'
       - 'package-lock.json'
       - 'runtime/ledger/package*.json'
+      - 'core/sdk/typescript/package*.json'
       - 'demos/verifiable-mcp-fraud/package*.json'
       - '.github/workflows/ws-native-resolution.yml'
 permissions:
@@ -35,19 +36,21 @@ jobs:
           node --version > "$out/node.txt"
           npm --version > "$out/npm.txt"
           npm view ws@8.23.0 dist --json > "$out/registry.json"
-          python3 scripts/ci/verify_ws_resolution.py "$out/registry.json" | tee "$out/graph-check.txt"
+          npm view cross-spawn@7.1.2 dist --json > "$out/cross-spawn-registry.json"
+          python3 scripts/ci/verify_ws_resolution.py "$out/registry.json" "$out/cross-spawn-registry.json" | tee "$out/graph-check.txt"
           git diff a02b9689dbfc0cc2f659e6828753d3300ed165b8 -- package-lock.json runtime/ledger/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/candidate.patch"
-          sha256sum package-lock.json runtime/ledger/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/SHA256SUMS"
+          sha256sum package-lock.json runtime/ledger/package{,-lock}.json core/sdk/typescript/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/SHA256SUMS"
           mkdir -p "$RUNNER_TEMP/ws-ledger"
           git archive HEAD package.json package-lock.json runtime/ledger core/sdk/typescript | tar -x -C "$RUNNER_TEMP/ws-ledger"
           git archive HEAD core/sdk/typescript demos/verifiable-mcp-fraud .dockerignore | tar -x -C "$RUNNER_TEMP/ws-demo"
           (cd "$RUNNER_TEMP/ws-ledger/runtime/ledger" && npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
           (cd "$RUNNER_TEMP/ws-ledger" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
+          (cd "$RUNNER_TEMP/ws-demo/core/sdk/typescript" && npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
           (cd "$RUNNER_TEMP/ws-demo/demos/verifiable-mcp-fraud" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
           for file in package-lock.json runtime/ledger/package{,-lock}.json; do
             cmp "$file" "$RUNNER_TEMP/ws-ledger/$file"
           done
-          for file in demos/verifiable-mcp-fraud/package{,-lock}.json; do
+          for file in core/sdk/typescript/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json; do
             cmp "$file" "$RUNNER_TEMP/ws-demo/$file"
           done
       - name: Native ledger dependency and execution qualification
@@ -92,6 +95,8 @@ jobs:
           cp runtime/ledger/package.json "$out/locks/ledger-manifest.json"
           cp demos/verifiable-mcp-fraud/package-lock.json "$out/locks/demo-lock.json"
           cp demos/verifiable-mcp-fraud/package.json "$out/locks/demo-manifest.json"
+          cp core/sdk/typescript/package-lock.json "$out/locks/sdk-lock.json"
+          cp core/sdk/typescript/package.json "$out/locks/sdk-manifest.json"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
