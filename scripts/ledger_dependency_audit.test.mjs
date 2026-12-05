@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gate, validateReport } from "./ledger_dependency_audit.mjs";
+import { capture, gate, validateReport } from "./ledger_dependency_audit.mjs";
 
 const lock = { packages: { "": {}, "node_modules/ws": {version: "8.21.0"} } };
 const counts = high => ({info: 0, low: 0, moderate: 0, high, critical: 0, total: high});
@@ -57,4 +57,25 @@ test("reject changed lockfile and modified report even if counts stay unchanged"
   const path=join(b.out,"standalone-production.json");
   writeFileSync(path,readFileSync(path,"utf8")+"\n");
   assert.throws(() => gate(b.root,b.out),/does not match/);
+});
+
+test("capture every scope even when one report is invalid, and never emit a passing summary", t => {
+  const {root} = fixture(t);
+  const out = join(root,"attempts");
+  let calls=0;
+  assert.throws(() => capture(root,out,() => {
+    calls++;
+    return { status: calls===2 ? 1 : 0,
+      stdout: JSON.stringify(calls===2 ? {error:{code:"EUNAVAILABLE"}} : report()),
+      stderr: "", signal:null };
+  }), /standalone-all/);
+  assert.equal(calls,4);
+  const records=JSON.parse(readFileSync(join(out,"attempts.json"),"utf8"));
+  assert.deepEqual(Object.keys(records),["standalone-production","standalone-all","workspace-production","workspace-all"]);
+  assert.equal(records["standalone-all"].status,"invalid");
+  assert.equal(records["workspace-all"].status,"valid");
+  assert.throws(() => gate(root,out));
+  for (const name of Object.keys(records)) {
+    assert.equal(records[name].report_sha256,hash(readFileSync(join(out,name+".json"))));
+  }
 });
