@@ -89,12 +89,20 @@ jobs:
             python3 - "$out" <<'PY'
           import json, pathlib, sys
           root = pathlib.Path(sys.argv[1])
+          reports = {}
           for name in ("all", "production"):
               report = json.loads((root / (name + ".json")).read_text())
+              assert not report.get("error") and isinstance(report.get("vulnerabilities"), dict), name
+              reports[name] = report
+              print(name, report["metadata"]["vulnerabilities"])
+              for package, issue in sorted(report["vulnerabilities"].items()):
+                  print(package, issue.get("severity"), issue.get("range"), issue.get("nodes"), issue.get("fixAvailable"))
+                  for via in issue.get("via", []):
+                      if isinstance(via, dict):
+                          print(via.get("url"), via.get("range"), via.get("title"))
+          for name, report in reports.items():
               counts = report["metadata"]["vulnerabilities"]
-              print(name, counts)
               assert (root / (name + ".exit")).read_text().strip() == "0", name
-              assert not report.get("error"), name
               assert all(type(counts[k]) is int and counts[k] == 0 for k in
                          ("info", "low", "moderate", "high", "critical", "total")), counts
           PY
