@@ -1,0 +1,12 @@
+# Local build outputs must never overwrite the locked container install.
+node_modules
+**/node_modules
+dist
+coverage
+.git
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
