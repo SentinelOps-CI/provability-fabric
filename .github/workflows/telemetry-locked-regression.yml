@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Telemetry locked HTTP regression
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.lock'
+      - 'runtime/telemetry-service/**'
+      - '.github/workflows/telemetry-locked-regression.yml'
+permissions:
+  contents: read
+jobs:
+  telemetry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - name: Verify locked dependency and exercise actual binary
+        env:
+          SOURCE: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          mkdir -p "$RUNNER_TEMP/telemetry-qualification"
+          git rev-parse HEAD > "$RUNNER_TEMP/telemetry-qualification/source.txt"
+          sha256sum Cargo.lock > "$RUNNER_TEMP/telemetry-qualification/lock.sha256"
+          cargo tree --locked -p telemetry-service --prefix none > "$RUNNER_TEMP/telemetry-qualification/tree.txt"
+          grep -Eq '^prometheus-client v0\.22\.3( |$)' "$RUNNER_TEMP/telemetry-qualification/tree.txt"
+          cargo test --locked -p telemetry-service --test http_smoke -- --nocapture 2>&1 | tee "$RUNNER_TEMP/telemetry-qualification/test.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/telemetry-qualification/test.txt"
+          sha256sum -c "$RUNNER_TEMP/telemetry-qualification/lock.sha256"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: telemetry-locked-regression-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/telemetry-qualification
+          if-no-files-found: error
