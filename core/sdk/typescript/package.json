@@ -45,5 +45,8 @@
   },
   "engines": {
     "node": ">=18.0.0"
+  },
+  "overrides": {
+    "cross-spawn@^7.0.0": "7.1.0"
   }
 }

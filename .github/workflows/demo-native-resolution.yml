@@ -37,7 +37,7 @@ jobs:
           cp package-lock.json "$d/evidence/before-lock.json"
           cp package-lock.json "$d/evidence/package-lock.json"
           (cd "$d/evidence" && sha256sum package-lock.json | tee SHA256SUMS)
-          printf '%s  package-lock.json\n' 'ddabcfd0cee87e1ffef1960c3cfc5d21b486b5520693e0b7f5208f414c243489' > "$d/evidence/expected.sha256"
+          printf '%s  package-lock.json\n' 'bb9d4b440644898eb5192536a9113e09debc3157985177ca5898a6320af3c10d' > "$d/evidence/expected.sha256"
           (cd "$d/evidence" && sha256sum -c expected.sha256)
           # Verify the checked-in resolution is stable under the same native tool.
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
@@ -58,7 +58,7 @@ jobs:
             'brace-expansion': '5.1.0', handlebars: '4.7.10', zod: '4.6.7',
             'ip-address': '10.7.6', hono: '4.13.21', 'body-parser': '2.4.0',
             qs: '6.17.1', '@hono/node-server': '2.1.11', 'fast-uri': '3.1.9',
-            'follow-redirects': '1.16.3',
+            'follow-redirects': '1.16.3', 'cross-spawn': '7.1.0',
           };
           const parse = s => { assert.match(s, /^\d+\.\d+\.\d+$/); return s.split('.').map(Number); };
           const atLeast = (a, b) => {

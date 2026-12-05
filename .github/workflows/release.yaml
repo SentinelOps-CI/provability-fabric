@@ -134,7 +134,7 @@ jobs:
                              int(env["GITHUB_RUN_ID"]), int(env["ARTIFACT_ID"]),
                              env["ARTIFACT_NAME"], env["SOURCE_BRANCH"],
                              env["SOURCE_SHA"], expected)
-          if retrieve(p, env["GH_TOKEN"]) != expected:
+          if retrieve(p, env["GH_TOKEN"], just_uploaded=True) != expected:
               raise SystemExit("archive digest verification failed")
           print("Authenticated metadata and archive bytes verified; no release approval")
           PY

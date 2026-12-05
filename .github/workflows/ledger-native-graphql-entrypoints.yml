@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Ledger native GraphQL entrypoints
 on:
+  workflow_call:
   pull_request:
     paths:
       - 'runtime/ledger/**'

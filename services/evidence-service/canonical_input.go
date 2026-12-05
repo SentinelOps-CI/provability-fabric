@@ -189,3 +189,43 @@ func decodeStorageCertificate(raw []byte) (CertV1, error) {
 	}
 	return cert, nil
 }
+
+// Search and packet creation share one exact input contract. In particular,
+// an omitted tenant is distinct from a malformed or null tenant filter.
+const maxEvidenceSearchBytes = 64 << 10
+
+func decodeEvidenceSearch(raw []byte) (CertSearchRequest, error) {
+	var req CertSearchRequest
+	if len(raw) > maxEvidenceSearchBytes {
+		return req, fmt.Errorf("search request exceeds size limit")
+	}
+	obj, err := decodeEvidenceObject(raw)
+	if err != nil {
+		return req, err
+	}
+	for key, value := range obj {
+		if value == nil {
+			return req, fmt.Errorf("null search field")
+		}
+		switch key {
+		case "tenant_id", "policy_hash", "session_id", "start_time", "end_time", "ni_monitor", "limit", "offset":
+		default:
+			return req, fmt.Errorf("unknown search field")
+		}
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return CertSearchRequest{}, fmt.Errorf("invalid search field type")
+	}
+	if err := validateSearchPagination(req); err != nil {
+		return CertSearchRequest{}, err
+	}
+	if !req.StartTime.IsZero() && !req.EndTime.IsZero() && req.StartTime.After(req.EndTime) {
+		return CertSearchRequest{}, fmt.Errorf("invalid search time interval")
+	}
+	switch req.NIMonitor {
+	case "", "inapplicable", "accept", "reject", "error":
+	default:
+		return CertSearchRequest{}, fmt.Errorf("invalid monitor filter")
+	}
+	return req, nil
+}

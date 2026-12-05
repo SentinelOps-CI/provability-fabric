@@ -304,3 +304,39 @@ func TestUnsignedCertificateIngressRejectsAmbiguousClaims(t *testing.T) {
 		t.Fatalf("valid unsigned submission not preserved: total=%d err=%v", result.Total, err)
 	}
 }
+
+func TestSearchAndPacketRejectAmbiguousFilters(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	credential, token := evidenceTestCredential(t, "tenant-a", true, false)
+	service := &EvidenceService{storagePath: t.TempDir(), access: []evidenceCredential{credential}}
+	router := gin.New()
+	router.POST("/search", service.searchCertsHandler)
+	router.POST("/packet", service.buildPacketHandler)
+	for _, path := range []string{"/search", "/packet"} {
+		for _, body := range []string{
+			`{"tenant_id":"tenant-b","tenant_id":"tenant-a"}`,
+			`{"TENANT_ID":"tenant-a"}`, `{"tenant_id":null}`,
+			`{"limit":null}`, `{"limit":-1}`, `{"offset":-1}`,
+			`{"limit":1.5}`, `{"unknown":true}`, `{} {}`,
+			`{"ni_monitor":"unsupported"}`,
+			`{"start_time":"2026-02-01T00:00:00Z","end_time":"2026-01-01T00:00:00Z"}`,
+			strings.Repeat(" ", maxEvidenceSearchBytes+1) + "{}",
+		} {
+			req := httptest.NewRequest("POST", path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", token)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != 400 {
+				t.Fatalf("%s accepted malformed filter: HTTP %d", path, rec.Code)
+			}
+		}
+		req := httptest.NewRequest("POST", path, strings.NewReader(`{"limit":1}`))
+		req.Header.Set("Authorization", token)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s rejected valid filter: HTTP %d: %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
