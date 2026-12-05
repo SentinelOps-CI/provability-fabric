@@ -110,9 +110,154 @@ jobs:
               assert all(type(counts[k]) is int and counts[k] == 0 for k in
                          ("info", "low", "moderate", "high", "critical", "total")), (scope, counts)
           PY
+      - name: Stage compiled tests and package for independent consumer qualification
+        if: ${{ success() && matrix.node == '22.23.5' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-node-test"
+          bundle="$RUNNER_TEMP/sdk-consumer-bundle"
+          mkdir -p "$bundle"
+          cd "$d/work/core/sdk/typescript"
+          cp package.json "$bundle/"
+          cp -R .test-dist "$bundle/"
+          cp "$d/evidence/source.txt" "$bundle/"
+          npm pack --ignore-scripts --pack-destination "$bundle" --json > "$bundle/pack.json"
+          python3 - "$bundle" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          rows = json.loads((root / "pack.json").read_text())
+          assert len(rows) == 1
+          assert rows[0]["name"] == "@provability-fabric/core-sdk-typescript"
+          assert any(p["path"] == "dist/index.js" for p in rows[0]["files"])
+          assert not any(p["path"].startswith(".test-dist/") for p in rows[0]["files"])
+          (root / rows[0]["filename"]).rename(root / "sdk.tgz")
+          PY
+          cd "$bundle"
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - name: Retain exact compiled consumer bundle
+        if: ${{ success() && matrix.node == '22.23.5' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-consumer-bundle-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-consumer-bundle/
+          include-hidden-files: true
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: sdk-node-test-experiment-${{ matrix.node }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sdk-node-test/evidence/
+          if-no-files-found: error
+  consumer-node18:
+    needs: qualify
+    # The development matrix is intentionally still strict; the Node 18
+    # consumer result is separately observable even if its dev install fails.
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+      npm_config_engine_strict: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '18.20.8'
+      - name: Record strict pre-migration development installation outcome
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          evidence="$RUNNER_TEMP/sdk-consumer-evidence"
+          baseline="$RUNNER_TEMP/sdk-baseline"
+          mkdir -p "$evidence" "$baseline"
+          git archive HEAD core/sdk/typescript | tar -x -C "$baseline"
+          cd "$baseline/core/sdk/typescript"
+          sha256sum package.json package-lock.json > "$evidence/baseline-SHA256SUMS"
+          code=0
+          npm ci --workspaces=false --ignore-scripts --no-audit --no-fund > "$evidence/baseline-dev.txt" 2>&1 || code=$?
+          printf '%s\n' "$code" > "$evidence/baseline-dev.exit"
+          cat "$evidence/baseline-dev.txt"
+          sha256sum -c "$evidence/baseline-SHA256SUMS"
+          printf 'Baseline development install exit: %s (diagnostic, not consumer verdict)\n' "$code"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-consumer-bundle-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-consumer-bundle/
+      - name: Verify bundle and execute original compiled tests on Node 18
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/sdk-consumer-bundle"
+          evidence="$RUNNER_TEMP/sdk-consumer-evidence"
+          cd "$bundle"
+          test "$(cat source.txt)" = "$SOURCE"
+          sha256sum -c SHA256SUMS
+          cp SHA256SUMS "$evidence/bundle-SHA256SUMS"
+          node --version | tee "$evidence/node.txt"
+          node --test .test-dist/__tests__/*.test.js 2>&1 | tee "$evidence/test.txt"
+          for result in 'tests 14' 'pass 14' 'fail 0' 'skipped 0' 'todo 0'; do
+            grep -Fx "# $result" "$evidence/test.txt"
+          done
+      - name: Install exact packed SDK as an isolated Node 18 consumer
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/sdk-consumer-evidence"
+          consumer="$RUNNER_TEMP/sdk-consumer"
+          mkdir -p "$consumer"
+          cd "$consumer"
+          npm init --yes >/dev/null
+          npm install --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/sdk-consumer-bundle/sdk.tgz"
+          sha256sum package.json package-lock.json > "$evidence/consumer-SHA256SUMS"
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const http = require('node:http');
+          const { ProvabilityFabricSDK, ProvabilityFabricClient } = require('@provability-fabric/core-sdk-typescript');
+          (async () => {
+            const server = http.createServer((req, res) => {
+              assert.equal(req.url, '/health');
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ status: 'healthy' }));
+            });
+            await new Promise((resolve, reject) => {
+              server.once('error', reject);
+              server.listen(0, '127.0.0.1', resolve);
+            });
+            try {
+              const sdk = new ProvabilityFabricSDK({
+                endpoint: 'http://127.0.0.1:' + server.address().port,
+                retries: 0, timeout: 2000
+              });
+              assert.ok(sdk.getClient() instanceof ProvabilityFabricClient);
+              await sdk.connect();
+              assert.equal(sdk.getClient().isConnected(), true);
+              await sdk.disconnect();
+              assert.equal(sdk.getClient().isConnected(), false);
+            } finally {
+              await new Promise((resolve, reject) =>
+                server.close(err => err ? reject(err) : resolve()));
+            }
+            console.log('Packed SDK Node 18 HTTP lifecycle passed');
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          JS
+          npm audit --omit=dev --json --audit-level=low > "$evidence/consumer-audit.json"
+          python3 - "$evidence/consumer-audit.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_text())
+          assert "error" not in report and report["vulnerabilities"] == {}
+          counts = report["metadata"]["vulnerabilities"]
+          assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                     ("info", "low", "moderate", "high", "critical", "total"))
+          print("Packed SDK production audit:", counts)
+          PY
+          sha256sum -c "$evidence/consumer-SHA256SUMS"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: sdk-node18-consumer-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-consumer-evidence/
           if-no-files-found: error
