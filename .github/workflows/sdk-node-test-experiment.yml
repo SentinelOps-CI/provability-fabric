@@ -134,7 +134,10 @@ jobs:
           (root / rows[0]["filename"]).rename(root / "sdk.tgz")
           PY
           cd "$bundle"
-          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          checksums="$(mktemp "$RUNNER_TEMP/sdk-consumer-checksums.XXXXXX")"
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > "$checksums"
+          mv "$checksums" SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: Retain exact compiled consumer bundle
         if: ${{ success() && matrix.node == '22.23.5' }}
         uses: actions/upload-artifact@v4
