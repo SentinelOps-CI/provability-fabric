@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from runtime.mediation.bound_snapshot import actuate, grant_for, identity, provision, run
 from runtime.mediation.signed_protocol import SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, public_key, sign, verify
@@ -87,10 +88,48 @@ class SnapshotTests(unittest.TestCase):
         self.document.write_bytes(b"wrong bytes before execution")
         with self.assertRaisesRegex(ValueError, "adapter refused"):
             self.execute(self.request())
-        self.assertEqual(self.rows(self.effect), [])
+        self.assertEqual(len(self.rows(self.effect)), 1)
+        self.assertIsNone(self.rows(self.effect)[0][1])
         self.assertIsNone(self.rows(self.control)[0][1])
         self.document.write_bytes(self.original)
-        self.assertEqual(self.execute(self.request()), self.original)
+        with patch("runtime.mediation.bound_snapshot._read_snapshot") as read:
+            with self.assertRaisesRegex(ValueError, "ambiguous actuator reservation"):
+                self.execute(self.request())
+            read.assert_not_called()
+        # A separately authorized operation is the only way to request a new read.
+        self.assertEqual(self.execute(self.request("new-operation")), self.original)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "Linux abrupt-process fixture")
+    def test_abrupt_exit_after_actual_adapter_read_never_retries(self):
+        from runtime.mediation import bound_snapshot
+        request = self.request("crash-after-read")
+        envelope = sign(self.grant, SNAPSHOT_GRANT, grant_for(self.authority, request))
+        original_read = bound_snapshot._read_snapshot
+
+        def crash_after_read(*args):
+            content = original_read(*args)
+            # Distinguish a real successful read from a setup/adapter failure.
+            os._exit(73 if content == self.original else 74)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with patch("runtime.mediation.bound_snapshot._read_snapshot", side_effect=crash_after_read):
+                    self.transport(envelope)
+            except BaseException:
+                os._exit(75)
+            os._exit(76)
+        _, status = os.waitpid(pid, 0)
+        self.assertTrue(os.WIFEXITED(status))
+        self.assertEqual(os.WEXITSTATUS(status), 73)
+        rows = self.rows(self.effect)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1:], (None, None))
+        with patch("runtime.mediation.bound_snapshot._read_snapshot") as read:
+            with self.assertRaisesRegex(ValueError, "ambiguous actuator reservation"):
+                self.transport(envelope)
+            read.assert_not_called()
+        self.assertEqual(self.rows(self.effect), rows)
 
     def test_lost_ack_recovers_committed_bytes_without_reread(self):
         def lose(grant):

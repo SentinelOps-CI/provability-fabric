@@ -14,10 +14,12 @@ import subprocess
 import sys
 import time
 
+from .kernel_approval import approval_binding
 from .bound_snapshot import grant_for, identity, ledger_key, scope, validate_request
 from .effect_protocol import canonical, decode, digest, MAX_MESSAGE
-from .signed_protocol import SNAPSHOT_GRANT, SNAPSHOT_OBSERVATION, public_key, sign, verify
-from .snapshot_monitor_protocol import HEX, monitor_binding, validate_config
+from .signed_protocol import SNAPSHOT_GRANT, SNAPSHOT_OBSERVATION, SNAPSHOT_MONITOR_REFUSAL, public_key, sign, verify
+from .snapshot_monitor_protocol import HEX, monitor_binding, validate_config, refusal_payload
+from .snapshot_refusal import LIVE_REASONS, PolicyRefusal
 from .snapshot_policy import decision, validate_policy
 from .snapshot_socket import check_peer, read_frame, write_frame
 from .signed_socket import PEER
@@ -53,10 +55,15 @@ def observe_state(path, config, now):
         raw = stream.read(MAX_MESSAGE + 1)
     state = decode(raw)
     if (type(state) is not dict or set(state) != {"epoch", "healthy", "observed_at"}
-            or state["epoch"] != config["epoch"] or state["healthy"] is not True
-            or type(state["observed_at"]) is not int
-            or not 0 <= now - state["observed_at"] <= config["max_age_seconds"]):
-        raise PermissionError("assumption observation absent, invalid or stale")
+            or type(state["epoch"]) is not str or type(state["healthy"]) is not bool
+            or type(state["observed_at"]) is not int):
+        raise ValueError("invalid assumption observation")
+    if not 0 <= now - state["observed_at"] <= config["max_age_seconds"]:
+        raise PolicyRefusal("live_stale")
+    if state["epoch"] != config["epoch"]:
+        raise PolicyRefusal("live_epoch")
+    if not state["healthy"]:
+        raise PolicyRefusal("live_unhealthy")
     return state
 
 
@@ -80,7 +87,7 @@ def admit(path, authority, config, request, grant, now_ns):
         count = db.execute("SELECT COUNT(*) FROM admissions WHERE tenant=?", (key[0],)).fetchone()[0]
         if row is None:
             if count >= config["limit"]:
-                raise PermissionError("live admission rate exceeded")
+                raise PolicyRefusal("live_rate")
             db.execute("INSERT INTO admissions VALUES(?,?,?,?)", (*key, digest(grant), now_ns))
             count += 1
         elif row != (digest(grant),):
@@ -119,7 +126,8 @@ def serve(cfg):
                         registry_sha256=authority["registry_sha256"],
                         resource_map_digest=authority["resource_map_digest"],
                         policy_digest=authority["policy_digest"], ledger_public=ledger_key(authority),
-                        monitor_public=public_key(private), monitor_config_digest=digest(config)) != authority):
+                        monitor_public=public_key(private), monitor_config_digest=digest(config),
+                        **approval_binding(authority)) != authority):
         raise ValueError("monitor authority mismatch")
     validate_policy(cfg["policy"], allowed)
     if digest(cfg["policy"]) != authority["policy_digest"]:
@@ -147,11 +155,19 @@ def serve(cfg):
                     if public_key(private) != bytes.fromhex(authority["monitor_public"]):
                         raise ValueError("monitor signing key changed")
                     now = int(time.time())
-                    state = observe_state(cfg["state"], config, now)
-                    count = admit(cfg["store"], authority, config, request, grant, time.monotonic_ns())
-                    issued = int(time.time())
-                    if not 0 <= issued - state["observed_at"] <= config["max_age_seconds"]:
-                        raise PermissionError("state expired before signing")
+                    try:
+                        state = observe_state(cfg["state"], config, now)
+                        count = admit(cfg["store"], authority, config, request, grant, time.monotonic_ns())
+                        issued = int(time.time())
+                        if not 0 <= issued - state["observed_at"] <= config["max_age_seconds"]:
+                            raise PolicyRefusal("live_stale")
+                    except PolicyRefusal as refusal:
+                        if refusal.reason not in LIVE_REASONS:
+                            raise
+                        payload = refusal_payload(authority, grant, roles[uid], pair["nonce"],
+                                                  refusal.reason, int(time.time()))
+                        write_frame(peer, canonical(sign(private, SNAPSHOT_MONITOR_REFUSAL, payload)), MAX_MESSAGE)
+                        continue
                     payload = {"authority": digest(authority), "grant_digest": digest(grant),
                                "role": roles[uid], "nonce": pair["nonce"], "config_digest": digest(config),
                                "state_digest": digest(state), "epoch": state["epoch"],

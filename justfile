@@ -31,9 +31,9 @@ up target="platform":
         echo "Or: make platform-up  # includes runtime-sidecar"
         ;;
       broker|tool-broker)
-        echo "Local tool-broker (KERNEL_URL → sidecar :8006):"
-        echo "  cd runtime/tool-broker && KERNEL_URL=http://localhost:8006 cargo run"
-        echo "Or: make full-up  # starts tool-broker under profile full"
+        echo "Broker is a one-shot approval client, not a Compose service."
+        echo "Provision the independent issuer, exact plan and durable store first."
+        echo "See runtime/tool-broker/README.md; then cargo run --locked -p tool-broker."
         ;;
       *)
         echo "Usage: just up platform|ledger|sidecar|broker|enforcement|full" >&2

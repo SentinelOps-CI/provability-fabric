@@ -5,7 +5,7 @@ name: Dependency review
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
 
 permissions:
   contents: read
