@@ -40,7 +40,7 @@ jobs:
           npm --version | tee "$d/evidence/npm.txt"
           cp package.json "$d/evidence/package.json"
           cp package-lock.json "$d/evidence/package-lock.json"
-          printf '%s  package-lock.json\n' '4916e68d4ac659b725704502f506d224449a893a8a7a5110078290b84da39b88' > "$d/evidence/SHA256SUMS"
+          printf '%s  package-lock.json\n' 'd45cafe0b5d9aa1031fa7d1da1021f0a3b1e3564c6f5399775be4a86dfd9830f' > "$d/evidence/SHA256SUMS"
           (cd "$d/evidence" && sha256sum -c SHA256SUMS)
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
           cmp package.json "$d/evidence/package.json"

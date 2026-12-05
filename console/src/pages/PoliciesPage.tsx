@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useMutation } from 'react-query';
+import { useMutation } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import {
   PlayIcon,
@@ -38,7 +38,7 @@ export default function PoliciesPage() {
     },
   ]);
 
-  const compileMutation = useMutation(compilePolicy, {
+  const compileMutation = useMutation({ mutationFn: compilePolicy,
     onSuccess: (data, variables) => {
       const updatedPolicies = policies.map(p => 
         p.policy_id === variables.policy_id 
@@ -54,7 +54,7 @@ export default function PoliciesPage() {
     },
   });
 
-  const buildMutation = useMutation(buildPolicy, {
+  const buildMutation = useMutation({ mutationFn: buildPolicy,
     onSuccess: (data, variables) => {
       const updatedPolicies = policies.map(p => 
         p.policy_id === variables.policy_hash 
@@ -75,7 +75,7 @@ export default function PoliciesPage() {
     },
   });
 
-  const proofMutation = useMutation(runProofs, {
+  const proofMutation = useMutation({ mutationFn: runProofs,
     onSuccess: (data, variables) => {
       const updatedPolicies = policies.map(p => 
         p.policy_hash === variables.policy_hash 
@@ -90,7 +90,7 @@ export default function PoliciesPage() {
     },
   });
 
-  const deployMutation = useMutation(deployPolicy, {
+  const deployMutation = useMutation({ mutationFn: deployPolicy,
     onSuccess: (data, variables) => {
       const updatedPolicies = policies.map(p => 
         p.policy_hash === variables.policy_hash 
@@ -262,7 +262,7 @@ export default function PoliciesPage() {
                 <div className="mt-4 flex space-x-2">
                   <button
                     onClick={() => handleCompile(policy)}
-                    disabled={compileMutation.isLoading || policy.status !== 'draft'}
+                    disabled={compileMutation.isPending || policy.status !== 'draft'}
                     className="inline-flex items-center px-3 py-1.5 border border-gray-300 text-xs font-medium rounded text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-50"
                   >
                     <DocumentCheckIcon className="h-4 w-4 mr-1" />
@@ -271,7 +271,7 @@ export default function PoliciesPage() {
                   
                   <button
                     onClick={() => handleRunProofs(policy)}
-                    disabled={proofMutation.isLoading || !policy.policy_hash}
+                    disabled={proofMutation.isPending || !policy.policy_hash}
                     className="inline-flex items-center px-3 py-1.5 border border-gray-300 text-xs font-medium rounded text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-50"
                   >
                     <PlayIcon className="h-4 w-4 mr-1" />
@@ -280,7 +280,7 @@ export default function PoliciesPage() {
                   
                   <button
                     onClick={() => handleBuild(policy)}
-                    disabled={buildMutation.isLoading || !policy.proof_hash}
+                    disabled={buildMutation.isPending || !policy.proof_hash}
                     className="inline-flex items-center px-3 py-1.5 border border-gray-300 text-xs font-medium rounded text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-50"
                   >
                     <Cog6ToothIcon className="h-4 w-4 mr-1" />
@@ -289,7 +289,7 @@ export default function PoliciesPage() {
                   
                   <button
                     onClick={() => handleDeploy(policy)}
-                    disabled={deployMutation.isLoading || !policy.automata_hash}
+                    disabled={deployMutation.isPending || !policy.automata_hash}
                     className="inline-flex items-center px-3 py-1.5 border border-transparent text-xs font-medium rounded text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-50"
                   >
                     <RocketLaunchIcon className="h-4 w-4 mr-1" />

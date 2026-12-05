@@ -1,5 +1,5 @@
 import React from 'react';
-import { useQuery } from 'react-query';
+import { useQuery } from '@tanstack/react-query';
 import { getRuntimeSLO } from '../services/api';
 import { BoltIcon, ChartBarIcon } from '@heroicons/react/24/outline';
 
@@ -14,7 +14,7 @@ interface SLOResponse {
 }
 
 export default function PerfPage() {
-  const { data, isLoading, refetch } = useQuery<SLOResponse>('runtime-slo', getRuntimeSLO);
+  const { data, isLoading, refetch } = useQuery<SLOResponse>({ queryKey: ['runtime-slo'], queryFn: getRuntimeSLO });
 
   const p50 = data?.latency?.p50 ?? 0;
   const p95 = data?.latency?.p95 ?? 0;

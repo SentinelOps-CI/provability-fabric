@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-name: Console query dependency migration experiment
+name: Console imported query migration qualification
 on:
   pull_request:
     branches: [main]
@@ -13,13 +13,8 @@ jobs:
   compare:
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        candidate: [baseline, tanstack-v5]
     env:
       SOURCE: ${{ github.event.pull_request.head.sha }}
-      CANDIDATE: ${{ matrix.candidate }}
       npm_config_engine_strict: 'true'
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +24,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.23.5'
-      - name: Resolve disposable candidate and preserve exact graph
+      - name: Verify exact imported source and native lock stability
         id: resolve
         run: |
           set -euo pipefail
@@ -41,37 +36,11 @@ jobs:
           npm --version > "$d/evidence/npm.txt"
           git archive HEAD console | tar -x -C "$d/work"
           cd "$d/work/console"
-          cp package.json "$d/evidence/before-package.json"
-          cp package-lock.json "$d/evidence/before-lock.json"
-          if [[ "$CANDIDATE" == tanstack-v5 ]]; then
-            python3 "$GITHUB_WORKSPACE/scripts/ci/console-query-migrate.py" "$PWD"
-            npm pkg delete dependencies.react-query
-            npm install --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund '@tanstack/react-query@5'
-            npm update minimatch --package-lock-only --ignore-scripts --no-audit --no-fund
-          fi
-          cp package.json "$d/evidence/package.json"
-          cp package-lock.json "$d/evidence/package-lock.json"
-          python3 - "$d/evidence" "$CANDIDATE" <<'PY'
-          import json, re, sys
-          from pathlib import Path
-          root = Path(sys.argv[1])
-          def read(name): return json.loads((root / name).read_text())
-          expected, actual = read("before-package.json"), read("package.json")
-          if sys.argv[2] == "tanstack-v5":
-              expected["dependencies"].pop("react-query")
-              version = actual["dependencies"]["@tanstack/react-query"]
-              assert re.fullmatch(r"5\.\d+\.\d+", version), version
-              expected["dependencies"]["@tanstack/react-query"] = version
-          assert expected == actual, "unexpected manifest change"
-          old, new = read("before-lock.json")["packages"], read("package-lock.json")["packages"]
-          delta = {k: {"before": old.get(k), "after": new.get(k)}
-                   for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
-          (root / "graph-delta.json").write_text(json.dumps(delta, indent=2) + "\n")
-          if sys.argv[2] == "tanstack-v5":
-              assert not any(k.endswith("/react-query") and not k.endswith("/@tanstack/react-query") for k in new)
-          print("Changed package entries:", len(delta), "query dependency:", actual["dependencies"])
-          PY
-          sha256sum package.json package-lock.json > "$d/evidence/SHA256SUMS"
+          printf '%s  %s\n' \
+            'd44152bd93adbe777b2887124250e44afe2a2cb951defe3ee534fc8823dd29fb' package.json \
+            'd45cafe0b5d9aa1031fa7d1da1021f0a3b1e3564c6f5399775be4a86dfd9830f' package-lock.json > "$d/evidence/SHA256SUMS"
+          sha256sum -c "$d/evidence/SHA256SUMS"
+          cp package.json package-lock.json "$d/evidence/"
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
           sha256sum -c "$d/evidence/SHA256SUMS"
           cp src/App.tsx src/pages/PerfPage.tsx src/pages/PoliciesPage.tsx "$d/evidence/"
@@ -153,6 +122,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: console-query-${{ matrix.candidate }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: console-query-imported-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/console-query/evidence
           if-no-files-found: error
