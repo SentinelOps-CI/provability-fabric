@@ -1,0 +1,234 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Native ledger and workspace pruning qualification
+on:
+  pull_request:
+    branches: [security/consolidated-authority-integration-20261202]
+    paths:
+      - '.github/workflows/ledger-native-pruning-qualification.yml'
+      - 'scripts/ci/ledger_native_test_experiment.py'
+      - 'scripts/ci/ledger_native_test_runner.mjs'
+      - 'scripts/ci/sdk_native_test_runner.mjs'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      npm_config_engine_strict: 'true'
+      HEAD_SOURCE: ${{ github.event.pull_request.head.sha }}
+      BASE_SOURCE: cad637a4503745762e6b4c03bd7277c8d3b3799d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Prepare exact source-bound candidates
+        id: prepare
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SOURCE"
+          git merge-base --is-ancestor "$BASE_SOURCE" HEAD
+          d="$RUNNER_TEMP/ledger-native-pruning"
+          mkdir -p "$d/work" "$d/ledger" "$d/sdk" "$d/evidence/ledger-tests"
+          git rev-parse HEAD > "$d/evidence/source.txt"
+          printf '%s\n' "$BASE_SOURCE" > "$d/evidence/base.txt"
+          node --version > "$d/evidence/node.txt"
+          npm --version > "$d/evidence/npm.txt"
+          git archive "$BASE_SOURCE" package.json package-lock.json core/sdk/typescript runtime/ledger scripts/check_npm_lockfile_parity.mjs | tar -x -C "$d/work"
+          git archive "$BASE_SOURCE" runtime/ledger | tar -x -C "$d/ledger"
+          git archive "$BASE_SOURCE" core/sdk/typescript | tar -x -C "$d/sdk"
+          cd "$d/ledger/runtime/ledger"
+          test "$(git hash-object package-lock.json)" = e203209f725841a551f7761aaf90ccb5bc21c6d9
+          cp package-lock.json "$d/evidence/ledger-before-lock.json"
+          cp package.json "$d/evidence/ledger-before-package.json"
+          python3 "$GITHUB_WORKSPACE/scripts/ci/ledger_native_test_experiment.py" "$PWD" > "$d/evidence/ledger-test-inventory.json"
+          mkdir -p scripts
+          cp "$GITHUB_WORKSPACE/scripts/ci/ledger_native_test_runner.mjs" scripts/native-test.mjs
+          node --check scripts/native-test.mjs
+          npm update minimatch --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+          cp package.json "$d/evidence/ledger-package.json"
+          cp package-lock.json "$d/evidence/ledger-lock.json"
+          cp tsconfig.native-test.json "$d/evidence/"
+          cp scripts/native-test.mjs "$d/evidence/ledger-native-test.mjs"
+          python3 - "$d/evidence" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          for entry in json.loads((evidence / "ledger-test-inventory.json").read_text()):
+              path = Path(entry["path"])
+              data = path.read_bytes()
+              assert hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() == entry["after_blob"]
+              target = evidence / "ledger-tests" / path
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(data)
+          PY
+          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+          cmp package-lock.json "$d/evidence/ledger-lock.json"
+          rm -rf "$d/work/runtime/ledger"
+          cp -a "$PWD" "$d/work/runtime/ledger"
+          cd "$d/sdk/core/sdk/typescript"
+          test "$(git hash-object package.json)" = 1667396de2a8e496d1246bb1beae34a6e4af1bd2
+          test "$(git hash-object package-lock.json)" = fcbcd4d8200cff57b071dd5aa9b55a48094a727b
+          git -C "$GITHUB_WORKSPACE" show 3ac9f819573231c2dd00f68bfef77cf5e8ed2607:core/sdk/typescript/package-lock.json > package-lock.json
+          test "$(git hash-object package-lock.json)" = 671be601e7fba62a0d0b3f3a3fbb5dd8f9190bcd
+          python3 "$GITHUB_WORKSPACE/scripts/ci/sdk_node_test_experiment.py" "$PWD" > "$d/evidence/sdk-test-inventory.json"
+          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 5802cc9a6f40826f8751c9668e390e4aea778c96
+          test "$(git hash-object package.json)" = af34000623b35eab1a39929cf425a3de17ca7ad8
+          test "$(git hash-object src/__tests__/client.test.ts)" = d559e8568c9797b69f03eaa9bcc0d97ae81db62e
+          test "$(git hash-object src/__tests__/smoke.test.ts)" = eb7c627ab066ccf7ba3b495ae10eae8897e795dc
+          test "$(git hash-object src/__tests__/verifyTrace.test.ts)" = 699c1022719f0a7f4cf5787b7dae2360d68f2f19
+          test "$(git hash-object tsconfig.test-experiment.json)" = 914fc2c2e0c8514a859648f344793b67290ebe07
+          mkdir -p scripts
+          cp "$GITHUB_WORKSPACE/scripts/ci/sdk_native_test_runner.mjs" scripts/native-test.mjs
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("package.json")
+          obj = json.loads(p.read_text())
+          obj["scripts"]["test"] = "node scripts/native-test.mjs"
+          obj["scripts"]["test:watch"] = "node scripts/native-test.mjs --watch"
+          p.write_text(json.dumps(obj, indent=2) + "\n")
+          PY
+          test "$(git hash-object package.json)" = 6b24fd13fb03342b514a22b14011ab00c9532396
+          cp package.json "$d/evidence/sdk-package.json"
+          cp package-lock.json "$d/evidence/sdk-lock.json"
+          rm -rf "$d/work/core/sdk/typescript"
+          cp -a "$PWD" "$d/work/core/sdk/typescript"
+          cd "$d/work"
+          cp package-lock.json "$d/evidence/workspace-before-lock.json"
+          npm update minimatch --package-lock-only --ignore-scripts --no-audit --no-fund
+          node scripts/check_npm_lockfile_parity.mjs
+          cp package-lock.json "$d/evidence/workspace-lock.json"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          cmp package-lock.json "$d/evidence/workspace-lock.json"
+          python3 - "$d/evidence" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for scope in ("ledger", "workspace"):
+              before = json.loads((root / f"{scope}-before-lock.json").read_text())["packages"]
+              after = json.loads((root / f"{scope}-lock.json").read_text())["packages"]
+              assert not any(p.endswith(("/jest", "/ts-jest", "/@types/jest")) for p in after)
+              delta = {p: {"before": before.get(p), "after": after.get(p)}
+                       for p in sorted(before.keys() | after.keys()) if before.get(p) != after.get(p)}
+              (root / f"{scope}-graph-delta.json").write_text(json.dumps(delta, indent=2) + "\n")
+              print(scope, "graph entries:", len(before), "->", len(after), "changed", len(delta))
+          paths = ["ledger-package.json", "ledger-lock.json", "sdk-package.json", "sdk-lock.json", "workspace-lock.json"]
+          (root / "SHA256SUMS").write_text("".join(
+              hashlib.sha256((root / p).read_bytes()).hexdigest() + "  " + p + "\n" for p in paths))
+          PY
+      - name: Capture standalone and workspace audit scopes
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/ledger-native-pruning"
+          for location in ledger workspace; do
+            args=()
+            if [[ "$location" == ledger ]]; then
+              cd "$d/ledger/runtime/ledger"
+              args+=(--workspaces=false)
+            else
+              cd "$d/work"
+            fi
+            for scope in all production; do
+              opts=()
+              if [[ "$scope" == production ]]; then opts+=(--omit=dev); fi
+              code=0
+              npm audit --json --audit-level=low "${args[@]}" "${opts[@]}" > "$d/evidence/$location-$scope.json" || code=$?
+              printf '%s\n' "$code" > "$d/evidence/$location-$scope.exit"
+            done
+          done
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          for location in ("ledger", "workspace"):
+              for scope in ("all", "production"):
+                  report = json.loads((Path(sys.argv[1]) / f"{location}-{scope}.json").read_text())
+                  assert "error" not in report and isinstance(report.get("vulnerabilities"), dict)
+                  print(location, scope, report["metadata"]["vulnerabilities"])
+          PY
+      - name: Standalone locked ledger tests and build
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/ledger-native-pruning"
+          cd "$d/ledger/runtime/ledger"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run prisma:generate
+          npm run typecheck:server
+          npm run build
+          npm test | tee "$d/evidence/ledger-default.txt"
+          npm test -- --runInBand | tee "$d/evidence/ledger-serial.txt"
+          for f in ledger-default ledger-serial; do
+            grep -Fx '# tests 21' "$d/evidence/$f.txt"
+            grep -Fx '# pass 21' "$d/evidence/$f.txt"
+            grep -Fx '# fail 0' "$d/evidence/$f.txt"
+            grep -Fx '# skipped 0' "$d/evidence/$f.txt"
+          done
+          cmp package.json "$d/evidence/ledger-package.json"
+          cmp package-lock.json "$d/evidence/ledger-lock.json"
+          test -z "$(find . -maxdepth 1 -name '.test-dist-*' -print)"
+      - name: Workspace locked ledger and SDK controls
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/ledger-native-pruning"
+          cd "$d/work"
+          npm ci --no-audit --no-fund
+          npm run prisma:generate -w provability-fabric-ledger
+          npm run typecheck:server -w provability-fabric-ledger
+          npm run build -w provability-fabric-ledger
+          npm run build -w @provability-fabric/core-sdk-typescript
+          npm test -w provability-fabric-ledger -- --runInBand | tee "$d/evidence/workspace-ledger-serial.txt"
+          (cd runtime/ledger && npm run test) | tee "$d/evidence/workspace-ledger-default.txt"
+          npm test -w @provability-fabric/core-sdk-typescript -- --runInBand | tee "$d/evidence/workspace-sdk-serial.txt"
+          (cd core/sdk/typescript && npm run test) | tee "$d/evidence/workspace-sdk-default.txt"
+          for f in workspace-ledger-serial workspace-ledger-default; do
+            grep -Fx '# tests 21' "$d/evidence/$f.txt"
+            grep -Fx '# pass 21' "$d/evidence/$f.txt"
+            grep -Fx '# skipped 0' "$d/evidence/$f.txt"
+          done
+          for f in workspace-sdk-serial workspace-sdk-default; do
+            grep -Fx '# tests 14' "$d/evidence/$f.txt"
+            grep -Fx '# pass 14' "$d/evidence/$f.txt"
+            grep -Fx '# skipped 0' "$d/evidence/$f.txt"
+          done
+          cmp package-lock.json "$d/evidence/workspace-lock.json"
+          cmp runtime/ledger/package.json "$d/evidence/ledger-package.json"
+          cmp runtime/ledger/package-lock.json "$d/evidence/ledger-lock.json"
+          cmp core/sdk/typescript/package.json "$d/evidence/sdk-package.json"
+          cmp core/sdk/typescript/package-lock.json "$d/evidence/sdk-lock.json"
+          git -C "$GITHUB_WORKSPACE" diff --exit-code
+      - name: Require all four audit scopes to be clean
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/ledger-native-pruning/evidence"
+          (cd "$d" && sha256sum -c SHA256SUMS)
+          python3 - "$d" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for location in ("ledger", "workspace"):
+              for scope in ("all", "production"):
+                  name = f"{location}-{scope}"
+                  report = json.loads((root / f"{name}.json").read_text())
+                  counts = report["metadata"]["vulnerabilities"]
+                  assert "error" not in report and report["vulnerabilities"] == {}, name
+                  assert (root / f"{name}.exit").read_text().strip() == "0", name
+                  assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                             ("info", "low", "moderate", "high", "critical", "total")), (name, counts)
+          PY
+      - name: Retain exact native resolutions and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ledger-native-pruning-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ledger-native-pruning/evidence/
+          if-no-files-found: error
