@@ -273,7 +273,7 @@ test:
 	python3 -m unittest discover -s tests -p 'test_trust_fire_orchestrator_report.py' -v
 	$(MAKE) test-pcs
 	cargo test --locked --workspace --exclude provability-fabric-core-sdk-rust --exclude sidecar-watcher --exclude labeler --exclude tool-broker
-	cd demos/verifiable-mcp-fraud && npm test -- --runInBand
+	cd demos/verifiable-mcp-fraud && npm test
 
 test-legacy-simulation:
 	@$(ECHOOK) "Legacy synthetic exercises only; no deployed integration, privacy, or sandbox claim."

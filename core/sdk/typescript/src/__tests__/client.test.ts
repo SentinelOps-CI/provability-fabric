@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
 import http from 'http';
 import { AddressInfo } from 'net';
 import { ProvabilityFabricClient } from '../client.js';
@@ -70,20 +72,20 @@ describe('ProvabilityFabricClient HTTP lifecycle', () => {
           retries: 0,
           timeout: 2000,
         });
-        expect(client.isConnected()).toBe(false);
+        assert.strictEqual(client.isConnected(), false);
 
         await client.connect();
-        expect(client.isConnected()).toBe(true);
-        expect(hits.get('GET /health')).toBe(1);
+        assert.strictEqual(client.isConnected(), true);
+        assert.strictEqual(hits.get('GET /health'), 1);
 
         const status = await client.getStatus();
-        expect(status.status).toBe('running');
-        expect(status.service).toContain('Ledger');
+        assert.strictEqual(status.status, 'running');
+        assert.ok(typeof status.service === 'string' && status.service.includes('Ledger'));
 
         await client.disconnect();
-        expect(client.isConnected()).toBe(false);
+        assert.strictEqual(client.isConnected(), false);
 
-        await expect(client.getStatus()).rejects.toMatchObject({
+        await assert.rejects(client.getStatus(), {
           code: 'NOT_CONNECTED',
         });
       }
@@ -102,8 +104,8 @@ describe('ProvabilityFabricClient HTTP lifecycle', () => {
           retries: 0,
           timeout: 2000,
         });
-        await expect(client.connect()).rejects.toBeInstanceOf(ProvabilityFabricError);
-        expect(client.isConnected()).toBe(false);
+        await assert.rejects(client.connect(), ProvabilityFabricError);
+        assert.strictEqual(client.isConnected(), false);
       }
     );
   });
@@ -135,8 +137,8 @@ describe('ProvabilityFabricClient HTTP lifecycle', () => {
         });
         await client.connect();
         const status = await client.getStatus();
-        expect(status.status).toBe('running');
-        expect(hits.get('GET /api/status')).toBe(3);
+        assert.strictEqual(status.status, 'running');
+        assert.strictEqual(hits.get('GET /api/status'), 3);
       }
     );
   });
@@ -163,10 +165,10 @@ describe('ProvabilityFabricClient HTTP lifecycle', () => {
           timeout: 2000,
         });
         await client.connect();
-        await expect(client.request('POST', '/usage', { n: 1 })).rejects.toMatchObject({
+        await assert.rejects(client.request('POST', '/usage', { n: 1 }), {
           statusCode: 503,
         });
-        expect(posts).toBe(1);
+        assert.strictEqual(posts, 1);
       }
     );
   });
@@ -188,9 +190,9 @@ describe('ProvabilityFabricClient HTTP lifecycle', () => {
           timeout: 2000,
         });
         const client = sdk.getClient();
-        expect(client).toBeInstanceOf(ProvabilityFabricClient);
+        assert.ok(client instanceof ProvabilityFabricClient);
         await sdk.connect();
-        expect(client.isConnected()).toBe(true);
+        assert.strictEqual(client.isConnected(), true);
         await sdk.disconnect();
       }
     );
@@ -211,22 +213,23 @@ describe('retryMiddleware (idempotent outbound)', () => {
       }
       return 'ok';
     });
-    expect(getResult).toBe('ok');
-    expect(gets).toBe(3);
+    assert.strictEqual(getResult, 'ok');
+    assert.strictEqual(gets, 3);
 
-    await expect(
+    await assert.rejects(
       retry('POST', async () => {
         posts += 1;
         throw new ProvabilityFabricError('fail', 'HTTP_ERROR', 503);
-      })
-    ).rejects.toMatchObject({ statusCode: 503 });
-    expect(posts).toBe(1);
+      }),
+      { statusCode: 503 }
+    );
+    assert.strictEqual(posts, 1);
   });
 
   it('createIdempotentRetry matches retryMiddleware', async () => {
     const a = createIdempotentRetry({ maxRetries: 0, baseDelay: 1, maxDelay: 1 });
     const b = retryMiddleware({ maxRetries: 0, baseDelay: 1, maxDelay: 1 });
-    await expect(a('GET', async () => 1)).resolves.toBe(1);
-    await expect(b('HEAD', async () => 2)).resolves.toBe(2);
+    assert.strictEqual(await a('GET', async () => 1), 1);
+    assert.strictEqual(await b('HEAD', async () => 2), 2);
   });
 });
