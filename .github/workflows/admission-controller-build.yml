@@ -39,6 +39,9 @@ jobs:
           go version
           go mod download
           go mod verify
+          selected="$(go list -mod=readonly -m -f '{{.Path}} {{.Version}}{{if .Replace}} replaced{{end}}' k8s.io/api k8s.io/apimachinery)"
+          printf '%s\n' "$selected"
+          test "$selected" = "$(printf '%s\n' 'k8s.io/api v0.37.3' 'k8s.io/apimachinery v0.37.3')"
           go vet -mod=readonly ./...
           go test -mod=readonly -race -count=1 -v ./... | tee "$RUNNER_TEMP/admission-tests.txt"
           grep -F -- '--- PASS: TestAdmissionReviewMalformedEnvelope' "$RUNNER_TEMP/admission-tests.txt"
