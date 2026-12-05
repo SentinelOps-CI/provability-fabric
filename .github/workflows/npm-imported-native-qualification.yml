@@ -102,7 +102,7 @@ jobs:
           }
           for name, owner in owners.items():
               graph = json.loads(Path(name).read_text())["packages"]
-              nodes = [k for k in graph if k.endswith("/ws")]
+              nodes = [k for k in graph if k.split("/")[-2:] == ["node_modules", "ws"]]
               assert len(nodes) == 1, (name, nodes)
               assert graph[owner]["dependencies"]["ws"] == "8.23.0"
               for key in nodes:
