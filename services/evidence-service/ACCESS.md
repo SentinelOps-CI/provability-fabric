@@ -50,6 +50,12 @@ pooled-connection reuse. Runtime startup now validates schema and privileges wit
 Run the binary with `--migrate` and `EVIDENCE_MIGRATION_DATABASE_URL` using a
 separate administrative identity. Grant the runtime role only schema USAGE
 and certificate SELECT/INSERT, with no ownership or RLS bypass privileges.
+Startup additionally requires the login identity to equal the effective identity,
+rejects role memberships and administrative role attributes, and rejects UPDATE
+or REFERENCES grants at either table or column level. These checks assume a
+trusted database administrator and do not establish continuous privilege monitoring.
+The disposable PostgreSQL campaign checks startup refusal and recovery after
+removing each of six privilege-drift fixtures.
 Startup rejects additional or altered RLS policies. The policy expression
 comparison is deliberately tied to the supported PostgreSQL schema and
 must be qualified against each supported PostgreSQL version.

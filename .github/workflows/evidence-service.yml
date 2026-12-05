@@ -68,7 +68,10 @@ jobs:
           test -f ../../tests/fixtures/crypto/ed25519_public.pem
           test -f ../../tests/fixtures/crypto/dsse_sample_envelope.json
           go mod verify
-          go test -race -count=1 -v ./...
+          go test -race -count=1 -v ./... | tee "$RUNNER_TEMP/evidence-tests.txt"
+          for control in column_update column_references role_membership create_database create_role replication; do
+            grep -F -- "--- PASS: TestEvidencePostgresHTTPAccessBindsTenantAndPermission/reject_$control " "$RUNNER_TEMP/evidence-tests.txt"
+          done
           go vet ./...
           go build -trimpath -o "$RUNNER_TEMP/evidence-service-ci" .
 

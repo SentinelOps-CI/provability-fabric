@@ -127,6 +127,55 @@ func TestEvidencePostgresHTTPAccessBindsTenantAndPermission(t *testing.T) {
 	}
 	testEvidenceHTTPAccess(t, db, admin)
 
+	// Reject privilege drift that is not represented by table-level grants.
+	// Every mutation is confined to disposable roles in the configured fixture.
+	memberRole := role + "_member"
+	if _, err := admin.Exec("CREATE ROLE " + memberRole + " NOLOGIN"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec("DROP ROLE " + memberRole); err != nil {
+			t.Errorf("remove membership fixture: %v", err)
+		}
+	})
+	controls := []struct {
+		name, change, restore string
+	}{
+		{"column_update", "GRANT UPDATE (tenant_id) ON certificates TO " + role, "REVOKE UPDATE (tenant_id) ON certificates FROM " + role},
+		{"column_references", "GRANT REFERENCES (tenant_id) ON certificates TO " + role, "REVOKE REFERENCES (tenant_id) ON certificates FROM " + role},
+		{"role_membership", "GRANT " + memberRole + " TO " + role, "REVOKE " + memberRole + " FROM " + role},
+		{"create_database", "ALTER ROLE " + role + " CREATEDB", "ALTER ROLE " + role + " NOCREATEDB"},
+		{"create_role", "ALTER ROLE " + role + " CREATEROLE", "ALTER ROLE " + role + " NOCREATEROLE"},
+		{"replication", "ALTER ROLE " + role + " REPLICATION", "ALTER ROLE " + role + " NOREPLICATION"},
+	}
+	for _, control := range controls {
+		t.Run("reject_"+control.name, func(t *testing.T) {
+			if _, err := admin.Exec(control.change); err != nil {
+				t.Fatalf("install disposable privilege drift: %v", err)
+			}
+			t.Cleanup(func() {
+				if _, err := admin.Exec(control.restore); err != nil {
+					t.Errorf("restore disposable privilege: %v", err)
+				}
+			})
+			service, err := NewEvidenceService()
+			if service != nil && service.db != nil {
+				_ = service.db.Close()
+			}
+			if service != nil || err == nil || !strings.Contains(err.Error(), "runtime identity must have active RLS") {
+				t.Fatalf("unexpected startup result for privilege drift: %v", err)
+			}
+		})
+		// The same credentials must work again after the mutation is removed.
+		service, err := NewEvidenceService()
+		if err != nil || service == nil {
+			t.Fatalf("restricted startup did not recover after %s: %v", control.name, err)
+		}
+		if err := service.db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// The administrator is intentionally separate from the runtime identity.
 	t.Setenv("DATABASE_URL", os.Getenv("EVIDENCE_TEST_DATABASE_URL"))
 	if service, err := NewEvidenceService(); err == nil || service != nil {

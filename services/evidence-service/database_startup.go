@@ -36,15 +36,21 @@ func (s *EvidenceService) validateRuntimeDatabase() error {
 	defer cancel()
 	var safe bool
 	err := s.db.QueryRowContext(ctx, `
-		SELECT NOT r.rolsuper AND NOT r.rolbypassrls
+		SELECT current_user = session_user
+			AND r.rolcanlogin
+			AND NOT r.rolsuper AND NOT r.rolbypassrls
+			AND NOT r.rolcreatedb AND NOT r.rolcreaterole AND NOT r.rolreplication
+			AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
 			AND NOT pg_has_role(current_user, c.relowner, 'MEMBER')
 			AND row_security_active(c.oid)
 			AND has_table_privilege(c.oid, 'SELECT')
 			AND has_table_privilege(c.oid, 'INSERT')
-			AND NOT has_table_privilege(c.oid, 'UPDATE')
+			AND NOT has_any_column_privilege(c.oid, 'UPDATE')
+			AND NOT has_any_column_privilege(c.oid, 'REFERENCES')
 			AND NOT has_table_privilege(c.oid, 'DELETE')
 			AND NOT has_table_privilege(c.oid, 'TRUNCATE')
 			AND NOT has_table_privilege(c.oid, 'TRIGGER')
+			AND has_schema_privilege(c.relnamespace, 'USAGE')
 			AND NOT has_schema_privilege(c.relnamespace, 'CREATE')
 		FROM pg_class c, pg_roles r
 		WHERE c.oid = to_regclass('certificates') AND r.rolname = current_user
@@ -53,7 +59,7 @@ func (s *EvidenceService) validateRuntimeDatabase() error {
 		return fmt.Errorf("inspect runtime database privileges: %w", err)
 	}
 	if !safe {
-		return fmt.Errorf("runtime identity must have active RLS and restricted read/insert privileges")
+		return fmt.Errorf("runtime identity must have active RLS, no role memberships or administrative attributes, and restricted read/insert privileges")
 	}
 
 	// Reject additional policies as they could broaden the authorized scope.
