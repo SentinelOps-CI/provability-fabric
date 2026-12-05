@@ -61,6 +61,7 @@ jobs:
           PY
       - name: Negative control for missing upload path
         id: missing_upload
+        # ci-honesty: justified https://github.com/SentinelOps-CI/provability-fabric/pull/547 — intentional missing upload; the next step requires outcome=failure
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -146,6 +147,7 @@ jobs:
     steps:
       - name: Attempt download of nonexistent artifact
         id: missing
+        # ci-honesty: justified https://github.com/SentinelOps-CI/provability-fabric/pull/547 — intentional missing download; the next step requires outcome=failure
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
