@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Artifact action native interoperability
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/artifact-action-qualification.yml'
+      - '.github/workflows/evidence.yaml'
+      - '.github/workflows/pf-ci.yaml'
+      - '.github/workflows/policy-gates.yaml'
+      - '.github/workflows/sbom-diff.yaml'
+permissions:
+  contents: read
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      legacy_id: ${{ steps.legacy.outputs.artifact-id }}
+      current_id: ${{ steps.current.outputs.artifact-id }}
+      legacy_digest: ${{ steps.legacy.outputs.artifact-digest }}
+      current_digest: ${{ steps.current.outputs.artifact-digest }}
+    steps:
+      - name: Create deterministic single-file fixture
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/compat"
+          printf '%s\n' '{"schema":"artifact-compat-v1","value":"immutable fixture"}' > "$RUNNER_TEMP/compat/payload.json"
+          sha256sum "$RUNNER_TEMP/compat/payload.json"
+      - name: Upload exact legacy ZIP format
+        id: legacy
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compat-legacy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compat/payload.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: Upload current default ZIP format
+        id: current
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: compat-current-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compat/payload.json
+          retention-days: 30
+          if-no-files-found: error
+      - name: Require distinct artifact identities and digests
+        env:
+          LEGACY_ID: ${{ steps.legacy.outputs.artifact-id }}
+          CURRENT_ID: ${{ steps.current.outputs.artifact-id }}
+          LEGACY_DIGEST: ${{ steps.legacy.outputs.artifact-digest }}
+          CURRENT_DIGEST: ${{ steps.current.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          for mode in ("LEGACY", "CURRENT"):
+              assert re.fullmatch(r"[1-9][0-9]*", os.environ[mode + "_ID"])
+              assert re.fullmatch(r"[0-9a-f]{64}", os.environ[mode + "_DIGEST"])
+              print(mode, os.environ[mode + "_ID"], os.environ[mode + "_DIGEST"])
+          assert os.environ["LEGACY_ID"] != os.environ["CURRENT_ID"]
+          PY
+      - name: Negative control for missing upload path
+        id: missing_upload
+        # ci-honesty: justified https://github.com/SentinelOps-CI/provability-fabric/pull/547 — intentional missing upload; the next step requires outcome=failure
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: compat-missing-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compat/absent.json
+          if-no-files-found: error
+      - name: Require missing artifact rejection
+        env:
+          OUTCOME: ${{ steps.missing_upload.outcome }}
+        run: test "$OUTCOME" = failure
+  consume:
+    needs: produce
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        producer: [legacy, current]
+        consumer: [legacy, current]
+    steps:
+      - name: Download to explicit relative path using v4
+        if: matrix.consumer == 'legacy'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-${{ matrix.producer }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifact/
+      - name: Download to explicit relative path using v8
+        if: matrix.consumer == 'current'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: compat-${{ matrix.producer }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifact/
+      - name: Check exact relative path and bytes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          expected = b'{"schema":"artifact-compat-v1","value":"immutable fixture"}\n'
+          root = Path("artifact")
+          assert {p.relative_to(root).as_posix() for p in root.rglob("*")} == {"payload.json"}
+          assert (root / "payload.json").read_bytes() == expected
+          assert not Path("payload.json").exists()
+          print("Relative path and bytes match")
+          PY
+      - name: Download to explicit dot using v4
+        if: matrix.consumer == 'legacy'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-${{ matrix.producer }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .
+      - name: Download to explicit dot using v8
+        if: matrix.consumer == 'current'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: compat-${{ matrix.producer }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .
+      - name: Check exact dot destination and clear only test fixture
+        run: |
+          set -euo pipefail
+          cmp artifact/payload.json payload.json
+          rm payload.json
+      - name: Download to default workspace using v4
+        if: matrix.consumer == 'legacy'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: compat-${{ matrix.producer }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Download to default workspace using v8
+        if: matrix.consumer == 'current'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: compat-${{ matrix.producer }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify default path, unchanged bytes and no additional nesting
+        run: |
+          set -euo pipefail
+          test -f "$GITHUB_WORKSPACE/payload.json"
+          cmp artifact/payload.json payload.json
+          sha256sum artifact/payload.json payload.json
+          test "$(find artifact -type f | wc -l)" = 1
+  negative-download:
+    needs: produce
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Attempt download of nonexistent artifact
+        id: missing
+        # ci-honesty: justified https://github.com/SentinelOps-CI/provability-fabric/pull/547 — intentional missing download; the next step requires outcome=failure
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: compat-never-uploaded-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Require missing artifact rejection
+        env:
+          OUTCOME: ${{ steps.missing.outcome }}
+        run: test "$OUTCOME" = failure
