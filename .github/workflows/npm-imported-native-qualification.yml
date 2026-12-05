@@ -76,7 +76,6 @@ jobs:
           sha256sum package-lock.json runtime/ledger/package{,-lock}.json core/sdk/typescript/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$e/SHA256SUMS"
           node --test tests/test_npm_lockfile_parity.mjs
           node scripts/check_npm_lockfile_parity.mjs
-          node scripts/verify_ledger_graphql_resolution.cjs
           python3 -m unittest discover -s tests -p test_test_entrypoints.py -v 2>&1 | tee "$e/entrypoints.txt"
           grep -Eq '^Ran 8 tests? in ' "$e/entrypoints.txt"
           grep -Fx OK "$e/entrypoints.txt"
@@ -208,6 +207,7 @@ jobs:
           set -euo pipefail
           e="$RUNNER_TEMP/npm-imported/evidence"
           npm ci --no-audit --no-fund
+          node scripts/verify_ledger_graphql_resolution.cjs | tee "$e/graphql-resolution.txt"
           node --test scripts/ledger_dependency_audit.test.mjs
           node scripts/ledger_dependency_audit.mjs "$e/ledger-audit"
           node scripts/ledger_dependency_audit.mjs "$e/ledger-audit" --gate
