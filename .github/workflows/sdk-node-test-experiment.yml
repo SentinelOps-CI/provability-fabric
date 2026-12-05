@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: Apache-2.0
+name: SDK dependency-free test runner experiment
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/sdk-node-test-experiment.yml'
+      - 'scripts/ci/sdk_node_test_experiment.py'
+      - 'core/sdk/typescript/**'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18.20.8', '22.23.5']
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+      npm_config_engine_strict: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Prepare isolated SDK migration and native lockfile
+        id: prepare
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          d="$RUNNER_TEMP/sdk-node-test"
+          mkdir -p "$d/work" "$d/evidence"
+          git rev-parse HEAD > "$d/evidence/source.txt"
+          node --version > "$d/evidence/node.txt"
+          npm --version > "$d/evidence/npm.txt"
+          git archive HEAD core/sdk/typescript | tar -x -C "$d/work"
+          cd "$d/work/core/sdk/typescript"
+          cp package.json "$d/evidence/before-package.json"
+          cp package-lock.json "$d/evidence/before-lock.json"
+          python3 "$GITHUB_WORKSPACE/scripts/ci/sdk_node_test_experiment.py" "$PWD" > "$d/evidence/test-inventory.json"
+          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+          cp package.json package-lock.json tsconfig.test-experiment.json "$d/evidence/"
+          cp -r src/__tests__ "$d/evidence/"
+          sha256sum package.json package-lock.json > "$d/evidence/SHA256SUMS"
+          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+          sha256sum -c "$d/evidence/SHA256SUMS"
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          before = json.loads((root / "before-package.json").read_text())
+          after = json.loads((root / "package.json").read_text())
+          for name in ("jest", "ts-jest", "@types/jest"):
+              del before["devDependencies"][name]
+          before["scripts"]["test"] = "tsc -p tsconfig.test-experiment.json && node --test .test-dist/__tests__/*.test.js"
+          del before["scripts"]["test:watch"]
+          assert before == after
+          old = json.loads((root / "before-lock.json").read_text())["packages"]
+          new = json.loads((root / "package-lock.json").read_text())["packages"]
+          assert not any(k.endswith(("/jest", "/ts-jest", "/@types/jest")) for k in new)
+          delta = {k: {"before": old.get(k), "after": new.get(k)}
+                   for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
+          (root / "graph-delta.json").write_text(json.dumps(delta, indent=2) + "\n")
+          PY
+      - name: Retain complete and production advisory evidence
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-node-test"
+          cd "$d/work/core/sdk/typescript"
+          code=0
+          npm audit --workspaces=false --json --audit-level=low > "$d/evidence/all.json" || code=$?
+          printf '%s\n' "$code" > "$d/evidence/all.exit"
+          code=0
+          npm audit --workspaces=false --omit=dev --json --audit-level=low > "$d/evidence/production.json" || code=$?
+          printf '%s\n' "$code" > "$d/evidence/production.exit"
+      - name: Compile and execute all original SDK tests using node:test
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-node-test"
+          cd "$d/work/core/sdk/typescript"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run build --workspaces=false
+          npm test --workspaces=false 2>&1 | tee "$d/evidence/test.txt"
+          for result in 'tests 14' 'pass 14' 'fail 0' 'skipped 0' 'todo 0'; do
+            grep -Fx "# $result" "$d/evidence/test.txt"
+          done
+          sha256sum -c "$d/evidence/SHA256SUMS"
+          git -C "$GITHUB_WORKSPACE" diff --exit-code
+      - name: Require unchanged strict zero-finding policy
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/sdk-node-test/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for scope in ("all", "production"):
+              report = json.loads((root / (scope + ".json")).read_text())
+              counts = report["metadata"]["vulnerabilities"]
+              print(scope, counts)
+              assert "error" not in report and not report["vulnerabilities"], scope
+              assert (root / (scope + ".exit")).read_text().strip() == "0", scope
+              assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                         ("info", "low", "moderate", "high", "critical", "total")), (scope, counts)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: sdk-node-test-experiment-${{ matrix.node }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-node-test/evidence/
+          if-no-files-found: error
