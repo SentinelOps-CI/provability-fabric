@@ -6,8 +6,17 @@ on:
     paths:
       - '.github/workflows/go-sdk-cli-native-resolution.yml'
       - 'core/sdk/go/**'
-      - 'core/cli/pf/go.mod'
-      - 'core/cli/pf/go.sum'
+      - 'core/cli/pf/**'
+      - 'adapters/pcs/**'
+      - 'core/evidence/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/go-sdk-cli-native-resolution.yml'
+      - 'core/sdk/go/**'
+      - 'core/cli/pf/**'
+      - 'adapters/pcs/**'
+      - 'core/evidence/**'
 permissions:
   contents: read
 jobs:
@@ -27,14 +36,15 @@ jobs:
     env:
       GOTOOLCHAIN: local
       GOFLAGS: ''
-      SOURCE: ${{ github.event.pull_request.head.sha }}
+      GOWORK: 'off'
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
       MODULE: ${{ matrix.module }}
       COMPONENT: ${{ matrix.component }}
       PACKAGES: ${{ matrix.packages }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
@@ -75,7 +85,7 @@ jobs:
           set -euo pipefail
           d="$RUNNER_TEMP/go-resolution"
           python3 - "$d" "$COMPONENT" <<'PY'
-          import json, sys
+          import json, re, sys
           from pathlib import Path
           root, component = Path(sys.argv[1]), sys.argv[2]
           data = (root / "modules.json").read_text()
@@ -83,15 +93,34 @@ jobs:
           rows = {}
           while data.strip():
               obj, end = decoder.raw_decode(data.lstrip())
-              rows[obj["Path"]] = obj.get("Version")
+              if obj["Path"] in rows:
+                  raise SystemExit("duplicate selected module: " + obj["Path"])
+              rows[obj["Path"]] = obj
               data = data.lstrip()[end:]
           expected = {"golang.org/x/net": "v0.55.0"}
           if component == "sdk":
               expected.update({"golang.org/x/crypto": "v0.52.0",
                                "google.golang.org/protobuf": "v1.33.0"})
           for name, version in expected.items():
-              assert rows.get(name) == version, (name, rows.get(name), version)
+              obj = rows.get(name, {})
+              if obj.get("Version") != version or obj.get("Replace"):
+                  raise SystemExit(f"unexpected selection: {name}: {obj}")
+          main = [obj for obj in rows.values() if obj.get("Main")]
+          if len(main) != 1 or main[0].get("GoVersion") != "1.25.0":
+              raise SystemExit(f"unexpected main module Go directive: {main}")
+          requirements = {}
+          for name, obj in sorted(rows.items()):
+              effective = obj.get("Replace") or obj
+              version = effective.get("GoVersion")
+              requirements[name] = {"go_version": version, "replaced": bool(obj.get("Replace"))}
+              if version is not None:
+                  match = re.fullmatch(r"(\d+)\.(\d+)(?:\.(\d+))?", version)
+                  if not match or tuple(int(part or 0) for part in match.groups()) > (1, 25, 0):
+                      raise SystemExit(f"unsupported declared Go version: {name}: {version}")
+          (root / "go-requirements.json").write_text(json.dumps(requirements, indent=2, sort_keys=True) + "\n")
           print("PASS: exact requested module versions selected", expected)
+          print("Requested module Go directives:", {name: requirements[name] for name in expected})
+          print("Modules with no reported Go directive:", sum(row["go_version"] is None for row in requirements.values()))
           PY
           go test -mod=readonly -race -count=1 -json ./... > "$d/tests.json"
           python3 - "$d/tests.json" <<'PY'
@@ -107,6 +136,38 @@ jobs:
           go build -mod=readonly ./...
           cmp go.mod "$d/go.mod"
           cmp go.sum "$d/go.sum"
+      - name: Exercise public SDK API from a separate consumer module
+        if: matrix.component == 'sdk'
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/go-resolution"
+          fixture="$(mktemp -d "$RUNNER_TEMP/sdk-consumer.XXXXXX")"
+          cp core/sdk/go/testdata/consumer/consumer_test.go "$fixture/"
+          cd "$fixture"
+          go mod init example.invalid/pf-sdk-consumer
+          go mod edit -go=1.25.0 -require=github.com/provability-fabric/core/sdk/go@v0.0.0 "-replace=github.com/provability-fabric/core/sdk/go=$GITHUB_WORKSPACE/core/sdk/go"
+          go mod tidy
+          go mod verify
+          cp go.mod "$d/consumer.go.mod"
+          cp go.sum "$d/consumer.go.sum"
+          go list -mod=readonly -m -json all > "$d/consumer-modules.json"
+          selected="$(go list -mod=readonly -m -f '{{.Path}} {{.Version}}{{if .Replace}} replaced{{end}}' golang.org/x/crypto golang.org/x/net google.golang.org/protobuf)"
+          printf '%s\n' "$selected"
+          test "$selected" = "$(printf '%s\n' 'golang.org/x/crypto v0.52.0' 'golang.org/x/net v0.55.0' 'google.golang.org/protobuf v1.33.0')"
+          go test -mod=readonly -race -count=1 -json ./... > "$d/consumer-tests.json"
+          python3 - "$d/consumer-tests.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+          expected = {"TestExternalConsumer/" + name for name in ("allow", "deny", "malformed", "handler_error")}
+          passed = {event.get("Test") for event in events if event.get("Action") == "pass"}
+          if not expected <= passed or any(event.get("Action") == "fail" for event in events):
+              raise SystemExit("incomplete or failed consumer controls")
+          print("PASS: all four external consumer controls")
+          PY
+          go vet -mod=readonly ./...
+          cmp go.mod "$d/consumer.go.mod"
+          cmp go.sum "$d/consumer.go.sum"
       - name: Verify scope and preserve exact resolution
         if: always()
         run: |
