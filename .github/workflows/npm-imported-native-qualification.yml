@@ -1,0 +1,377 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Imported native npm tree qualification
+on:
+  pull_request:
+    branches: [security/consolidated-authority-integration-20261202]
+    paths:
+      - '.github/workflows/npm-imported-native-qualification.yml'
+      - 'package*.json'
+      - 'core/sdk/typescript/**'
+      - 'runtime/ledger/**'
+      - 'demos/verifiable-mcp-fraud/**'
+      - 'Makefile'
+      - 'tests/test_test_entrypoints.py'
+      - 'scripts/ci/qualify_sdk_native_watch.py'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      npm_config_engine_strict: 'true'
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+      HISTORICAL: cad637a4503745762e6b4c03bd7277c8d3b3799d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Bind imported tree to independently recovered artifact
+        id: identity
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/npm-imported/evidence"
+          mkdir -p "$e"
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          git merge-base --is-ancestor "$HISTORICAL" HEAD
+          git rev-parse HEAD > "$e/source.txt"
+          node --version > "$e/node.txt"
+          npm --version > "$e/npm.txt"
+          cat > "$e/expected-blobs.txt" <<'EOF'
+          2b1df1caf964dd923d20fc70367043302ba5a893 Makefile
+          ba2e3dfcf33d8e8a470548579556f5cf37f11833 tests/test_test_entrypoints.py
+          13efca379d85f928e8660beffb245bb78ae55308 package-lock.json
+          1b93675221813ce9c513aa5b3daedd787b2b253e runtime/ledger/package.json
+          40a085dbffc0bdb126898da53a38b5a9f2a118cf runtime/ledger/package-lock.json
+          9687caf301a48695f90a82c10452cfe53b1707d4 runtime/ledger/scripts/native-test.mjs
+          1a619f6f848ecbb4d9c128eadfa22e4c14b7979a runtime/ledger/tsconfig.native-test.json
+          6b24fd13fb03342b514a22b14011ab00c9532396 core/sdk/typescript/package.json
+          5802cc9a6f40826f8751c9668e390e4aea778c96 core/sdk/typescript/package-lock.json
+          9a839243d49b2c8409ce71e7139ab799f0c6ffe7 core/sdk/typescript/scripts/native-test.mjs
+          914fc2c2e0c8514a859648f344793b67290ebe07 core/sdk/typescript/tsconfig.test-experiment.json
+          1b86525e5f94e82a7fffb979c209d614e11325a9 demos/verifiable-mcp-fraud/package.json
+          363fc6dcc8b045a16ecd3a351e1efc696f6bbbfa demos/verifiable-mcp-fraud/package-lock.json
+          016c9142915ce0f22445e19bd0f5ea76599f083d runtime/ledger/src/__tests__/mcp-websocket.test.cjs
+          62e5853013f9fb042082c4762bc11b067fa470a4 runtime/ledger/src/__tests__/smoke.test.cjs
+          60570c63e5782226dc29356f9c3e8ab01e9a4f26 runtime/ledger/src/__tests__/wave4.test.cjs
+          ad6f05e07080fb316f9467e3219381ce7bae57a5 runtime/ledger/src/mcp/mcp-rate-limit.test.ts
+          06ffc7daa0dc653a6ec7b9f158127e0f83b98966 runtime/ledger/src/mcp/mcp-service.test.cjs
+          d559e8568c9797b69f03eaa9bcc0d97ae81db62e core/sdk/typescript/src/__tests__/client.test.ts
+          eb7c627ab066ccf7ba3b495ae10eae8897e795dc core/sdk/typescript/src/__tests__/smoke.test.ts
+          699c1022719f0a7f4cf5787b7dae2360d68f2f19 core/sdk/typescript/src/__tests__/verifyTrace.test.ts
+          EOF
+          while read -r hash file; do
+            test "$(git rev-parse "HEAD:$file")" = "$hash"
+            test "$(git hash-object "$file")" = "$hash"
+            printf '%s %s\n' "$hash" "$file"
+          done < "$e/expected-blobs.txt" | tee "$e/verified-blobs.txt"
+          test "$(wc -l < "$e/verified-blobs.txt")" = 21
+          test ! -e core/sdk/typescript/jest.config.js
+          test ! -e runtime/ledger/jest.config.cjs
+          sha256sum package-lock.json runtime/ledger/package{,-lock}.json core/sdk/typescript/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$e/SHA256SUMS"
+          node --test tests/test_npm_lockfile_parity.mjs
+          node scripts/check_npm_lockfile_parity.mjs
+          node scripts/verify_ledger_graphql_resolution.cjs
+          python3 -m unittest discover -s tests -p test_test_entrypoints.py -v 2>&1 | tee "$e/entrypoints.txt"
+          grep -Eq '^Ran 8 tests? in ' "$e/entrypoints.txt"
+          grep -Fx OK "$e/entrypoints.txt"
+      - name: Reverify historical ws and cross-spawn evidence on historical tree
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          e="$d/evidence"
+          npm view ws@8.23.0 dist --json > "$e/ws-registry.json"
+          npm view cross-spawn@7.1.2 dist --json > "$e/cross-spawn-registry.json"
+          git worktree add --detach "$d/historical" "$HISTORICAL"
+          trap 'git worktree remove --force "$d/historical"' EXIT
+          (cd "$d/historical" && python3 scripts/ci/verify_ws_resolution.py "$e/ws-registry.json" "$e/cross-spawn-registry.json") | tee "$e/historical-ws.txt"
+          # The historical equality gate is distinct from the current pruned graph.
+          python3 - "$e" <<'PY'
+          import json, sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          owners = {
+              "package-lock.json": "runtime/ledger",
+              "runtime/ledger/package-lock.json": "",
+              "demos/verifiable-mcp-fraud/package-lock.json": "",
+          }
+          for name, owner in owners.items():
+              graph = json.loads(Path(name).read_text())["packages"]
+              nodes = [k for k in graph if k.endswith("/ws")]
+              assert len(nodes) == 1, (name, nodes)
+              assert graph[owner]["dependencies"]["ws"] == "8.23.0"
+              for key in nodes:
+                  entry = graph[key]
+                  registry = json.loads((evidence / "ws-registry.json").read_text())
+                  assert entry["version"] == "8.23.0"
+                  assert entry["integrity"] == registry["integrity"] and entry["resolved"] == registry["tarball"]
+          for name in (*owners, "core/sdk/typescript/package-lock.json"):
+              graph = json.loads(Path(name).read_text())["packages"]
+              assert not any(k.endswith(("/jest", "/ts-jest", "/@types/jest", "/glob")) for k in graph), name
+              nodes = [v for k,v in graph.items() if k.endswith("/cross-spawn")]
+              assert nodes, name
+              registry = json.loads((evidence / "cross-spawn-registry.json").read_text())
+              for entry in nodes:
+                  assert entry["version"] == "7.1.2"
+                  assert entry["integrity"] == registry["integrity"] and entry["resolved"] == registry["tarball"]
+          print("Current ws and cross-spawn identities, and obsolete test dependency absence, verified")
+          PY
+      - name: Prepare isolated locked installation contexts
+        id: contexts
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          mkdir -p "$d/standalone" "$d/demo"
+          git archive HEAD core/sdk/typescript runtime/ledger | tar -x -C "$d/standalone"
+          git archive HEAD core/sdk/typescript demos/verifiable-mcp-fraud .dockerignore | tar -x -C "$d/demo"
+          for path in runtime/ledger core/sdk/typescript; do
+            (cd "$d/standalone/$path" && npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
+            cmp "$path/package-lock.json" "$d/standalone/$path/package-lock.json"
+          done
+          (cd "$d/demo/demos/verifiable-mcp-fraud" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
+          cmp demos/verifiable-mcp-fraud/package-lock.json "$d/demo/demos/verifiable-mcp-fraud/package-lock.json"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          sha256sum -c "$d/evidence/SHA256SUMS"
+      - name: Audit all four locked contexts
+        if: ${{ !cancelled() && steps.contexts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          e="$d/evidence"
+          for location in workspace ledger sdk demo; do
+            case "$location" in
+              workspace) dir="$GITHUB_WORKSPACE" ;;
+              ledger) dir="$d/standalone/runtime/ledger" ;;
+              sdk) dir="$d/standalone/core/sdk/typescript" ;;
+              demo) dir="$d/demo/demos/verifiable-mcp-fraud" ;;
+            esac
+            for scope in all production; do
+              args=()
+              if [[ "$scope" == production ]]; then args+=(--omit=dev); fi
+              code=0
+              (cd "$dir" && npm audit --json --audit-level=low "${args[@]}") > "$e/$location-$scope.json" || code=$?
+              printf '%s\n' "$code" > "$e/$location-$scope.exit"
+            done
+          done
+          python3 - "$e" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for location in ("workspace", "ledger", "sdk", "demo"):
+              for scope in ("all", "production"):
+                  name = f"{location}-{scope}"
+                  report = json.loads((root / f"{name}.json").read_text())
+                  counts = report["metadata"]["vulnerabilities"]
+                  assert "error" not in report and report["vulnerabilities"] == {}, name
+                  assert (root / f"{name}.exit").read_text().strip() == "0", name
+                  assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                             ("info", "low", "moderate", "high", "critical", "total")), (name, counts)
+                  print(name, counts)
+          PY
+      - name: Execute locked standalone ledger and SDK including actual watch
+        if: ${{ !cancelled() && steps.contexts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          e="$d/evidence"
+          cd "$d/standalone/runtime/ledger"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run prisma:generate
+          npm run typecheck:server
+          npm run build
+          npm test | tee "$e/ledger-default.txt"
+          npm test -- --runInBand | tee "$e/ledger-serial.txt"
+          cd "$d/standalone/core/sdk/typescript"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run build
+          npm test | tee "$e/sdk-default.txt"
+          npm test -- --runInBand | tee "$e/sdk-serial.txt"
+          python3 "$GITHUB_WORKSPACE/scripts/ci/qualify_sdk_native_watch.py" "$PWD" "$e"
+          for scope in ledger sdk; do
+            if [[ "$scope" == ledger ]]; then n=21; else n=14; fi
+            for mode in default serial; do
+              grep -Fx "# tests $n" "$e/$scope-$mode.txt"
+              grep -Fx "# pass $n" "$e/$scope-$mode.txt"
+              grep -Fx '# skipped 0' "$e/$scope-$mode.txt"
+            done
+          done
+      - name: Execute actual workspace installation and ledger middleware controls
+        if: ${{ !cancelled() && steps.contexts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/npm-imported/evidence"
+          npm ci --no-audit --no-fund
+          node --test scripts/ledger_dependency_audit.test.mjs
+          node scripts/ledger_dependency_audit.mjs "$e/ledger-audit"
+          node scripts/ledger_dependency_audit.mjs "$e/ledger-audit" --gate
+          npm run prisma:generate -w provability-fabric-ledger
+          npm run typecheck:server -w provability-fabric-ledger
+          npm run build -w provability-fabric-ledger
+          npm run build -w @provability-fabric/core-sdk-typescript
+          npm test -w provability-fabric-ledger -- --runInBand | tee "$e/workspace-ledger.txt"
+          npm test -w @provability-fabric/core-sdk-typescript -- --runInBand | tee "$e/workspace-sdk.txt"
+          grep -Fx '# pass 21' "$e/workspace-ledger.txt"
+          grep -Fx '# pass 14' "$e/workspace-sdk.txt"
+          grep -Fx '# skipped 0' "$e/workspace-ledger.txt"
+          grep -Fx '# skipped 0' "$e/workspace-sdk.txt"
+          (cd runtime/ledger && node --input-type=module < ../../scripts/qualify_ledger_graphql_http.mjs) | tee "$e/ledger-http.txt"
+          docker build -t pf-imported-ledger:ci runtime/ledger
+          docker run --rm --entrypoint node pf-imported-ledger:ci -e 'if (require("ws/package.json").version !== "8.23.0") process.exit(1)'
+      - name: Execute actual demo npm test and build locked production image
+        if: ${{ !cancelled() && steps.contexts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          e="$d/evidence"
+          cd "$d/demo/core/sdk/typescript"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run build
+          cd "$d/demo/demos/verifiable-mcp-fraud"
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm test | tee "$e/demo-test.txt"
+          grep -Fx '# tests 1' "$e/demo-test.txt"
+          grep -Fx '# pass 1' "$e/demo-test.txt"
+          grep -Fx '# skipped 0' "$e/demo-test.txt"
+          cd "$d/demo"
+          docker build --pull -f demos/verifiable-mcp-fraud/Dockerfile -t pf-imported-demo:ci .
+          docker run -d --name pf-imported-demo --publish 127.0.0.1:13001:3001 \
+            --env MCP_ENABLE_STDIO=false pf-imported-demo:ci
+          docker exec pf-imported-demo sha256sum package-lock.json > "$e/demo-image-lock.txt"
+          docker exec -w /repo/core/sdk/typescript pf-imported-demo sha256sum package-lock.json > "$e/sdk-image-lock.txt"
+          test "$(cut -d' ' -f1 "$e/demo-image-lock.txt")" = "$(sha256sum demos/verifiable-mcp-fraud/package-lock.json | cut -d' ' -f1)"
+          test "$(cut -d' ' -f1 "$e/sdk-image-lock.txt")" = "$(sha256sum core/sdk/typescript/package-lock.json | cut -d' ' -f1)"
+      - name: Execute unchanged complete demo HTTP controls
+        if: ${{ !cancelled() && steps.contexts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import time
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+
+          base = "http://127.0.0.1:13001"
+
+          def call(path, *, method="GET", payload=None, expected=200):
+              data = json.dumps(payload).encode() if payload is not None else None
+              headers = {"Content-Type": "application/json"} if data is not None else {}
+              request = Request(base + path, method=method, data=data, headers=headers)
+              try:
+                  with urlopen(request, timeout=5) as response:
+                      status, body = response.status, response.read()
+              except HTTPError as exc:
+                  status, body = exc.code, exc.read()
+              assert status == expected, (
+                  f"{method} {path}: HTTP {status}; expected {expected}: {body[:200]!r}"
+              )
+              return body
+
+          for _ in range(30):
+              try:
+                  assert call("/health") == b"ok"
+                  break
+              except (URLError, TimeoutError, ConnectionError):
+                  time.sleep(1)
+          else:
+              raise AssertionError("Fraud demo failed to become reachable")
+
+          assert json.loads(call("/ready"))["ready"] is True
+          tools = json.loads(call("/api/tools"))
+          assert isinstance(tools, list) and tools, tools
+          rejected = json.loads(call("/api/tx/absent?tenant_id=fixture", expected=404))
+          assert rejected["ok"] is False, rejected
+
+          transaction_id = "http-smoke-tenant-boundary"
+          valid = {
+              "transaction_id": transaction_id,
+              "amount": 25000,
+              "merchant": "Casino",
+              "user_id": "ci-user",
+              "tenant_id": "tenant-one",
+              "location": "Offshore",
+          }
+          invalid = json.loads(call(
+              "/api/ingest", method="POST", expected=400,
+              payload={**valid, "amount": "invalid"},
+          ))
+          assert invalid["ok"] is False and "amount" in invalid["error"], invalid
+
+          ingested = json.loads(call("/api/ingest", method="POST", payload=valid))
+          assert ingested["ok"] is True, ingested
+
+          collision = json.loads(call(
+              "/api/ingest", method="POST", expected=400,
+              payload={**valid, "amount": 1, "tenant_id": "tenant-two"},
+          ))
+          assert collision["ok"] is False, collision
+          assert "already exists" in collision["error"], collision
+
+          forbidden = json.loads(call(
+              f"/api/tx/{transaction_id}?tenant_id=tenant-two", expected=404,
+          ))
+          assert forbidden["ok"] is False, forbidden
+          assert "different tenant" in forbidden["error"], forbidden
+
+          owner = json.loads(call(
+              f"/api/tx/{transaction_id}?tenant_id=tenant-one",
+          ))
+          assert owner["ok"] is True, owner
+          row = json.loads(owner["result"]["content"][0]["text"])
+          assert row["tenant_id"] == "tenant-one" and row["amount"] == 25000, row
+
+          invalid_score = json.loads(call(
+              "/api/score", method="POST", expected=400,
+              payload={"transaction_id": transaction_id},
+          ))
+          assert invalid_score["ok"] is False, invalid_score
+          assert "tenant_id" in invalid_score["error"], invalid_score
+
+          score = json.loads(call(
+              "/api/score", method="POST",
+              payload={"transaction_id": transaction_id, "tenant_id": "tenant-one"},
+          ))
+          assert score["ok"] is True, score
+          score_value = json.loads(score["result"]["content"][0]["text"])["fraud_score"]
+          assert isinstance(score_value, (float, int)) and 0 <= score_value <= 1
+
+          print("Fraud demo image input validation, ID collision and supplied-tenant tests passed.")
+          print("Caller identity, platform authorization, independent fraud quality and receipt verification were not tested.")
+          PY
+
+      - name: Clean disposable demo container
+        if: always()
+        run: |
+          if docker container inspect pf-imported-demo >/dev/null 2>&1; then
+            docker logs pf-imported-demo > "$RUNNER_TEMP/npm-imported/evidence/demo-container.log" 2>&1
+            docker rm -f pf-imported-demo
+          fi
+      - name: Require exact final source and lock stability
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          sha256sum -c "$d/evidence/SHA256SUMS"
+          for path in runtime/ledger core/sdk/typescript; do
+            cmp "$path/package.json" "$d/standalone/$path/package.json"
+            cmp "$path/package-lock.json" "$d/standalone/$path/package-lock.json"
+          done
+          for path in demos/verifiable-mcp-fraud core/sdk/typescript; do
+            cmp "$path/package.json" "$d/demo/$path/package.json"
+            cmp "$path/package-lock.json" "$d/demo/$path/package-lock.json"
+          done
+          git diff --exit-code
+      - name: Retain imported source qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-imported-tree-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npm-imported/evidence/
+          if-no-files-found: error
