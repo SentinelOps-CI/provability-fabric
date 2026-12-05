@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Wasmtime native patched resolution experiment
+on:
+  pull_request:
+    branches: [security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - '.github/workflows/wasmtime-native-resolution.yml'
+      - 'runtime/wasm-sandbox/Cargo.toml'
+      - 'Cargo.lock'
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.99.1"
+      - name: Resolve only the two Wasmtime pins with native Cargo
+        id: resolve
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          d="$RUNNER_TEMP/wasmtime-resolution"
+          mkdir -p "$d"
+          git rev-parse HEAD > "$d/source.txt"
+          cargo +1.99.1 --version > "$d/cargo.txt"
+          rustc +1.99.1 --version > "$d/rustc.txt"
+          cp Cargo.lock "$d/before-lock"
+          cp runtime/wasm-sandbox/Cargo.toml "$d/before-manifest"
+          python3 - <<'PY'
+          from pathlib import Path
+          path=Path("runtime/wasm-sandbox/Cargo.toml")
+          source=path.read_text()
+          old='version = "=36.0.22"'
+          assert source.count(old)==2
+          path.write_text(source.replace(old,'version = "=36.0.24"'))
+          PY
+          cargo +1.99.1 update -p wasmtime@36.0.22 --precise 36.0.24 2>&1 | tee "$d/resolver.txt"
+          test "$(git diff --name-only | sort)" = "$(printf '%s\n' Cargo.lock runtime/wasm-sandbox/Cargo.toml)"
+          cp Cargo.lock "$d/Cargo.lock"
+          cp runtime/wasm-sandbox/Cargo.toml "$d/Cargo.toml"
+          git diff -- Cargo.lock runtime/wasm-sandbox/Cargo.toml > "$d/candidate.patch"
+          python3 - "$d" <<'PY'
+          import json, sys, tomllib
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          def packages(name):
+              return {(x["name"],x["version"],x.get("source","")): x
+                      for x in tomllib.loads((root/name).read_text())["package"]}
+          old,new=packages("before-lock"),packages("Cargo.lock")
+          selected=[k for k in new if k[0]=="wasmtime"]
+          assert len(selected)==1 and selected[0][1]=="36.0.24", selected
+          delta=[{"identity":k,"before":old.get(k),"after":new.get(k)}
+                 for k in sorted(old.keys()|new.keys()) if old.get(k)!=new.get(k)]
+          (root/"graph-delta.json").write_text(json.dumps(delta,indent=2)+"\n")
+          print("Native changed package entries:",len(delta))
+          PY
+          sha256sum Cargo.lock runtime/wasm-sandbox/Cargo.toml > "$d/SHA256SUMS"
+          cargo +1.99.1 tree --locked -p wasm-sandbox > "$d/tree.txt"
+          cargo +1.99.1 metadata --locked --no-deps > "$d/metadata.json"
+          sha256sum -c "$d/SHA256SUMS"
+      - name: Native locked sandbox tests and existing security regression
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/wasmtime-resolution"
+          cargo +1.99.1 test --locked -p wasm-sandbox 2>&1 | tee "$d/tests.txt"
+          cargo +1.99.1 build --locked -p wasm-sandbox
+          python3 tests/security/malicious_adapter_test.py --executable target/debug/wasm-sandbox | tee "$d/native-security.txt"
+          sha256sum -c "$d/SHA256SUMS"
+      - name: Actual locked production image and guest tests
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/wasmtime-resolution"
+          docker build --pull --file runtime/wasm-sandbox/Dockerfile --tag wasm-sandbox-patched:local .
+          docker image inspect --format '{{.Id}}' wasm-sandbox-patched:local > "$d/image-id.txt"
+          docker run --rm --entrypoint /bin/sh wasm-sandbox-patched:local -ec 'test -x /usr/local/bin/wasm-sandbox; test "$(id -u)" -ne 0; test "$(id -un)" = wasm'
+          docker run --rm wasm-sandbox-patched:local --help > "$d/help.txt"
+          grep -F -- '--module' "$d/help.txt"
+          if docker run --rm wasm-sandbox-patched:local > "$d/invalid.txt" 2>&1; then exit 1; fi
+          grep -F -- '--module' "$d/invalid.txt"
+          python3 tests/test_wasm_sandbox_cli.py --docker-image wasm-sandbox-patched:local | tee "$d/image-tests.txt"
+          sha256sum -c "$d/SHA256SUMS"
+      - name: Require unchanged workspace dependency policy
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+          arguments: --all-features
+          rust-version: stable
+      - name: Verify candidate bytes after qualification
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: sha256sum -c "$RUNNER_TEMP/wasmtime-resolution/SHA256SUMS"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: wasmtime-native-resolution-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wasmtime-resolution
+          if-no-files-found: error
