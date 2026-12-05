@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Path filter native qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/codeql.yaml'
+      - '.github/workflows/integration.yaml'
+      - '.github/workflows/paper-conformance.yaml'
+      - '.github/workflows/path-filter-qualification.yml'
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve actual PR paths through API
+        id: api
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          list-files: json
+          filters: |
+            workflows:
+              - '.github/workflows/**'
+            runtime:
+              - 'runtime/**'
+      - name: Resolve actual PR paths through Git fallback
+        id: git
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ''
+          list-files: json
+          filters: |
+            workflows:
+              - '.github/workflows/**'
+            runtime:
+              - 'runtime/**'
+      - name: Compare independent Git oracle and action results
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          API_WORKFLOWS: ${{ steps.api.outputs.workflows_files }}
+          API_RUNTIME: ${{ steps.api.outputs.runtime_files }}
+          GIT_WORKFLOWS: ${{ steps.git.outputs.workflows_files }}
+          GIT_RUNTIME: ${{ steps.git.outputs.runtime_files }}
+          API_MATCH_WORKFLOWS: ${{ steps.api.outputs.workflows }}
+          API_MATCH_RUNTIME: ${{ steps.api.outputs.runtime }}
+          GIT_MATCH_WORKFLOWS: ${{ steps.git.outputs.workflows }}
+          GIT_MATCH_RUNTIME: ${{ steps.git.outputs.runtime }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          python3 - <<'PY'
+          import json, os, subprocess
+          changed = subprocess.check_output(
+              ["git", "diff", "--no-renames", "--name-only", "-z",
+               os.environ["BASE"] + "..." + os.environ["HEAD_SHA"]]
+          ).decode().split("\0")
+          for name, prefix in (("WORKFLOWS", ".github/workflows/"), ("RUNTIME", "runtime/")):
+              expected = sorted(p for p in changed if p.startswith(prefix))
+              for mode in ("API", "GIT"):
+                  actual = sorted(json.loads(os.environ[mode + "_" + name]))
+                  assert actual == expected, (mode, name, actual, expected)
+                  assert os.environ[mode + "_MATCH_" + name] == str(bool(expected)).lower()
+              print(name, "match count:", len(expected))
+          assert any(p.startswith(".github/workflows/") for p in changed)
+          PY
