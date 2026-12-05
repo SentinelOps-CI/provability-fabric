@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Console native locked dependency qualification
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'console/**'
+      - '.github/workflows/console-native-resolution.yml'
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'console/**'
+      - '.github/workflows/console-native-resolution.yml'
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Verify committed native resolution and stability
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          d="$RUNNER_TEMP/console-resolution"
+          mkdir -p "$d/work" "$d/evidence"
+          git archive HEAD console | tar -x -C "$d/work"
+          cd "$d/work/console"
+          node --version | tee "$d/evidence/node.txt"
+          npm --version | tee "$d/evidence/npm.txt"
+          cp package.json "$d/evidence/package.json"
+          cp package-lock.json "$d/evidence/package-lock.json"
+          printf '%s  package-lock.json\n' '4916e68d4ac659b725704502f506d224449a893a8a7a5110078290b84da39b88' > "$d/evidence/SHA256SUMS"
+          (cd "$d/evidence" && sha256sum -c SHA256SUMS)
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          cmp package.json "$d/evidence/package.json"
+          cmp package-lock.json "$d/evidence/package-lock.json"
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          const { packages } = JSON.parse(readFileSync("package-lock.json", "utf8"));
+          for (const name of ["node-forge", "http-proxy-middleware", "react-scripts"]) {
+            assert(!Object.keys(packages).some(path => path === `node_modules/${name}` || path.endsWith(`/node_modules/${name}`)), `unexpected ${name}`);
+          }
+          for (const name of ["react-router", "react-router-dom"]) {
+            const entries = Object.entries(packages).filter(([path]) => path === `node_modules/${name}` || path.endsWith(`/node_modules/${name}`));
+            assert(entries.length > 0 && entries.every(([, pkg]) => pkg.version === "7.18.7"), `unexpected ${name} graph`);
+          }
+          console.log("PASS: removed CRA/proxy/forge graph; aligned React Router 7.18.7");
+          JS
+      - name: Native locked install and console compilation
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/console-resolution"
+          cd "$d/work/console"
+          npm ci --no-audit --no-fund
+          npm run build
+          test -s build/index.html
+          cmp package-lock.json "$d/evidence/package-lock.json"
+      - name: Build actual locked image and test static HTTP serving
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/console-resolution"
+          # Avoid including locally installed dependencies and build output.
+          rm -rf "$d/work/console/node_modules" "$d/work/console/build"
+          docker build --pull --target builder -t console-locked-builder:local "$d/work/console"
+          docker run --rm --entrypoint sha256sum console-locked-builder:local /app/package-lock.json > "$d/evidence/image-lock.txt"
+          test "$(cut -d' ' -f1 "$d/evidence/image-lock.txt")" = "$(cut -d' ' -f1 "$d/evidence/SHA256SUMS")"
+          docker build --pull -t console-locked:local "$d/work/console"
+          docker image inspect --format '{{.Id}}' console-locked:local > "$d/evidence/image-id.txt"
+          # nginx resolves the configured api-gateway upstream at startup.
+          # This static-only smoke provides a DNS alias, not an API service.
+          docker network create console-ci
+          docker run -d --name console-locked-ci --network console-ci --network-alias api-gateway \
+            -p 127.0.0.1:13000:3000 console-locked:local
+          python3 - <<'PY'
+          import re, time
+          from urllib.request import urlopen
+          from urllib.error import URLError
+          for _ in range(40):
+              try:
+                  with urlopen("http://127.0.0.1:13000/", timeout=2) as response:
+                      assert response.status == 200
+                      html = response.read()
+                      assert b"<html" in html.lower()
+                  break
+              except (URLError, TimeoutError):
+                  time.sleep(1)
+          else:
+              raise RuntimeError("console image static HTTP startup failed")
+          asset = re.search(rb'<script[^>]+src="(/assets/[^"]+\.js)"', html)
+          if asset is None:
+              raise RuntimeError("missing compiled JavaScript entrypoint")
+          with urlopen("http://127.0.0.1:13000" + asset.group(1).decode("ascii"), timeout=5) as response:
+              assert response.status == 200
+              assert "javascript" in response.headers.get_content_type()
+              assert len(response.read()) > 0
+          print("PASS: actual console image HTML and JavaScript assets; browser execution and API not qualified")
+          PY
+      - name: Audit complete and production dependency graphs
+        if: always()
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/console-resolution"
+          cd "$d/work/console"
+          cmp package-lock.json "$d/evidence/package-lock.json"
+          full=0
+          prod=0
+          npm audit --json --audit-level=low > "$d/evidence/audit-full.json" || full=$?
+          npm audit --omit=dev --json --audit-level=low > "$d/evidence/audit-production.json" || prod=$?
+          printf 'full=%s production=%s\n' "$full" "$prod" | tee "$d/evidence/audit-status.txt"
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          for name in ("audit-full.json", "audit-production.json"):
+              report = json.loads((Path(sys.argv[1]) / name).read_text())
+              assert "error" not in report and isinstance(report.get("vulnerabilities"), dict), name
+              print(name, report.get("metadata", {}).get("vulnerabilities"))
+              for pkg, issue in sorted(report["vulnerabilities"].items()):
+                  print(pkg, issue.get("severity"), issue.get("range"), issue.get("nodes"), issue.get("fixAvailable"))
+              assert isinstance(report.get("metadata", {}).get("vulnerabilities", {}).get("total"), int)
+          PY
+          test "$full" -eq 0 && test "$prod" -eq 0
+      - name: Clean disposable resources
+        if: always()
+        run: |
+          set -euo pipefail
+          if docker container inspect console-locked-ci >/dev/null 2>&1; then
+            docker logs console-locked-ci > "$RUNNER_TEMP/console-resolution/evidence/container.log" 2>&1
+            docker rm -f console-locked-ci
+          fi
+          if docker network inspect console-ci >/dev/null 2>&1; then
+            docker network rm console-ci
+          fi
+      - name: Retain candidate native resolution and evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-native-resolution-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/console-resolution/evidence/
+          if-no-files-found: error
