@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+name: SDK native advisory resolution experiment
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/sdk-native-advisory-resolution.yml'
+      - 'core/sdk/typescript/package*.json'
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [compatible-transitive, scoped-jest30]
+    env:
+      npm_config_engine_strict: 'true'
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+      CANDIDATE: ${{ matrix.candidate }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Resolve in isolated native npm context
+        id: resolve
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          d="$RUNNER_TEMP/sdk-experiment"
+          mkdir -p "$d/work" "$d/evidence"
+          git rev-parse HEAD > "$d/evidence/source.txt"
+          node --version > "$d/evidence/node.txt"
+          npm --version > "$d/evidence/npm.txt"
+          git archive HEAD core/sdk/typescript | tar -x -C "$d/work"
+          cd "$d/work/core/sdk/typescript"
+          cp package.json "$d/evidence/before-package.json"
+          cp package-lock.json "$d/evidence/before-lock.json"
+          npm view glob versions --json > "$d/evidence/glob-versions.json"
+          npm view minimatch versions --json > "$d/evidence/minimatch-versions.json"
+          npm view ts-jest@29.4.15 peerDependencies --json > "$d/evidence/ts-jest-peers.json"
+          case "$CANDIDATE" in
+            compatible-transitive)
+              npm update glob minimatch --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+              cmp package.json "$d/evidence/before-package.json"
+              ;;
+            scoped-jest30)
+              # Exact versions proposed in #232, without its unrelated major upgrades.
+              npm install --workspaces=false --save-dev --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund jest@30.5.2 @types/jest@30.0.0 ts-jest@29.4.15
+              ;;
+            *) exit 1 ;;
+          esac
+          cp package.json "$d/evidence/package.json"
+          cp package-lock.json "$d/evidence/package-lock.json"
+          python3 - "$d/evidence" "$CANDIDATE" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          def read(name):
+              return json.loads((root / name).read_text())
+          manifest = read("before-package.json")
+          if sys.argv[2] == "scoped-jest30":
+              manifest["devDependencies"].update({"jest": "30.5.2", "@types/jest": "30.0.0", "ts-jest": "29.4.15"})
+          assert manifest == read("package.json"), "unexpected direct manifest delta"
+          old, new = read("before-lock.json")["packages"], read("package-lock.json")["packages"]
+          delta = {k: {"before": old.get(k), "after": new.get(k)}
+                   for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
+          (root / "graph-delta.json").write_text(json.dumps(delta, indent=2) + "\n")
+          print("Changed package entries:", len(delta))
+          for k, v in new.items():
+              if k.endswith(("/glob", "/minimatch", "/jest", "/ts-jest", "/cross-spawn")):
+                  print(k, v.get("version"), v.get("dev", False))
+          PY
+          sha256sum package.json package-lock.json > "$d/evidence/SHA256SUMS"
+          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+          sha256sum -c "$d/evidence/SHA256SUMS"
+      - name: Capture both audit scopes before applying strict gate
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-experiment"
+          cd "$d/work/core/sdk/typescript"
+          for scope in all production; do
+            args=()
+            if [[ "$scope" == production ]]; then args+=(--omit=dev); fi
+            code=0
+            npm audit --workspaces=false --json --audit-level=low "${args[@]}" > "$d/evidence/$scope.json" || code=$?
+            printf '%s\n' "$code" > "$d/evidence/$scope.exit"
+          done
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for scope in ("all", "production"):
+              report = json.loads((root / (scope + ".json")).read_text())
+              assert "error" not in report and isinstance(report.get("vulnerabilities"), dict), scope
+              print(scope, report["metadata"]["vulnerabilities"])
+              for name, issue in sorted(report["vulnerabilities"].items()):
+                  print(name, issue.get("severity"), issue.get("nodes"), issue.get("fixAvailable"))
+                  for via in issue.get("via", []):
+                      if isinstance(via, dict):
+                          print(via.get("url"), via.get("range"), via.get("title"))
+          PY
+      - name: Exercise locked candidate independently of advisory verdict
+        if: ${{ !cancelled() && steps.resolve.outcome != 'failure' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-experiment"
+          cd "$d/work/core/sdk/typescript"
+          test -f "$d/evidence/SHA256SUMS"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run build --workspaces=false
+          npm test -- --runInBand 2>&1 | tee "$d/evidence/test.txt"
+          sha256sum -c "$d/evidence/SHA256SUMS"
+      - name: Require original zero-finding policy in both scopes
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/sdk-experiment/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for scope in ("all", "production"):
+              report = json.loads((root / (scope + ".json")).read_text())
+              counts = report["metadata"]["vulnerabilities"]
+              assert "error" not in report and not report["vulnerabilities"], scope
+              assert (root / (scope + ".exit")).read_text().strip() == "0", scope
+              assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                         ("info", "low", "moderate", "high", "critical", "total")), (scope, counts)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: sdk-native-resolution-${{ matrix.candidate }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-experiment/evidence
+          if-no-files-found: error
