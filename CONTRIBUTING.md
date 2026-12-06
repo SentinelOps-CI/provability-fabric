@@ -25,13 +25,15 @@ For the full pull request and review process, see [Governance - Pull Request Pro
 If you only need the CLI and spec/bundle workflow (no Rust, Node, or Docker):
 
 ```bash
-git clone --recurse-submodules https://github.com/SentinelOps-CI/provability-fabric.git
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-make dev-standards   # CERT-V1 + TRACE-REPLAY-KIT for evidence/replay tests
 # Requires Go 1.23+ (see core/cli/pf/go.mod)
 cd core/cli/pf && go build -o pf . && cd ../../..
-# Add the binary to your PATH; on Windows the output is pf.exe
+# Run from the repository root; on Windows the output is pf.exe
+./core/cli/pf/pf --help
 ```
+
+The minimal build above is intended for public contributors and does not initialize the external standards. CERT-V1 and TRACE-REPLAY-KIT workflows need authorized access; see [external dependencies](external/README.md). Run `make dev-standards` only for work requiring those standards, with appropriate access. The minimal build does not establish evidence/replay qualification.
 
 Optional: build the specdoc CLI if present:
 
@@ -121,7 +123,7 @@ Native Windows (PowerShell/cmd) is an **optional smoke subset only** — do not 
 
 1. Install WSL2 + Ubuntu; enable Docker Desktop WSL integration if you use Docker.
 2. Clone into `~/provability-fabric` (not under `/mnt/c/...`) for filesystem performance.
-3. Run `make dev-standards`, then `make evidence-verify` / `make test` from WSL.
+3. Run scoped tests from WSL. For standards-dependent work, obtain authorized access before running `make dev-standards` and `make evidence-verify`; see [external dependencies](external/README.md).
 
 Git Bash can cover light gates (`make evidence-verify` subset) but not Lean/Lake or full integration tests.
 
@@ -142,7 +144,7 @@ CI: optional path-filtered job `.github/workflows/test-windows.yml` runs that sa
 
 ### Minimal checks
 
-- **CLI version**: `./pf --version` (or `pf.exe --version` on Windows) from the repo root after building the CLI.
+- **CLI version**: `./core/cli/pf/pf --version` (or `core\cli\pf\pf.exe --version` on Windows) from the repo root after building the CLI.
 - **CLI unit tests**: From `core/cli/pf`, run `go test ./...`
 
 ### Standard (plus Rust)
@@ -195,7 +197,7 @@ CI workflows that call `make submodules` need a repository secret so GitHub Acti
 4. Verify locally (with the same token exported): `STANDARDS_GITHUB_TOKEN=<pat> make dev-standards`.
 5. Verify in CI: re-run **Standards Pin Drift Check** or **Evidence v0.1 smoke** via `workflow_dispatch`; the `make submodules` step should succeed in the log.
 
-Workflows using this secret are listed in [CI health matrix — Required secrets](docs/internal/ci-health-matrix.md#required-secrets-org-prerequisites). Forks without the secret can still run most gates; standards/replay jobs fail until the secret is configured or submodules are vendored locally.
+Workflows using this secret are listed in [CI health matrix — Required secrets](docs/internal/ci-health-matrix.md#required-secrets-org-prerequisites). Forks without authorized access cannot run standards-dependent gates. Use the scoped public checks above; do not substitute unverified or unauthorized copies of the standards.
 
 See [Evidence v0.2 delivery guide](docs/roadmap/evidence-v0.2-delivery.md) for the fresh-clone checklist and [Evidence program closure](docs/roadmap/evidence-program-closure.md) for live gated CI posture (historical v0.2 status is archived).
 
