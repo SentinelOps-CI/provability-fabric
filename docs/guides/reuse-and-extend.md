@@ -60,7 +60,7 @@ No config file is required for CLI-only usage. Optional: use `~/.config/provabil
 Run:
 
 ```bash
-./core/cli/pf/pf --version
+./core/cli/pf/pf --help
 ./core/cli/pf/pf init test-agent
 ./core/cli/pf/pf bundle pack bundles/test-agent -o /tmp/test-agent.tar.gz
 ```
