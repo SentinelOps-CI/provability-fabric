@@ -1,9 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // Regression gate for the explicitly out-of-range Apollo dependency override.
-// semver is provided by the installed locked ledger development graph.
+// Resolve semver from the installed, locked owner that actually declares it.
+// The old root-level copy was hoisted from Jest and is removed by pruning.
 const assert = require("node:assert/strict");
-const semver = require("semver");
-const path = require("node:path").posix;
+const { createRequire } = require("node:module");
+const fs = require("node:fs");
+const nativePath = require("node:path");
+const path = nativePath.posix;
+const root = nativePath.resolve(__dirname, "..");
+const workspace = JSON.parse(fs.readFileSync(nativePath.join(root, "package-lock.json"), "utf8"));
+const owner = "node_modules/@typescript-eslint/typescript-estree";
+const declared = workspace.packages[owner]?.dependencies?.semver;
+assert(typeof declared === "string", "locked semver owner missing");
+const requireFromOwner = createRequire(nativePath.join(root, owner, "package.json"));
+const installedManifest = requireFromOwner.resolve("semver/package.json");
+const location = nativePath.relative(root, nativePath.dirname(installedManifest)).split(nativePath.sep).join("/");
+assert(location === owner + "/node_modules/semver" || location === "node_modules/semver",
+       "semver resolved outside the expected workspace graph: " + location);
+const installed = JSON.parse(fs.readFileSync(installedManifest, "utf8"));
+assert.equal(installed.version, workspace.packages[location]?.version, "installed semver differs from lock");
+const semver = requireFromOwner("semver");
+assert(semver.satisfies(installed.version, declared), "installed semver violates owner range");
 for (const file of ["package-lock.json", "runtime/ledger/package-lock.json"]) {
   const lock = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
   const packages = lock.packages;

@@ -36,7 +36,8 @@ class TestEntrypointTests(unittest.TestCase):
         self.assertIn("test_trust_fire_orchestrator_report.py", output)
         self.assertIn("go test ./... -count=1", output)
         self.assertIn("cargo test --locked --workspace", output)
-        self.assertIn("npm test -- --runInBand", output)
+        self.assertIn("cd demos/verifiable-mcp-fraud && npm test", output.splitlines())
+        self.assertNotIn("npm test -- --runInBand", output)
         self.assertNotIn("python3 tests/trust_fire_orchestrator.py", output)
         self.assertNotIn("python3 tests/integration/test_platform_integration.py", output)
 

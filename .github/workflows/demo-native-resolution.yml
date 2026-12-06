@@ -2,7 +2,7 @@
 name: Demo native locked dependency qualification
 on:
   pull_request:
-    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    branches: [main, security/combined-rust-ledger-qualification-20261129, security/consolidated-authority-integration-20261202]
     paths:
       - 'demos/verifiable-mcp-fraud/**'
       - 'core/sdk/typescript/**'
@@ -15,14 +15,16 @@ jobs:
     timeout-minutes: 40
     env:
       SOURCE: ${{ github.event.pull_request.head.sha }}
+      HISTORICAL: cad637a4503745762e6b4c03bd7277c8d3b3799d
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.23.5'
       - name: Verify recovered native lock and resolution stability
         run: |
           set -euo pipefail
@@ -37,8 +39,12 @@ jobs:
           cp package-lock.json "$d/evidence/before-lock.json"
           cp package-lock.json "$d/evidence/package-lock.json"
           (cd "$d/evidence" && sha256sum package-lock.json | tee SHA256SUMS)
-          printf '%s  package-lock.json\n' '1114d1be256e026c86e91aa43941de1dffe3be817c2529e39eb764d543c93aaa' > "$d/evidence/expected.sha256"
-          (cd "$d/evidence" && sha256sum -c expected.sha256)
+          # Verify the historical imported lock independently of the current graph.
+          git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$HISTORICAL" "$SOURCE"
+          git -C "$GITHUB_WORKSPACE" show "$HISTORICAL:demos/verifiable-mcp-fraud/package-lock.json" > "$d/evidence/historical-lock.json"
+          printf '%s  historical-lock.json\n' '1114d1be256e026c86e91aa43941de1dffe3be817c2529e39eb764d543c93aaa' > "$d/evidence/historical.sha256"
+          (cd "$d/evidence" && sha256sum -c historical.sha256)
+          git -C "$GITHUB_WORKSPACE" show "$SOURCE:demos/verifiable-mcp-fraud/package-lock.json" | cmp - package-lock.json
           # Verify the checked-in resolution is stable under the same native tool.
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
           cmp package.json "$d/evidence/before-package.json"
@@ -72,6 +78,12 @@ jobs:
             // remain subject to the independent advisory audit below.
             const scoped = entries.filter(([, v]) => !['js-yaml', 'brace-expansion'].includes(name) ||
               parse(v.version)[0] >= target[0]);
+            // These former development-tool dependencies were removed by the
+            // native test migration. If present again, the original floors apply.
+            if (['browserslist', '@babel/core', 'handlebars'].includes(name) && entries.length === 0) {
+              console.log(name, 'absent from the current locked graph');
+              continue;
+            }
             assert.ok(scoped.length, 'requested line absent: ' + name);
             for (const [key, v] of scoped) {
               assert.ok(atLeast(parse(v.version), target), key + ' below ' + floor + ': ' + v.version);

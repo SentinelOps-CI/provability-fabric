@@ -2,7 +2,7 @@
 name: Native npm pruning integration experiment
 on:
   pull_request:
-    branches: [security/combined-rust-ledger-qualification-20261129]
+    branches: [security/combined-rust-ledger-qualification-20261129, security/consolidated-authority-integration-20261202]
     paths:
       - '.github/workflows/npm-native-pruning-experiment.yml'
       - 'scripts/ci/sdk_node_test_experiment.py'
@@ -22,6 +22,7 @@ jobs:
         scope: [workspace, demo]
     env:
       SOURCE: ${{ github.event.pull_request.head.sha }}
+      HISTORICAL: cad637a4503745762e6b4c03bd7277c8d3b3799d
       SCOPE: ${{ matrix.scope }}
       npm_config_engine_strict: 'true'
     steps:
@@ -33,39 +34,30 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.23.5'
-      - name: Reproduce exact qualified SDK pruning in isolated archive
+      - name: Prepare exact current tree and preserve historical baseline
         id: prepare
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"
+          git merge-base --is-ancestor "$HISTORICAL" HEAD
           d="$RUNNER_TEMP/npm-pruning"
           mkdir -p "$d/work" "$d/sdk" "$d/evidence"
           git rev-parse HEAD > "$d/evidence/source.txt"
+          printf '%s\n' "$HISTORICAL" > "$d/evidence/historical-source.txt"
           node --version > "$d/evidence/node.txt"
           npm --version > "$d/evidence/npm.txt"
           git archive HEAD package.json package-lock.json core/sdk/typescript runtime/ledger demos/verifiable-mcp-fraud scripts/check_npm_lockfile_parity.mjs .dockerignore | tar -x -C "$d/work"
           git archive HEAD core/sdk/typescript | tar -x -C "$d/sdk"
-          cd "$d/sdk/core/sdk/typescript"
-          cp package-lock.json "$d/evidence/sdk-original-lock.json"
-          test "$(git hash-object package.json)" = 1667396de2a8e496d1246bb1beae34a6e4af1bd2
-          test "$(git hash-object package-lock.json)" = fcbcd4d8200cff57b071dd5aa9b55a48094a727b
-          git -C "$GITHUB_WORKSPACE" show 3ac9f819573231c2dd00f68bfef77cf5e8ed2607:core/sdk/typescript/package-lock.json > package-lock.json
-          test "$(git hash-object package-lock.json)" = 671be601e7fba62a0d0b3f3a3fbb5dd8f9190bcd
-          python3 "$GITHUB_WORKSPACE/scripts/ci/sdk_node_test_experiment.py" "$PWD" > "$d/evidence/sdk-test-inventory.json"
-          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
-          test "$(git hash-object package-lock.json)" = 5802cc9a6f40826f8751c9668e390e4aea778c96
-          test "$(git hash-object package.json)" = af34000623b35eab1a39929cf425a3de17ca7ad8
-          test "$(git hash-object src/__tests__/client.test.ts)" = d559e8568c9797b69f03eaa9bcc0d97ae81db62e
-          test "$(git hash-object src/__tests__/smoke.test.ts)" = eb7c627ab066ccf7ba3b495ae10eae8897e795dc
-          test "$(git hash-object src/__tests__/verifyTrace.test.ts)" = 699c1022719f0a7f4cf5787b7dae2360d68f2f19
-          test "$(git hash-object tsconfig.test-experiment.json)" = 914fc2c2e0c8514a859648f344793b67290ebe07
-          cp package.json "$d/evidence/sdk-package.json"
-          cp package-lock.json "$d/evidence/sdk-lock.json"
-          mkdir -p "$d/evidence/sdk-tests"
-          cp src/__tests__/*.test.ts tsconfig.test-experiment.json "$d/evidence/sdk-tests/"
-          rm -rf "$d/work/core/sdk/typescript"
-          cp -a "$PWD" "$d/work/core/sdk/typescript"
-      - name: Resolve workspace or demo graph natively
+          # Original SDK pruning inputs remain independently reproducible.
+          test "$(git rev-parse "$HISTORICAL:core/sdk/typescript/package.json")" = 1667396de2a8e496d1246bb1beae34a6e4af1bd2
+          test "$(git rev-parse "$HISTORICAL:core/sdk/typescript/package-lock.json")" = fcbcd4d8200cff57b071dd5aa9b55a48094a727b
+          git show "$HISTORICAL:core/sdk/typescript/package-lock.json" > "$d/evidence/sdk-original-lock.json"
+          cp "$d/sdk/core/sdk/typescript/package.json" "$d/evidence/sdk-package.json"
+          cp "$d/sdk/core/sdk/typescript/package-lock.json" "$d/evidence/sdk-lock.json"
+          (cd "$d/sdk/core/sdk/typescript" && npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
+          cmp "$d/sdk/core/sdk/typescript/package-lock.json" "$d/evidence/sdk-lock.json"
+          cmp "$d/sdk/core/sdk/typescript/package.json" "$d/evidence/sdk-package.json"
+      - name: Verify current locked graph and historical delta
         id: resolve
         run: |
           set -euo pipefail
@@ -73,37 +65,23 @@ jobs:
           case "$SCOPE" in
             workspace)
               cd "$d/work/runtime/ledger"
-              cp package-lock.json "$d/evidence/ledger-before-lock.json"
-              npm update minimatch --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
               cp package-lock.json "$d/evidence/ledger-lock.json"
+              cp package.json "$d/evidence/ledger-package.json"
+              npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+              cmp package-lock.json "$d/evidence/ledger-lock.json"
+              cmp package.json "$d/evidence/ledger-package.json"
               cd "$d/work"
-              cp package-lock.json "$d/evidence/before-lock.json"
-              npm update minimatch --package-lock-only --ignore-scripts --no-audit --no-fund
               node scripts/check_npm_lockfile_parity.mjs
+              relative=package-lock.json
               ;;
             demo)
               cd "$d/work/demos/verifiable-mcp-fraud"
-              cp package.json "$d/evidence/before-package.json"
-              cp package-lock.json "$d/evidence/before-lock.json"
-              python3 - <<'PY'
-          import json
-          from pathlib import Path
-          root = Path(".")
-          tests = {str(p) for p in root.rglob("*") if p.is_file() and
-                   (".test." in p.name or ".spec." in p.name)}
-          assert tests == {"tests/mcp-stdio.test.mjs"}, tests
-          path = root / "package.json"
-          pkg = json.loads(path.read_text())
-          assert pkg["scripts"]["test"] == "jest"
-          for dep in ("jest", "ts-jest"):
-              del pkg["devDependencies"][dep]
-          pkg["scripts"]["test"] = "npm run build && node --test tests/mcp-stdio.test.mjs"
-          path.write_text(json.dumps(pkg, indent=2) + "\n")
-          PY
-              npm update minimatch --package-lock-only --ignore-scripts --no-audit --no-fund
+              relative=demos/verifiable-mcp-fraud/package-lock.json
               ;;
             *) exit 1 ;;
           esac
+          git -C "$GITHUB_WORKSPACE" show "$HISTORICAL:$relative" > "$d/evidence/before-lock.json"
+          git -C "$GITHUB_WORKSPACE" show "$HISTORICAL:${relative%package-lock.json}package.json" > "$d/evidence/before-package.json"
           cp package.json "$d/evidence/package.json"
           cp package-lock.json "$d/evidence/package-lock.json"
           python3 - "$d/evidence" "$SCOPE" <<'PY'
@@ -118,14 +96,19 @@ jobs:
                    for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
           (root / "graph-delta.json").write_text(json.dumps(delta, indent=2) + "\n")
           print("graph entries:", len(old), "->", len(new), "changed", len(delta))
+          for name in ("package-lock.json", "sdk-lock.json") + (("ledger-lock.json",) if sys.argv[2] == "workspace" else ()):
+              graph = load(name)["packages"]
+              assert not any(k.endswith(("/jest", "/ts-jest", "/@types/jest", "/glob")) for k in graph), name
           if sys.argv[2] == "demo":
               before, after = load("before-package.json"), load("package.json")
               for dep in ("jest", "ts-jest"):
                   del before["devDependencies"][dep]
               before["scripts"]["test"] = "npm run build && node --test tests/mcp-stdio.test.mjs"
               assert before == after
-              assert not any(k.endswith(("/jest", "/ts-jest", "/glob")) for k in new)
               assert new["../../core/sdk/typescript"]["devDependencies"] == load("sdk-package.json")["devDependencies"]
+              tests = {str(p) for p in Path(".").rglob("*") if p.is_file() and
+                       (".test." in p.name or ".spec." in p.name)}
+              assert tests == {"tests/mcp-stdio.test.mjs"}, tests
           PY
           sha256sum package.json package-lock.json > "$d/evidence/SHA256SUMS"
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
@@ -157,7 +140,7 @@ jobs:
                       if isinstance(via, dict):
                           print(via.get("url"), via.get("range"), via.get("title"))
           PY
-      - name: Execute SDK and unchanged ledger or demo controls
+      - name: Execute current SDK and ledger or demo controls
         if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
         run: |
           set -euo pipefail
@@ -169,10 +152,13 @@ jobs:
             npm test -w @provability-fabric/core-sdk-typescript | tee "$d/evidence/sdk-test.txt"
             grep -Fx '# tests 14' "$d/evidence/sdk-test.txt"
             grep -Fx '# pass 14' "$d/evidence/sdk-test.txt"
+            grep -Fx '# skipped 0' "$d/evidence/sdk-test.txt"
             npm run prisma:generate -w provability-fabric-ledger
             npm run typecheck:server -w provability-fabric-ledger
             npm test -w provability-fabric-ledger -- --runInBand 2>&1 | tee "$d/evidence/ledger-test.txt"
-            grep -E 'Tests: +21 passed, 21 total' "$d/evidence/ledger-test.txt"
+            grep -Fx '# tests 21' "$d/evidence/ledger-test.txt"
+            grep -Fx '# pass 21' "$d/evidence/ledger-test.txt"
+            grep -Fx '# skipped 0' "$d/evidence/ledger-test.txt"
           else
             (cd "$d/sdk/core/sdk/typescript" && npm ci --workspaces=false --no-audit --no-fund && npm run build)
             cp -a "$d/sdk/core/sdk/typescript/dist" core/sdk/typescript/
@@ -182,6 +168,7 @@ jobs:
             npm test 2>&1 | tee "$d/evidence/demo-test.txt"
             grep -Fx '# tests 1' "$d/evidence/demo-test.txt"
             grep -Fx '# pass 1' "$d/evidence/demo-test.txt"
+            grep -Fx '# skipped 0' "$d/evidence/demo-test.txt"
           fi
           sha256sum -c "$d/evidence/SHA256SUMS"
           git -C "$GITHUB_WORKSPACE" diff --exit-code

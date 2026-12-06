@@ -1,0 +1,263 @@
+# SPDX-License-Identifier: Apache-2.0
+name: SDK native test and watch qualification
+on:
+  pull_request:
+    branches: [security/consolidated-authority-integration-20261202]
+    paths:
+      - '.github/workflows/sdk-native-watch-qualification.yml'
+      - 'scripts/ci/sdk_native_test_runner.mjs'
+      - 'scripts/ci/qualify_sdk_native_watch.py'
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      npm_config_engine_strict: 'true'
+      HEAD_SOURCE: ${{ github.event.pull_request.head.sha }}
+      BASE_SOURCE: cad637a4503745762e6b4c03bd7277c8d3b3799d
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Prepare source-bound SDK and workspace archive
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SOURCE"
+          git merge-base --is-ancestor "$BASE_SOURCE" HEAD
+          d="$RUNNER_TEMP/sdk-native-watch"
+          mkdir -p "$d/work" "$d/standalone" "$d/evidence"
+          git rev-parse HEAD > "$d/evidence/source.txt"
+          printf '%s\n' "$BASE_SOURCE" > "$d/evidence/base.txt"
+          node --version > "$d/evidence/node.txt"
+          npm --version > "$d/evidence/npm.txt"
+          git archive "$BASE_SOURCE" package.json package-lock.json core/sdk/typescript runtime/ledger scripts/check_npm_lockfile_parity.mjs | tar -x -C "$d/work"
+          git archive "$BASE_SOURCE" core/sdk/typescript | tar -x -C "$d/standalone"
+          cd "$d/standalone/core/sdk/typescript"
+          test "$(git hash-object package.json)" = 1667396de2a8e496d1246bb1beae34a6e4af1bd2
+          test "$(git hash-object package-lock.json)" = fcbcd4d8200cff57b071dd5aa9b55a48094a727b
+          git -C "$GITHUB_WORKSPACE" show 3ac9f819573231c2dd00f68bfef77cf5e8ed2607:core/sdk/typescript/package-lock.json > package-lock.json
+          test "$(git hash-object package-lock.json)" = 671be601e7fba62a0d0b3f3a3fbb5dd8f9190bcd
+          python3 "$GITHUB_WORKSPACE/scripts/ci/sdk_node_test_experiment.py" "$PWD" > "$d/evidence/test-inventory.json"
+          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 5802cc9a6f40826f8751c9668e390e4aea778c96
+          test "$(git hash-object package.json)" = af34000623b35eab1a39929cf425a3de17ca7ad8
+          test "$(git hash-object src/__tests__/client.test.ts)" = d559e8568c9797b69f03eaa9bcc0d97ae81db62e
+          test "$(git hash-object src/__tests__/smoke.test.ts)" = eb7c627ab066ccf7ba3b495ae10eae8897e795dc
+          test "$(git hash-object src/__tests__/verifyTrace.test.ts)" = 699c1022719f0a7f4cf5787b7dae2360d68f2f19
+          test "$(git hash-object tsconfig.test-experiment.json)" = 914fc2c2e0c8514a859648f344793b67290ebe07
+          mkdir -p scripts
+          cp "$GITHUB_WORKSPACE/scripts/ci/sdk_native_test_runner.mjs" scripts/native-test.mjs
+          node --check scripts/native-test.mjs
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("package.json")
+          obj = json.loads(p.read_text())
+          obj["scripts"]["test"] = "node scripts/native-test.mjs"
+          obj["scripts"]["test:watch"] = "node scripts/native-test.mjs --watch"
+          p.write_text(json.dumps(obj, indent=2) + "\n")
+          PY
+          cp package.json "$d/evidence/sdk-package.json"
+          cp package-lock.json "$d/evidence/sdk-lock.json"
+          rm -rf "$d/work/core/sdk/typescript"
+          cp -a "$PWD" "$d/work/core/sdk/typescript"
+      - name: Standalone locked audit and caller compatibility
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-native-watch"
+          cd "$d/standalone/core/sdk/typescript"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run build --workspaces=false
+          for scope in all production; do
+            args=()
+            if [[ "$scope" == production ]]; then args+=(--omit=dev); fi
+            npm audit --workspaces=false --json --audit-level=low "${args[@]}" > "$d/evidence/sdk-$scope.json"
+          done
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          for scope in ("all", "production"):
+              report = json.loads((Path(sys.argv[1]) / f"sdk-{scope}.json").read_text())
+              assert "error" not in report and report["vulnerabilities"] == {}
+              counts = report["metadata"]["vulnerabilities"]
+              assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                         ("info", "low", "moderate", "high", "critical", "total"))
+          PY
+          npm run test | tee "$d/evidence/sdk-default.txt"
+          npm test -- --runInBand | tee "$d/evidence/sdk-serial.txt"
+          for f in sdk-default sdk-serial; do
+            grep -Fx '# tests 14' "$d/evidence/$f.txt"
+            grep -Fx '# pass 14' "$d/evidence/$f.txt"
+          done
+          rc=0
+          npm test -- --unknown-test-flag > "$d/evidence/sdk-unknown-flag.txt" 2>&1 || rc=$?
+          test "$rc" = 2
+          cmp package.json "$d/evidence/sdk-package.json"
+          cmp package-lock.json "$d/evidence/sdk-lock.json"
+          test -z "$(find . -maxdepth 1 -name '.test-dist-*' -print)"
+      - name: Real SDK watch lifecycle with negative controls
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-native-watch"
+          cd "$d/standalone/core/sdk/typescript"
+          python3 "$GITHUB_WORKSPACE/scripts/ci/qualify_sdk_native_watch.py" "$PWD" "$d/evidence"
+          cmp package.json "$d/evidence/sdk-package.json"
+          cmp package-lock.json "$d/evidence/sdk-lock.json"
+          test "$(git hash-object src/__tests__/smoke.test.ts)" = eb7c627ab066ccf7ba3b495ae10eae8897e795dc
+      - name: Workspace installation and existing npm callers
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-native-watch"
+          cd "$d/work"
+          (cd runtime/ledger && npm update minimatch --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
+          npm update minimatch --package-lock-only --ignore-scripts --no-audit --no-fund
+          node scripts/check_npm_lockfile_parity.mjs
+          cp package-lock.json "$d/evidence/workspace-lock.json"
+          sha256sum package-lock.json > "$d/evidence/workspace-lock.sha256"
+          npm ci --no-audit --no-fund
+          npm test -w @provability-fabric/core-sdk-typescript -- --runInBand | tee "$d/evidence/workspace-sdk-serial.txt"
+          (cd core/sdk/typescript && npm run test) | tee "$d/evidence/workspace-sdk-default.txt"
+          for f in workspace-sdk-serial workspace-sdk-default; do
+            grep -Fx '# tests 14' "$d/evidence/$f.txt"
+            grep -Fx '# pass 14' "$d/evidence/$f.txt"
+          done
+          cmp package-lock.json "$d/evidence/workspace-lock.json"
+          cmp core/sdk/typescript/package.json "$d/evidence/sdk-package.json"
+          cmp core/sdk/typescript/package-lock.json "$d/evidence/sdk-lock.json"
+          git -C "$GITHUB_WORKSPACE" diff --exit-code
+      - name: Retain exact qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-native-watch-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-native-watch/evidence/
+          if-no-files-found: error
+
+  # This is a disposable split build/test graph, not full Node 18 dev qualification.
+  sdk-build-test-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18.20.8', '20.19.0', '22.23.5']
+    env:
+      npm_config_engine_strict: 'true'
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Derive a closed build and test graph from exact SDK lock entries
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          d="$RUNNER_TEMP/sdk-compatibility"
+          mkdir -p "$d/archive" "$d/evidence"
+          git rev-parse HEAD > "$d/evidence/source.txt"
+          node --version > "$d/evidence/node.txt"
+          npm --version > "$d/evidence/npm.txt"
+          git archive HEAD core/sdk/typescript | tar -x -C "$d/archive"
+          cd "$d/archive/core/sdk/typescript"
+          test "$(git hash-object package.json)" = 6b24fd13fb03342b514a22b14011ab00c9532396
+          test "$(git hash-object package-lock.json)" = 5802cc9a6f40826f8751c9668e390e4aea778c96
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          manifest_path, lock_path = Path("package.json"), Path("package-lock.json")
+          manifest = json.loads(manifest_path.read_text())
+          lock = json.loads(lock_path.read_text())
+          root = lock["packages"][""]
+          build = {"@types/node", "typescript", "prettier"}
+          lint = {"@eslint/js", "eslint", "typescript-eslint"}
+          assert set(manifest["devDependencies"]) == build | lint
+          assert root["devDependencies"] == manifest["devDependencies"]
+          assert lock["lockfileVersion"] == 3
+          for name in ("dependencies", "optionalDependencies", "peerDependencies"):
+              assert not manifest.get(name) and not root.get(name), name
+          # Refuse any additional transitive edge instead of silently pruning it.
+          names = build | {"undici-types"}
+          entries = {}
+          for name in sorted(names):
+              key = "node_modules/" + name
+              entry = lock["packages"][key]
+              assert entry.get("dev") is True
+              assert entry.get("integrity", "").startswith("sha512-")
+              assert entry.get("resolved", "").startswith("https://registry.npmjs.org/")
+              assert not entry.get("optionalDependencies") and not entry.get("peerDependencies")
+              expected = {"undici-types": "~6.21.0"} if name == "@types/node" else {}
+              assert entry.get("dependencies", {}) == expected, name
+              entries[key] = entry
+          manifest["devDependencies"] = {k: v for k, v in manifest["devDependencies"].items() if k in build}
+          root["devDependencies"] = dict(manifest["devDependencies"])
+          for name, version in manifest["devDependencies"].items():
+              assert entries["node_modules/" + name]["version"] == version
+          assert entries["node_modules/undici-types"]["version"] == "6.21.0"
+          # Lint remains in the original full graph, qualified separately above.
+          manifest["scripts"].pop("lint")
+          lock["packages"] = {"": root, **entries}
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+          lock_path.write_text(json.dumps(lock, indent=2) + "\n")
+          (evidence / "projected-package.json").write_bytes(manifest_path.read_bytes())
+          (evidence / "projected-lock.json").write_bytes(lock_path.read_bytes())
+          print("Exact locked build/test nodes:", sorted(entries))
+          print("Excluded lint-only direct dependencies:", sorted(lint))
+          PY
+      - name: Strict install, audit and native test compatibility
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-compatibility"
+          cd "$d/archive/core/sdk/typescript"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run build --workspaces=false
+          for scope in all production; do
+            args=()
+            if [[ "$scope" == production ]]; then args+=(--omit=dev); fi
+            code=0
+            npm audit --workspaces=false --json --audit-level=low "${args[@]}" > "$d/evidence/$scope.json" || code=$?
+            printf '%s\n' "$code" > "$d/evidence/$scope.exit"
+          done
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for scope in ("all", "production"):
+              report = json.loads((root / (scope + ".json")).read_text())
+              assert "error" not in report and report["vulnerabilities"] == {}, scope
+              assert (root / (scope + ".exit")).read_text().strip() == "0", scope
+              counts = report["metadata"]["vulnerabilities"]
+              assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                         ("info", "low", "moderate", "high", "critical", "total")), counts
+              print(scope, counts)
+          PY
+          npm test | tee "$d/evidence/default.txt"
+          npm test -- --runInBand | tee "$d/evidence/serial.txt"
+          for name in default serial; do
+            grep -Fx '# tests 14' "$d/evidence/$name.txt"
+            grep -Fx '# pass 14' "$d/evidence/$name.txt"
+            grep -Fx '# fail 0' "$d/evidence/$name.txt"
+            grep -Fx '# skipped 0' "$d/evidence/$name.txt"
+          done
+          python3 "$GITHUB_WORKSPACE/scripts/ci/qualify_sdk_native_watch.py" "$PWD" "$d/evidence"
+          cmp package.json "$d/evidence/projected-package.json"
+          cmp package-lock.json "$d/evidence/projected-lock.json"
+          git -C "$GITHUB_WORKSPACE" diff --exit-code
+      - name: Retain split-graph qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-build-test-compatibility-${{ matrix.node }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-compatibility/evidence/
+          if-no-files-found: error
