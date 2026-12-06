@@ -96,6 +96,9 @@ def main():
             example = root / "runtime/sidecar-watcher/examples/fifo_branch_compare.rs"
             if example.exists():
                 raise ValueError(f"refusing to overwrite {example}")
+            # Historical baseline checkouts do not necessarily contain an
+            # examples/ directory. Create it before adding the isolated harness.
+            example.parent.mkdir(parents=True, exist_ok=True)
             example.write_text(EXAMPLE, encoding="utf-8")
             target = output / "target" / name
             env = dict(os.environ, CARGO_TARGET_DIR=str(target),
