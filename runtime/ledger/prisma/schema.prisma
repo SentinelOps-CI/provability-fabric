@@ -20,6 +20,7 @@ model Tenant {
   premiumQuotes PremiumQuote[]
   usageEvents UsageEvent[]
   invoices    TenantInvoice[]
+  retrievalReceipts RetrievalReceipt[]
 }
 
 model Capsule {
@@ -33,6 +34,8 @@ model Capsule {
   updatedAt   DateTime @updatedAt
   tenant      Tenant   @relation(fields: [tenantId], references: [id])
   premiumQuotes PremiumQuote[]
+
+  @@unique([hash, tenantId])
 }
 
 model PremiumQuote {
@@ -42,7 +45,7 @@ model PremiumQuote {
   annualUsd   Float
   tenantId    String
   createdAt   DateTime @default(now())
-  capsule     Capsule @relation(fields: [capsuleHash], references: [hash])
+  capsule     Capsule @relation(fields: [capsuleHash, tenantId], references: [hash, tenantId], onDelete: Restrict, onUpdate: Restrict)
   tenant      Tenant  @relation(fields: [tenantId], references: [id])
 }
 
@@ -123,4 +126,15 @@ model AccessReceipt {
   
   @@index([tenant, timestamp])
   @@index([subjectId, timestamp])
+}
+model RetrievalReceipt {
+  tenantId          String
+  receiptId         String
+  payload           String
+  signature         String
+  signerFingerprint String
+  createdAt         DateTime @default(now())
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([tenantId, receiptId])
 }

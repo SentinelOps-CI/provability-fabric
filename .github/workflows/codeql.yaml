@@ -187,13 +187,12 @@ jobs:
         if: matrix.language == 'javascript'
         run: |
           set -euo pipefail
-          # Only packages in .github/codeql/codeql-config.yml paths.
-          for dir in console runtime/ledger; do
-            if [ -f "$dir/package.json" ]; then
-              echo "Installing $dir"
-              (cd "$dir" && npm install --no-audit --no-fund)
-            fi
-          done
+          # Console lock drift is tracked separately; retain its existing
+          # install path. Ledger is a root workspace with an exact lock.
+          (cd console && npm install --no-audit --no-fund)
+          npm ci -w provability-fabric-ledger --include-workspace-root=false --no-audit --no-fund
+          npm run prisma:generate -w provability-fabric-ledger
+          git diff --exit-code -- package.json package-lock.json runtime/ledger/package.json runtime/ledger/package-lock.json core/sdk/typescript/package.json core/sdk/typescript/package-lock.json
 
       - name: Build code
         if: matrix.language == 'go'
@@ -220,12 +219,9 @@ jobs:
         if: matrix.language == 'javascript'
         run: |
           set -euo pipefail
-          for dir in console runtime/ledger; do
-            if [ -f "$dir/package.json" ] && grep -q '"build"' "$dir/package.json"; then
-              echo "Building $dir"
-              (cd "$dir" && DISABLE_ESLINT_PLUGIN=true npm run build)
-            fi
-          done
+          (cd console && DISABLE_ESLINT_PLUGIN=true npm run build)
+          npm run build -w provability-fabric-ledger
+          git diff --exit-code -- package.json package-lock.json runtime/ledger/package.json runtime/ledger/package-lock.json
 
       - name: Drop node_modules before analysis
         if: matrix.language == 'javascript'
@@ -244,6 +240,35 @@ jobs:
         uses: github/codeql-action/analyze@v3
         with:
           category: "/language:${{matrix.language}}"
+          output: ${{ runner.temp }}/pf-codeql-results
+
+      - name: Report CodeQL rule and source locations for PR triage
+        if: github.event_name == 'pull_request' && success()
+        shell: bash
+        env:
+          SARIF_DIR: ${{ runner.temp }}/pf-codeql-results
+          CODEQL_LANGUAGE: ${{ matrix.language }}
+        run: |
+          set -euo pipefail
+          report="$SARIF_DIR/$CODEQL_LANGUAGE.sarif"
+          test -s "$report"
+          jq -e '(.runs | type == "array" and length > 0) and all(.runs[]; ((.results // []) | type == "array"))' "$report" >/dev/null
+          # Keep rule IDs, security severity and source coordinates only.
+          # Do not expose SARIF messages, snippets, data-flow traces or raw URIs.
+          jq -c --arg root "$GITHUB_WORKSPACE/" '
+            .runs[] as $run
+            | ($run.tool.driver.rules // [] | map({key: .id, value: .properties["security-severity"]}) | from_entries) as $severity
+            | $run.results[]?
+            | {
+                rule: .ruleId,
+                severity: ($severity[.ruleId] // null),
+                locations: [(.locations // [])[] | .physicalLocation as $p
+                  | ($p.artifactLocation.uri // "" | sub("^file://"; "") | ltrimstr($root)) as $path
+                  | {path: (if ($path | test("^[A-Za-z0-9_.@/-]+$") and (startswith("/") | not)) then $path else null end), line: ($p.region.startLine // null)}]
+              }
+          ' "$report"
+          jq -c '{result_count: ([.runs[].results[]?] | length)}' "$report"
+          echo "CodeQL metadata only; GitHub code scanning remains the alert adjudicator."
 
   security-gates:
     name: Security Gates

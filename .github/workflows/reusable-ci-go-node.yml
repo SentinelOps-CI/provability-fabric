@@ -108,7 +108,7 @@ jobs:
       - name: Set up Node.js ledger workspace
         uses: ./.github/actions/setup-node-workspace
         with:
-          node-version: "20"
+          node-version: "22"
           working-directory: .
           install-command: >-
             if grep -q '"workspaces"' package.json; then
@@ -146,7 +146,7 @@ jobs:
       - name: Set up Node.js SDK workspace
         uses: ./.github/actions/setup-node-workspace
         with:
-          node-version: "20"
+          node-version: "22"
           working-directory: .
           install-command: >-
             if grep -q '"workspaces"' package.json; then
@@ -178,7 +178,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Install spectral
         run: npm install -g @stoplight/spectral-cli
@@ -203,7 +203,7 @@ jobs:
       - name: Set up Node.js console
         uses: ./.github/actions/setup-node-workspace
         with:
-          node-version: "20"
+          node-version: "22"
           working-directory: console
           # Prefer lockfile when in sync; fall back if ESLint 9 / CRA drift blocks npm ci
           install-command: >-
