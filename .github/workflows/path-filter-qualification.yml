@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Path filter native qualification
 on:
+  push:
+    # Candidate branch exercises real push events before integration.
+    branches: [main, develop, chore/actions-path-filter-v4-20261205]
+    paths:
+      - 'runtime/sidecar-watcher/**'
+      - 'runtime/labeler/**'
+      - '.github/workflows/paper-conformance.yaml'
+      - '.github/workflows/path-filter-qualification.yml'
   pull_request:
     branches: [main]
     paths:
@@ -14,6 +22,7 @@ permissions:
   pull-requests: read
 jobs:
   compare:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -72,4 +81,55 @@ jobs:
                   assert os.environ[mode + "_MATCH_" + name] == str(bool(expected)).lower()
               print(name, "match count:", len(expected))
           assert any(p.startswith(".github/workflows/") for p in changed)
+          PY
+  compare-push:
+    if: github.event_name == 'push' && !github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve actual push interval
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          base: ${{ github.event.before }}
+          ref: ${{ github.sha }}
+          list-files: json
+          filters: |
+            sidecar:
+              - 'runtime/sidecar-watcher/**'
+              - '.github/workflows/paper-conformance.yaml'
+            labeler:
+              - 'runtime/labeler/**'
+              - '.github/workflows/paper-conformance.yaml'
+      - name: Compare exact push interval with independent Git oracle
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          SIDECAR_FILES: ${{ steps.filter.outputs.sidecar_files }}
+          LABELER_FILES: ${{ steps.filter.outputs.labeler_files }}
+          SIDECAR_MATCH: ${{ steps.filter.outputs.sidecar }}
+          LABELER_MATCH: ${{ steps.filter.outputs.labeler }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$AFTER"
+          git cat-file -e "$BEFORE^{commit}"
+          python3 - <<'PY'
+          import json, os, subprocess
+          before, after = os.environ["BEFORE"], os.environ["AFTER"]
+          changed = subprocess.check_output(
+              ["git", "diff", "--no-renames", "--name-only", "-z", before, after]
+          ).decode().split("\0")
+          workflow = ".github/workflows/paper-conformance.yaml"
+          for name, prefix in (("SIDECAR", "runtime/sidecar-watcher/"),
+                               ("LABELER", "runtime/labeler/")):
+              expected = sorted(p for p in changed if p == workflow or p.startswith(prefix))
+              actual = sorted(json.loads(os.environ[name + "_FILES"]))
+              assert actual == expected, (name, actual, expected)
+              assert os.environ[name + "_MATCH"] == str(bool(expected)).lower()
+              print(name, "match count:", len(expected))
           PY
