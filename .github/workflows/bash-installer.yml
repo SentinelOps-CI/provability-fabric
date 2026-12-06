@@ -5,6 +5,8 @@ on:
   pull_request:
     branches: [main, fix/onboarding-smoke-strict]
     paths:
+      - 'Makefile'
+      - 'scripts/proto.mk'
       - 'scripts/install.sh'
       - 'scripts/install-dev.sh'
       - 'scripts/test_installer_contract.py'
@@ -18,6 +20,8 @@ on:
   push:
     branches: [main]
     paths:
+      - 'Makefile'
+      - 'scripts/proto.mk'
       - 'scripts/install.sh'
       - 'scripts/install-dev.sh'
       - 'scripts/test_installer_contract.py'
