@@ -183,11 +183,14 @@ export PATH="$PATH:$(pwd)"          # Linux / macOS
 cd ../../..
 ./core/cli/pf/pf init my-agent      # Windows: core\cli\pf\pf.exe init my-agent
 
+```
+
+Optional proof build (requires Lean 4):
+
+```bash
 cd spec-templates/v1/proofs
-lake build                          # requires Lean 4
+lake build
 cd ../../..
-
-
 ```
 
 The historical `tests/trust_fire_orchestrator.py` simulation is not an integration or security qualification; see [CONTRIBUTING.md](CONTRIBUTING.md) for scoped tests.
@@ -264,8 +267,6 @@ cd core/cli/pf && go build -o pf . && cd ../../..
 
 cd console && npm install && npm start   # optional UI at http://localhost:3000
 cd ..
-
-
 ```
 
 ---
