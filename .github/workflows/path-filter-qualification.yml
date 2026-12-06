@@ -2,8 +2,7 @@
 name: Path filter native qualification
 on:
   push:
-    # Candidate branch exercises real push events before integration.
-    branches: [main, develop, chore/actions-path-filter-v4-20261205]
+    branches: [main, develop]
     paths:
       - 'runtime/sidecar-watcher/**'
       - 'runtime/labeler/**'
