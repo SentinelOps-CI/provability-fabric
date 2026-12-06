@@ -74,6 +74,13 @@ jobs:
       dual_arch: ${{ steps.set.outputs.dual_arch }}
       services: ${{ steps.set.outputs.services }}
     steps:
+      # Block image publication on release tags (push or dispatch) until a trusted
+      # release-evidence gate controls every publication path.
+      - name: Refuse version-tagged image publication
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          echo "::error::Version-tagged image publication is blocked pending trusted release evidence."
+          exit 1
       - name: Write matrix JSON
         id: set
         env:
