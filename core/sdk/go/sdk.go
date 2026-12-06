@@ -66,6 +66,9 @@ func NewSDK(config Config, client Client) *SDK {
 
 // VerifyTrace verifies a trace with the Policy Kernel
 func (s *SDK) VerifyTrace(ctx context.Context, trace *Trace) (*VerificationResult, error) {
+	if s == nil || s.client == nil || ctx == nil || trace == nil {
+		return nil, fmt.Errorf("trace verifier, context and trace required")
+	}
 	ctx, cancel := context.WithTimeout(ctx, s.config.Timeout)
 	defer cancel()
 
@@ -74,6 +77,9 @@ func (s *SDK) VerifyTrace(ctx context.Context, trace *Trace) (*VerificationResul
 		return nil, fmt.Errorf("trace verification failed: %w", err)
 	}
 
+	if result == nil {
+		return nil, fmt.Errorf("trace verifier returned no verdict")
+	}
 	return result, nil
 }
 

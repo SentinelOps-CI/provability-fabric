@@ -12,7 +12,7 @@ const DEFAULT_BASE =
     : 'http://api-gateway:8000';
 
 const API_BASE_URL =
-  (process.env.REACT_APP_API_BASE_URL?.trim() || DEFAULT_BASE);
+  (import.meta.env.PF_API_BASE_URL?.trim() || DEFAULT_BASE);
 
 /** Shared Axios instance */
 const api = axios.create({

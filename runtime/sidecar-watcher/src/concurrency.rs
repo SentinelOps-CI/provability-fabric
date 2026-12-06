@@ -16,103 +16,70 @@
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
+use crossbeam_queue::ArrayQueue;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Lock-free ring buffer for high-performance event ingress
+/// Bounded concurrent FIFO using the workspace's pinned Crossbeam queue.
+///
+/// Preserve the historical rounded slot count, reserved slot, and ownership
+/// transfer on acceptance, rejection and consumption. Zero usable slots
+/// are represented explicitly instead of constructing an invalid ArrayQueue.
 pub struct LockFreeRingBuffer<T> {
-    buffer: Mutex<Vec<T>>,
-    head: AtomicUsize,
-    tail: AtomicUsize,
-    mask: usize,
+    buffer: Option<ArrayQueue<T>>,
     capacity: usize,
 }
 
 impl<T: Default + Clone> LockFreeRingBuffer<T> {
-    /// Create new lock-free ring buffer with power-of-2 capacity
     pub fn new(capacity: usize) -> Self {
         let actual_capacity = capacity.next_power_of_two();
-        let buffer = Mutex::new(vec![T::default(); actual_capacity]);
-
+        let usable = actual_capacity - 1;
         Self {
-            buffer,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            mask: actual_capacity - 1,
+            buffer: (usable != 0).then(|| ArrayQueue::new(usable)),
             capacity: actual_capacity,
         }
     }
 
-    /// Report configured buffer capacity.
     pub fn slot_capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Push item to ring buffer.
-    ///
-    /// Head/tail updates must run under the same mutex as the slot write. A prior
-    /// lock-free-looking path raced concurrent producers (lost items), which made
-    /// multi-consumer benches spin forever waiting for pops that never arrived.
     #[inline(always)]
     pub fn push(&self, item: T) -> Result<(), T> {
-        let mut buffer = self.buffer.lock();
-        let current_tail = self.tail.load(Ordering::Relaxed);
-        let next_tail = (current_tail + 1) & self.mask;
-
-        // Check if buffer is full (one slot left unused to distinguish empty/full).
-        if next_tail == self.head.load(Ordering::Relaxed) {
-            return Err(item);
+        match &self.buffer {
+            Some(buffer) => buffer.push(item),
+            None => Err(item),
         }
-
-        buffer[current_tail] = item;
-        self.tail.store(next_tail, Ordering::Relaxed);
-        Ok(())
     }
 
-    /// Pop item from ring buffer (mutex covers empty-check + slot read + head update).
     #[inline(always)]
     pub fn pop(&self) -> Option<T> {
-        let buffer = self.buffer.lock();
-        let current_head = self.head.load(Ordering::Relaxed);
-
-        // Check if buffer is empty
-        if current_head == self.tail.load(Ordering::Relaxed) {
-            return None;
-        }
-
-        let item = buffer[current_head].clone();
-        let next_head = (current_head + 1) & self.mask;
-        self.head.store(next_head, Ordering::Relaxed);
-        Some(item)
+        self.buffer.as_ref().and_then(ArrayQueue::pop)
     }
 
-    /// Get current size (approximate)
+    /// Sample the occupied slots; this does not reserve a subsequent operation.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
-        (tail.wrapping_sub(head)) & self.mask
+        self.buffer.as_ref().map_or(0, ArrayQueue::len)
     }
 
-    /// Check if buffer is empty
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+        self.len() == 0
     }
 
-    /// Check if buffer is full
     #[inline(always)]
     pub fn is_full(&self) -> bool {
-        let tail = self.tail.load(Ordering::Acquire);
-        let next_tail = (tail + 1) & self.mask;
-        next_tail == self.head.load(Ordering::Acquire)
+        self.len() == self.capacity - 1
     }
 }
 
-/// High-performance event ingress with lock-free ring buffer
+/// Event ingress using a bounded concurrent FIFO.
 pub struct EventIngress<T> {
     ring_buffer: Arc<LockFreeRingBuffer<T>>,
     worker_handles: Vec<thread::JoinHandle<()>>,
@@ -217,68 +184,88 @@ impl<T: Default + Clone + Send + 'static> EventIngress<T> {
     }
 }
 
-/// Epoch-based policy management with ArcSwap
+/// One coherent policy/epoch observation. Retaining the policy Arc keeps
+/// the selected policy alive after later publications.
+pub struct PolicySnapshot<T> {
+    pub epoch: usize,
+    pub policy: Arc<T>,
+}
+
+/// Epoch-based policy management with a single atomic snapshot publication.
 pub struct EpochPolicyManager<T> {
-    current_policy: ArcSwap<T>,
-    epoch: AtomicUsize,
-    update_notify: Arc<RwLock<Vec<mpsc::Sender<()>>>>,
+    snapshot: ArcSwap<PolicySnapshot<T>>,
+    // Serialize publishers, including notifications, so publication order
+    // matches the assigned epoch order.
+    publish_lock: Mutex<()>,
+    update_notify: RwLock<Vec<mpsc::Sender<()>>>,
 }
 
 impl<T: Clone> EpochPolicyManager<T> {
-    /// Create new epoch policy manager
     pub fn new(initial_policy: T) -> Self {
         Self {
-            current_policy: ArcSwap::new(Arc::new(initial_policy)),
-            epoch: AtomicUsize::new(0),
-            update_notify: Arc::new(RwLock::new(Vec::new())),
+            snapshot: ArcSwap::from_pointee(PolicySnapshot {
+                epoch: 0,
+                policy: Arc::new(initial_policy),
+            }),
+            publish_lock: Mutex::new(()),
+            update_notify: RwLock::new(Vec::new()),
         }
     }
 
-    /// Get current policy (lock-free read)
-    #[inline(always)]
+    /// Obtain policy and epoch from the same immutable publication.
+    #[inline]
+    pub fn get_snapshot(&self) -> Arc<PolicySnapshot<T>> {
+        self.snapshot.load_full()
+    }
+
+    /// Compatibility accessor. Use get_snapshot when the epoch also matters:
+    /// independent accessor calls may observe different publications.
+    #[inline]
     pub fn get_policy(&self) -> Arc<T> {
-        self.current_policy.load().clone()
+        Arc::clone(&self.snapshot.load().policy)
     }
 
-    /// Update policy with new epoch (atomic)
+    /// Publish a new policy and epoch together. Epoch exhaustion rejects
+    /// publication by panicking before mutation, rather than reusing an epoch.
     pub fn update_policy(&self, new_policy: T) -> usize {
-        let new_epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        self.current_policy.store(Arc::new(new_policy));
-
-        // Notify all subscribers
-        let notify_list = self.update_notify.read();
-        for sender in notify_list.iter() {
-            let _ = sender.send(());
-        }
-
+        let _publisher = self.publish_lock.lock();
+        let new_epoch = self.snapshot.load().epoch.checked_add(1)
+            .expect("policy epoch exhausted");
+        self.snapshot.store(Arc::new(PolicySnapshot {
+            epoch: new_epoch,
+            policy: Arc::new(new_policy),
+        }));
+        // Notifications are wakeups, not a historical snapshot stream.
+        self.update_notify.write().retain(|sender| sender.send(()).is_ok());
         new_epoch
     }
 
-    /// Subscribe to policy updates
+    /// Subscribe to future publication wakeups. Read get_snapshot after
+    /// subscribing to acquire the current state.
     pub fn subscribe(&self) -> mpsc::Receiver<()> {
         let (tx, rx) = mpsc::channel();
-        let mut notify_list = self.update_notify.write();
-        notify_list.push(tx);
+        self.update_notify.write().push(tx);
         rx
     }
 
-    /// Get current epoch
     pub fn current_epoch(&self) -> usize {
-        self.epoch.load(Ordering::SeqCst)
+        self.snapshot.load().epoch
     }
 }
 
 type BucketEntries<K, V> = Vec<(K, V)>;
 
-/// High-performance concurrent hash map with lock-free reads
+/// Sharded concurrent hash map protected by per-bucket read/write locks.
+/// The legacy type name does not imply lock-free progress.
 pub struct LockFreeHashMap<K, V> {
     buckets: Vec<Arc<RwLock<BucketEntries<K, V>>>>,
     bucket_count: usize,
     mask: usize,
+    hash_builder: RandomState,
 }
 
-impl<K: Clone + PartialEq, V: Clone> LockFreeHashMap<K, V> {
-    /// Create new lock-free hash map
+impl<K: Clone + Eq + Hash, V: Clone> LockFreeHashMap<K, V> {
+    /// Create a map using one stable, randomly seeded hash builder.
     pub fn new(capacity: usize) -> Self {
         let bucket_count = capacity.next_power_of_two();
         let buckets = (0..bucket_count)
@@ -289,6 +276,7 @@ impl<K: Clone + PartialEq, V: Clone> LockFreeHashMap<K, V> {
             buckets,
             bucket_count,
             mask: bucket_count - 1,
+            hash_builder: RandomState::new(),
         }
     }
 
@@ -297,7 +285,7 @@ impl<K: Clone + PartialEq, V: Clone> LockFreeHashMap<K, V> {
         self.bucket_count
     }
 
-    /// Get value by key (lock-free read)
+    /// Get a cloned value under the selected bucket's read lock.
     #[inline(always)]
     pub fn get(&self, key: &K) -> Option<V> {
         let bucket_index = self.hash_key(key) & self.mask;
@@ -351,8 +339,8 @@ impl<K: Clone + PartialEq, V: Clone> LockFreeHashMap<K, V> {
     /// Hash key to bucket index
     #[inline(always)]
     fn hash_key(&self, key: &K) -> usize {
-        // Simple hash function - in production would use a proper hash
-        std::ptr::addr_of!(key) as usize
+        // Equal keys must select the same bucket across calls and threads.
+        self.hash_builder.hash_one(key) as usize
     }
 }
 
@@ -443,6 +431,53 @@ mod tests {
     }
 
     #[test]
+    fn test_ring_buffer_exhaustive_bounded_traces() {
+        // Compare with an independent sequential list model, including the
+        // historical unusable reserved-slot capacities zero and one.
+        for capacity in [0usize, 1, 2, 3, 8, 17] {
+            for trace in 0u16..1024 {
+                let queue = LockFreeRingBuffer::new(capacity);
+                let limit = capacity.next_power_of_two() - 1;
+                let mut model = Vec::new();
+                for step in 0..10 {
+                    if trace & (1 << step) != 0 {
+                        if model.len() == limit {
+                            assert_eq!(queue.push(step), Err(step));
+                        } else {
+                            model.push(step);
+                            assert_eq!(queue.push(step), Ok(()));
+                        }
+                    } else {
+                        let expected = if model.is_empty() { None } else { Some(model.remove(0)) };
+                        assert_eq!(queue.pop(), expected);
+                    }
+                    assert_eq!(queue.len(), model.len());
+                    assert_eq!(queue.is_empty(), model.is_empty());
+                    assert_eq!(queue.is_full(), model.len() == limit);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_ring_buffer_transfers_ownership_on_pop() {
+        let queue = LockFreeRingBuffer::new(2);
+        let value = Arc::new(());
+        queue.push(value.clone()).unwrap();
+        assert_eq!(Arc::strong_count(&value), 2);
+        let returned = queue.pop().unwrap();
+        assert!(Arc::ptr_eq(&value, &returned));
+        drop(returned);
+        assert_eq!(Arc::strong_count(&value), 1);
+        queue.push(value.clone()).unwrap();
+        let rejected = queue.push(value.clone()).unwrap_err();
+        drop(rejected);
+        assert_eq!(Arc::strong_count(&value), 2);
+        drop(queue);
+        assert_eq!(Arc::strong_count(&value), 1);
+    }
+
+    #[test]
     fn test_concurrent_ring_buffer() {
         use std::sync::mpsc;
 
@@ -469,15 +504,15 @@ mod tests {
             // Spawn consumer thread
             let buffer_clone = Arc::clone(&buffer);
             let consumer_handle = thread::spawn(move || {
-                let mut count = 0;
-                while count < 4000 {
-                    if buffer_clone.pop().is_some() {
-                        count += 1;
+                let mut values = Vec::with_capacity(4000);
+                while values.len() < 4000 {
+                    if let Some(value) = buffer_clone.pop() {
+                        values.push(value);
                     } else {
                         thread::yield_now();
                     }
                 }
-                count
+                values
             });
 
             for handle in handles {
@@ -491,7 +526,17 @@ mod tests {
         let consumed = done_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("concurrent ring buffer hung (likely lost items under MPMC race)");
-        assert_eq!(consumed, 4000);
+        let mut expected = [0; 4];
+        for &value in &consumed {
+            let producer = value / 1000;
+            assert!(producer < 4);
+            assert_eq!(value % 1000, expected[producer]);
+            expected[producer] += 1;
+        }
+        assert_eq!(expected, [1000; 4]);
+        let mut sorted = consumed;
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..4000).collect::<Vec<_>>());
     }
 
     #[test]
@@ -540,6 +585,97 @@ mod tests {
     }
 
     #[test]
+    fn policy_snapshots_match_assigned_epochs_under_concurrent_publication() {
+        use std::sync::atomic::AtomicBool;
+        let manager = Arc::new(EpochPolicyManager::new(0usize));
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(std::sync::Barrier::new(5));
+        let wakeups = manager.subscribe();
+        let reader = {
+            let manager = Arc::clone(&manager);
+            let done = Arc::clone(&done);
+            let start = Arc::clone(&start);
+            thread::spawn(move || {
+                let mut observed = Vec::new();
+                start.wait();
+                // Bound memory and the number of observations even if the
+                // writers are temporarily descheduled.
+                for _ in 0..20_000 {
+                    let snapshot = manager.get_snapshot();
+                    observed.push((snapshot.epoch, *snapshot.policy));
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                observed
+            })
+        };
+        let mut writers = Vec::new();
+        for worker in 0..4 {
+            let manager = Arc::clone(&manager);
+            let start = Arc::clone(&start);
+            writers.push(thread::spawn(move || {
+                start.wait();
+                (1..=100).map(|i| {
+                    let value = worker * 100 + i;
+                    (manager.update_policy(value), value)
+                }).collect::<Vec<_>>()
+            }));
+        }
+        let mut assignments = std::collections::BTreeMap::from([(0, 0)]);
+        for writer in writers {
+            for (epoch, value) in writer.join().unwrap() {
+                assert!(assignments.insert(epoch, value).is_none());
+            }
+        }
+        done.store(true, Ordering::Release);
+        let observed = reader.join().unwrap();
+        assert!(!observed.is_empty());
+        assert_eq!(assignments.keys().copied().collect::<Vec<_>>(), (0..=400).collect::<Vec<_>>());
+        for (epoch, value) in &observed {
+            assert_eq!(assignments.get(epoch), Some(value));
+        }
+        assert!(observed.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        let final_snapshot = manager.get_snapshot();
+        assert_eq!(final_snapshot.epoch, 400);
+        assert_eq!(assignments.get(&400), Some(final_snapshot.policy.as_ref()));
+        assert_eq!(wakeups.try_iter().count(), 400);
+    }
+
+    #[test]
+    fn equal_hash_keys_resolve_across_allocations_threads_and_collisions() {
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        struct CollisionKey(String);
+        impl std::hash::Hash for CollisionKey {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                // Force equal hash values for distinct keys.
+                0u8.hash(state);
+            }
+        }
+        let map = Arc::new(LockFreeHashMap::new(64));
+        let key = CollisionKey("first".to_string());
+        let other = CollisionKey("second".to_string());
+        map.insert(key.clone(), 1);
+        map.insert(other.clone(), 2);
+        let worker = {
+            let map = Arc::clone(&map);
+            thread::spawn(move || {
+                let key = CollisionKey("first".to_string());
+                assert_eq!(map.get(&key), Some(1));
+                map.insert(key, 3);
+            })
+        };
+        worker.join().unwrap();
+        assert_eq!(map.get(&key), Some(3));
+        assert_eq!(map.get(&other), Some(2));
+        assert_eq!(map.remove(&key), Some(3));
+        assert_eq!(map.get(&key), None);
+        assert_eq!(map.remove(&other), Some(2));
+        assert_eq!(map.get(&other), None);
+    }
+
+    #[test]
     fn test_event_ingress() {
         let ingress = EventIngress::new(100, 2);
 
@@ -563,35 +699,25 @@ mod tests {
         // Benchmark push operations
         let start = Instant::now();
         for i in 0..100_000 {
-            while buffer.push(i).is_err() {
-                thread::yield_now();
-            }
+            assert!(buffer.push(std::hint::black_box(i)).is_ok());
         }
         let push_duration = start.elapsed();
 
         // Benchmark pop operations
         let start = Instant::now();
-        let mut count = 0;
-        while let Some(_) = buffer.pop() {
-            count += 1;
+        for expected in 0..100_000 {
+            assert_eq!(std::hint::black_box(buffer.pop()), Some(expected));
         }
         let pop_duration = start.elapsed();
-
-        assert_eq!(count, 100_000);
-
-        // Performance should be sub-millisecond for 100k operations
-        assert!(
-            push_duration.as_millis() < 1,
-            "Push too slow: {:?}",
-            push_duration
-        );
-        assert!(
-            pop_duration.as_millis() < 1,
-            "Pop too slow: {:?}",
-            pop_duration
-        );
+        assert!(buffer.is_empty());
 
         println!("100k push operations: {:?}", push_duration);
         println!("100k pop operations: {:?}", pop_duration);
+
+        // Keep the original threshold in the dedicated optimized CI gate.
+        if !cfg!(debug_assertions) {
+            assert!(push_duration.as_millis() < 1, "Push too slow: {:?}", push_duration);
+            assert!(pop_duration.as_millis() < 1, "Pop too slow: {:?}", pop_duration);
+        }
     }
 }

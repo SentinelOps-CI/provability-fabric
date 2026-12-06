@@ -1,235 +1,68 @@
-# Multi-Tenant Ledger & RBAC
-
-This document describes the multi-tenant implementation of Provability-Fabric's ledger service, including tenant isolation, RBAC (Role-Based Access Control), and authentication.
-
-## Architecture Overview
-
-The multi-tenant system provides:
-
-- **Tenant Isolation**: Each tenant's data is completely isolated from other tenants
-- **JWT Authentication**: Auth0-based authentication with tenant claims
-- **Row-Level Security**: PostgreSQL RLS policies enforce data isolation
-- **RBAC**: Kubernetes namespaces and role bindings for tenant resources
-
-## Components
-
-### 1. Database Schema
-
-The ledger database includes a `Tenant` model with foreign key relationships:
-
-```sql
-model Tenant {
-  id          String   @id @default(cuid())
-  name        String   @unique
-  auth0Id     String   @unique
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  capsules    Capsule[]
-  premiumQuotes PremiumQuote[]
-}
-```
-
-### 2. Row-Level Security (RLS)
-
-PostgreSQL RLS policies ensure tenant isolation:
-
-```sql
--- Enable RLS on all tables
-ALTER TABLE "Tenant" ENABLE ROW LEVEL SECURITY;
-ALTER TABLE "Capsule" ENABLE ROW LEVEL SECURITY;
-ALTER TABLE "PremiumQuote" ENABLE ROW LEVEL SECURITY;
-
--- Tenant isolation policies
-CREATE POLICY "tenant_isolation_capsule_select" ON "Capsule"
-    FOR SELECT USING (tenant_id = current_setting('app.current_tenant_id', true));
-```
-
-### 3. Authentication Middleware
-
-JWT validation and tenant context setting:
-
-```typescript
-// Auth0 JWT validation
-export const authMiddleware = jwt({
-  secret: jwksRsa.expressJwtSecret({
-    jwksUri: `https://${process.env.AUTH0_DOMAIN}/.well-known/jwks.json`,
-  }),
-  audience: process.env.AUTH0_AUDIENCE,
-  issuer: `https://${process.env.AUTH0_DOMAIN}/`,
-  algorithms: ["RS256"],
-});
-
-// Tenant validation and context setting
-export const tenantMiddleware = async (req, res, next) => {
-  const tenant = await prisma.tenant.findUnique({
-    where: { auth0Id: req.user.tid },
-  });
-
-  // Set PostgreSQL tenant context for RLS
-  await prisma.$executeRaw`SELECT set_tenant_context(${tenant.id})`;
-};
-```
-
-## Setup Instructions
-
-### 1. Create a New Tenant
-
-Use the CLI to create a new tenant with onboarding bundle:
-
-```bash
-pf tenant create my-tenant \
-  --auth0-domain my-tenant.auth0.com \
-  --client-id abc123def456 \
-  --client-secret xyz789secret
-```
-
-This generates:
-
-- Tenant configuration in `tenants/my-tenant/tenant.json`
-- Kubernetes manifests in `tenants/my-tenant/k8s-*.yaml`
-- Signed tenant configuration with Cosign
-
-### 2. Apply Kubernetes Resources
-
-```bash
-kubectl apply -f tenants/my-tenant/k8s-*.yaml
-```
-
-### 3. Configure Auth0 Application
-
-1. Create a new Auth0 application
-2. Configure callbacks and logout URLs
-3. Add custom claims for tenant ID (`tid`)
-
-### 4. Import Tenant to Database
-
-```sql
-INSERT INTO "Tenant" (id, name, auth0_id, created_at, updated_at)
-VALUES ('tenant-id', 'my-tenant', 'auth0-tenant-id', NOW(), NOW());
-```
-
-## API Usage
-
-### GraphQL Endpoints
-
-All GraphQL endpoints require authentication and tenant context:
-
-```graphql
-# Query tenant's capsules
-query {
-  capsules {
-    id
-    hash
-    tenantId
-    riskScore
-  }
-}
-
-# Create capsule (tenant-scoped)
-mutation {
-  createCapsule(hash: "abc123", specSig: "sig", riskScore: 0.5) {
-    id
-    hash
-    tenantId
-  }
-}
-```
-
-### REST Endpoints
-
-Tenant-scoped REST endpoints:
-
-```bash
-# Get tenant's capsules
-GET /tenant/{tid}/capsules
-Authorization: Bearer <jwt-token>
-
-# Get premium quote for capsule
-GET /tenant/{tid}/quote/{hash}
-Authorization: Bearer <jwt-token>
-```
-
-## Security Features
-
-### 1. Tenant Isolation
-
-- Each tenant can only access their own data
-- RLS policies enforce isolation at the database level
-- JWT claims must include valid tenant ID
-
-### 2. SQL Injection Prevention
-
-- JWT claims are validated before database access
-- Malicious tenant IDs in JWT are rejected
-- Parameterized queries prevent injection
-
-### 3. RBAC Enforcement
-
-- Kubernetes namespaces isolate tenant resources
-- Role bindings control access to tenant namespaces
-- Admission controller validates tenant permissions
-
-## Testing
-
-### Manual Testing
-
-Run the tenant isolation test:
-
-```bash
-python tests/rbac/test_tenant_isolation.py
-```
-
-### Automated Testing
-
-The RBAC test workflow runs on every PR:
-
-```yaml
-# .github/workflows/rbac-test.yaml
-- Tests tenant isolation between Tenant A and B
-- Verifies SQL injection prevention
-- Ensures RLS policies are enforced
-```
-
-## Troubleshooting
-
-### Common Issues
-
-1. **401 Unauthorized**: Check JWT token and Auth0 configuration
-2. **403 Forbidden**: Verify tenant exists and JWT claims are correct
-3. **Database errors**: Ensure RLS policies are applied correctly
-
-### Debug Commands
-
-```bash
-# List configured tenants
-pf tenant list
-
-# Check tenant configuration
-cat tenants/my-tenant/tenant.json
-
-# Verify RLS policies
-psql -d provability_fabric -c "SELECT * FROM pg_policies WHERE tablename = 'Capsule';"
-```
-
-## Monitoring
-
-### Metrics
-
-- Tenant API usage per tenant
-- Authentication failures
-- RLS policy violations
-
-### Alerts
-
-- Failed tenant authentication
-- Cross-tenant access attempts
-- SQL injection attempts
-
-## Compliance
-
-The multi-tenant implementation supports:
-
-- **SOC 2**: Tenant data isolation
-- **GDPR**: Data residency and access controls
-- **HIPAA**: PHI isolation between tenants
-- **FedRAMP**: Multi-tenant security controls
+# Multi-tenant ledger and Kubernetes authorization
+
+This document describes the qualified boundaries of the consolidated security
+candidate, not a deployment-wide guarantee. See
+[production ledger authority](../security/ledger-production-authority.md)
+for operator configuration and the supported production API subset.
+
+## Ledger identity and isolation
+
+The production entrypoint validates signed RS256 JWTs against the configured
+issuer, audience and JWKS endpoint. An external tenant claim maps to an
+internal Tenant identity. The serving database login is independently
+provisioned, is not the migration owner, and must lack privileged roles and
+RLS bypass. The migration owner connection is used only for migrations.
+
+The active migration
+[runtime/ledger/prisma/migrations/20261129121000_tenant_row_policies/migration.sql](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/runtime/ledger/prisma/migrations/20261129121000_tenant_row_policies/migration.sql)
+enables RLS on Tenant, Capsule, PremiumQuote, UsageEvent and TenantInvoice.
+A separate active migration protects RetrievalReceipt. Trusted application
+code establishes tenant context transaction-locally on the same connection
+as protected queries. The transaction helper uses app.external_tenant_id
+during tenant mapping and app.tenant_id for the mapped internal tenant.
+These settings are not authentication in themselves: arbitrary SQL access
+using the serving login is outside the client threat model and must not be
+granted. Tenant ownership relationships and parameterized operations are
+separate controls.
+
+Production GraphQL fields execute within individual tenant transactions;
+multiple fields are not a request-wide atomic transaction. REST and the
+limited production MCP subset have distinct admission boundaries. Local
+development profiles and disposable fixtures must not be deployed as
+production authority configurations.
+
+## Kubernetes authorization
+
+The enforcement chart uses a dedicated admission service account and
+disables automatic service-account token mounting. The qualified RBAC
+fixture tests that actual account in a disposable Kind cluster. It obtains
+a genuine short-lived TokenRequest credential, constructs an isolated
+kubeconfig, confirms the principal identity, and verifies access denial
+against independently created secrets. A temporary exact grant admits
+the intended secret; removing the grant restores denial. The fixture
+does not establish tenant-facing Kubernetes namespace authorization or
+authorization of all workload service accounts.
+
+## Qualification
+
+Use the [Ledger native GraphQL entrypoints workflow](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/.github/workflows/ledger-native-graphql-entrypoints.yml)
+and [RBAC Test workflow](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/.github/workflows/rbac-test.yaml). These
+exercise actual deployment migrations, restricted PostgreSQL login, real
+signed credentials from an independent disposable issuer, seeded positive
+and negative tenant controls, native and default-image production entrypoints,
+and Kubernetes account authorization. The PostgreSQL mutation control
+disables RLS only on the disposable fixture table, observes the foreign row,
+restores RLS, and confirms denial again.
+
+The native scripts are
+[qualify-tenant-rls.mjs](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/runtime/ledger/tests/qualify-tenant-rls.mjs),
+[qualify-native-graphql-entrypoints.mjs](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/runtime/ledger/tests/qualify-native-graphql-entrypoints.mjs)
+and [qualify_admission_rbac.sh](https://github.com/SentinelOps-CI/provability-fabric/blob/1f48f6869ae6672dd88cd06791fc91dd10b60d8d/tools/ci/qualify_admission_rbac.sh).
+Run them through their provisioning workflows, not against live tenant data.
+The old simulated-JWT script is retired because generic authentication
+failure does not establish tenant isolation or SQL injection prevention.
+
+The evidence is scoped to exact tested revisions and disposable configurations.
+No claim of SOC 2, GDPR, HIPAA or FedRAMP compliance or certification follows.
+Production deployment configuration, operator provisioning, all ingress paths,
+and release authorization remain independent obligations.

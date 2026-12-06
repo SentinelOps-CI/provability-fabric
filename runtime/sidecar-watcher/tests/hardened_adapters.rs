@@ -6,7 +6,7 @@
 use sidecar_watcher::effects::{EffectSignature, EffectType, EffectsAllowList};
 
 #[test]
-fn test_http_get_adapter_hardening() {
+fn test_http_get_exact_registry_membership() {
     let mut allow_list = EffectsAllowList::new();
     let effect = EffectSignature::new(EffectType::HttpGet, "https://example.com/api".to_string());
     assert!(allow_list.allow_effect(effect).is_ok());
@@ -18,7 +18,7 @@ fn test_http_get_adapter_hardening() {
 }
 
 #[test]
-fn test_file_read_adapter_hardening() {
+fn test_file_read_exact_registry_membership() {
     let mut allow_list = EffectsAllowList::new();
     let effect = EffectSignature::new(EffectType::FileRead, "/var/data/readme.txt".to_string());
     assert!(allow_list.allow_effect(effect).is_ok());
