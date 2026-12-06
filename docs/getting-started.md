@@ -29,7 +29,13 @@ cd provability-fabric
 
 # Build the CLI
 cd core/cli/pf && go build -o pf . && cd ../../..
-./core/cli/pf/pf --help            # Windows: core\cli\pf\pf.exe
+./core/cli/pf/pf --help
+```
+
+Native Windows (Command Prompt), from the repository root:
+
+```bat
+cd core\cli\pf && go build -o pf.exe . && cd ..\..\.. && core\cli\pf\pf.exe --help
 ```
 
 After building, run `bash scripts/test-new-user.sh --minimal` (Linux/macOS) or `scripts\test-new-user.bat --minimal` (native Windows Command Prompt) for an isolated first-run check. Alternatively, run the [minimal installer](guides/reuse-and-extend.md#install-modes), which builds SpecDoc if present and executes this check automatically.

@@ -29,8 +29,14 @@ git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
 # Requires Go 1.23+ (see core/cli/pf/go.mod)
 cd core/cli/pf && go build -o pf . && cd ../../..
-# Run from the repository root; on Windows the output is pf.exe
+# Run from the repository root
 ./core/cli/pf/pf --help
+```
+
+For a native Windows manual build, use Command Prompt from the repository root:
+
+```bat
+cd core\cli\pf && go build -o pf.exe . && cd ..\..\.. && core\cli\pf\pf.exe --help
 ```
 
 The minimal build above is intended for public contributors and does not initialize the external standards. CERT-V1 and TRACE-REPLAY-KIT workflows need authorized access; see [external dependencies](external/README.md). Run `make dev-standards` only for work requiring those standards, with appropriate access. The minimal build does not establish evidence/replay qualification.

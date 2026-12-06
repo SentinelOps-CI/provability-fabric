@@ -143,14 +143,19 @@ The public repository can be cloned without initializing submodules. CERT-V1 and
 
 ### Option 1 — Install script
 
+Linux/macOS:
+
 ```bash
 git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-
-# Linux / macOS (minimal public CLI + bundle setup; Go 1.23+)
 ./scripts/install.sh --minimal
+```
 
-# Windows (Command Prompt; minimal native CLI + bundle setup)
+Native Windows (Command Prompt):
+
+```bat
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
+cd provability-fabric
 scripts\install.bat --minimal
 ```
 
@@ -174,15 +179,14 @@ See [local-workflows.md](docs/dev/local-workflows.md) for the launch matrix, por
 git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
 
-cd core/cli/pf
-go build -o pf .    # Windows: pf.exe
-export PATH="$PATH:$(pwd)"          # Linux / macOS
-# Windows (cmd):  set PATH=%PATH%;%CD%
-# Windows (PS):   $env:PATH += ";$PWD"
+cd core/cli/pf && go build -o pf . && cd ../../..
+./core/cli/pf/pf init my-agent
+```
 
-cd ../../..
-./core/cli/pf/pf init my-agent      # Windows: core\cli\pf\pf.exe init my-agent
+Native Windows (Command Prompt), from the repository root:
 
+```bat
+cd core\cli\pf && go build -o pf.exe . && cd ..\..\.. && core\cli\pf\pf.exe init my-agent
 ```
 
 Optional proof build (requires Lean 4):

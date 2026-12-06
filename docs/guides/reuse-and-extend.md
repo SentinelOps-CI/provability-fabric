@@ -41,16 +41,20 @@ Use this path if you only need to author specification bundles and run the CLI (
 ```bash
 # From repository root
 cd core/cli/pf && go build -o pf . && cd ../../..
-# Windows: output is pf.exe; add the directory to PATH
-
 # Create a new agent bundle from the default template
 ./core/cli/pf/pf init my-agent
-# Windows (cmd): core\cli\pf\pf.exe init my-agent
 
 # Edit bundles/my-agent/spec.yaml and bundles/my-agent/proofs/ as needed
 
 # Pack the bundle (no signing)
 ./core/cli/pf/pf bundle pack bundles/my-agent -o my-agent.tar.gz
+```
+
+Native Windows (Command Prompt), from the repository root:
+
+```bat
+cd core\cli\pf && go build -o pf.exe . && cd ..\..\.. && core\cli\pf\pf.exe init my-agent
+core\cli\pf\pf.exe bundle pack bundles\my-agent -o my-agent.tar.gz
 ```
 
 No config file is required for CLI-only usage. Optional: use `~/.config/provability-fabric/config.yaml` or `./provability-fabric.yaml` for project-level settings; see [Configuration](../reference/configuration.md).
