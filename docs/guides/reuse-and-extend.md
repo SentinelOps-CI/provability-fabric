@@ -57,15 +57,13 @@ No config file is required for CLI-only usage. Optional: use `~/.config/provabil
 
 ### Verify minimal install
 
-Run:
+From the repository root after building the CLI, run:
 
 ```bash
-./core/cli/pf/pf --help
-./core/cli/pf/pf init test-agent
-./core/cli/pf/pf bundle pack bundles/test-agent -o /tmp/test-agent.tar.gz
+bash scripts/test-new-user.sh --minimal
 ```
 
-See also [scripts/test-new-user.sh](https://github.com/SentinelOps-CI/provability-fabric/blob/main/scripts/test-new-user.sh) (and `.bat` on Windows) with minimal mode.
+In native Windows Command Prompt, run `scripts\test-new-user.bat --minimal`. Both use a fresh temporary workspace, validate the required bundle files and unsigned archive members, and preserve existing user bundles. The minimal installers run this check automatically.
 
 ## Standard reuse (CLI + Rust workspace)
 
@@ -111,11 +109,11 @@ The install scripts support three modes:
 
 | Mode | Flag / env | Behavior |
 |------|------------|----------|
-| **minimal** | `--minimal` or `INSTALL_MODE=minimal` | Build CLI and optional SpecDoc source if present; create `bundles` dir; no Rust, Node, or optional Python |
-| **standard** | `--standard` or `INSTALL_MODE=standard` | Build CLI + `cargo build --workspace`; no full Python/Node stacks |
-| **full** | `--full` or `INSTALL_MODE=full` (default) | Current behavior: CLI, Rust, Python deps, Node where used |
+| **minimal** | `--minimal` or `INSTALL_MODE=minimal` | Build CLI and SpecDoc if present; create `bundles` directory and run isolated CLI smoke; no Rust, Node or Python installation |
+| **standard** | `--standard` or `INSTALL_MODE=standard` | Minimal steps plus `cargo build --workspace` and optional repository Lean template build when Lake is available |
+| **full** | `--full` or `INSTALL_MODE=full` (default) | Standard steps plus selected Python requirements and console npm dependencies when Node is available |
 
-Make targets: `make install-minimal`, `make install-standard`, `make install-full`. Default `make install` uses full.
+Make targets: `make install-minimal`, `make install-standard`, `make install-full`. Default `make install` uses full. Selected build or dependency failures return nonzero; absent optional Node or Lake is explicitly reported as skipped. Standard/full modes may need platform-specific libraries and additional toolchains. Actual end-to-end standard/full installation is not qualified by the minimal installer checks; prefer Linux/WSL for broader development.
 
 ## Adding adapters
 
@@ -153,4 +151,4 @@ See root [README](https://github.com/SentinelOps-CI/provability-fabric/blob/main
 
 ## First-run verification
 
-Scripts `scripts/test-new-user.sh` (Linux/macOS) and `scripts/test-new-user.bat` (Windows) provide selected first-run smoke checks. Required command failures, missing outputs, and invalid archives return a nonzero exit status; unavailable optional components are explicitly reported as `SKIP`. Linux standard/full smoke also runs selected Rust tests and attempts the Lean template build when Lake is available. The native Windows script checks CLI/bundle behavior in every mode; it does not execute Lean or Rust tests. These smoke checks do not establish full installation, deployment, or standards-dependent qualification. For scoped component tests and standards-dependent gates, see [Contributing](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md).
+Scripts `scripts/test-new-user.sh` (Linux/macOS) and `scripts/test-new-user.bat` (Windows) provide selected first-run smoke checks. Required command failures, missing outputs, and invalid archives return a nonzero exit status; unavailable optional components are explicitly reported as `SKIP`. Unix standard/full smoke also runs selected Rust tests and attempts the repository Lean template build when Lake is available. The native Windows script checks CLI/bundle behavior in every mode; it does not execute Lean or Rust tests. These smoke checks do not establish full installation, deployment, or standards-dependent qualification. For scoped component tests and standards-dependent gates, see [Contributing](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md).

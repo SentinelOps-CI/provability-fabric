@@ -149,18 +149,14 @@ cd provability-fabric
 
 # Linux / macOS (minimal public CLI + bundle setup; Go 1.23+)
 ./scripts/install.sh --minimal
-./scripts/test-new-user.sh --minimal
 
 # Windows (Command Prompt; minimal native CLI + bundle setup)
 scripts\install.bat --minimal
-scripts\test-new-user.bat --minimal
 ```
 
 Git Bash on Windows can mis-handle paths and execution; prefer **cmd** or **PowerShell** for `install.bat` / `test-new-user.bat`. For Git Bash issues: `bash scripts/windows-troubleshoot.sh`.
 
-The commands above qualify only the minimal CLI/bundle path. Use `--standard` or
-`--full` with the additional toolchains and dependencies described below;
-neither mode is a production or private-standards qualification.
+The minimal installer builds the CLI and SpecDoc (if present), then runs an isolated unsigned-bundle smoke check. In addition to Git and Go 1.23+, the scripts use standard platform utilities including `tar`; native Windows uses `tar.exe` and PowerShell. Use [standard or full mode](docs/guides/reuse-and-extend.md#install-modes) for selected additional development dependencies. No installation mode establishes production deployment, proof verification or private-standards qualification.
 
 ### Option 2 — Compose (Make wrappers)
 
