@@ -95,9 +95,10 @@ Optional crates (egress-firewall, core/sdk/rust, etc.) need extra deps; see root
 
 See [Install modes](#install-modes) below.
 
-## Full install (all components)
+## Full development install (selected components)
 
-For the complete platform (all Go services, console, ledger, bench tooling):
+For the broadest development installation supported by the scripts (additional
+services and deployment qualification remain separate):
 
 - Linux/macOS: `./scripts/install.sh` or `./scripts/install.sh --full`
 - Windows: `scripts\install.bat` or `set INSTALL_MODE=full` then `scripts\install.bat`
@@ -110,7 +111,7 @@ The install scripts support three modes:
 
 | Mode | Flag / env | Behavior |
 |------|------------|----------|
-| **minimal** | `--minimal` or `INSTALL_MODE=minimal` | Build CLI only; create `bundles` dir; no Rust, Node, or optional Python |
+| **minimal** | `--minimal` or `INSTALL_MODE=minimal` | Build CLI and optional SpecDoc source if present; create `bundles` dir; no Rust, Node, or optional Python |
 | **standard** | `--standard` or `INSTALL_MODE=standard` | Build CLI + `cargo build --workspace`; no full Python/Node stacks |
 | **full** | `--full` or `INSTALL_MODE=full` (default) | Current behavior: CLI, Rust, Python deps, Node where used |
 
