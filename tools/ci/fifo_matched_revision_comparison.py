@@ -123,8 +123,15 @@ def main():
             raise RuntimeError("toolchain or release profile differs")
         report["toolchain_sha256"] = next(iter(toolchain_hashes))
         report["cargo_profile_sha256"] = next(iter(release_profile_hashes))
-        report["rustc"] = required(["rustc", "--version", "--verbose"])
-        report["cargo"] = required(["cargo", "--version"])
+        report["compiler_versions"] = {
+            name: {
+                "rustc": required(["rustc", "--version", "--verbose"], cwd=root),
+                "cargo": required(["cargo", "--version"], cwd=root),
+            }
+            for name, root in roots.items()
+        }
+        if len({v["rustc"] for v in report["compiler_versions"].values()}) != 1:
+            raise RuntimeError("Rust compiler versions differ")
         report["host"] = required(["uname", "-a"])
         report["lscpu"] = required(["lscpu"])
         if hasattr(os, "sched_getaffinity"):
