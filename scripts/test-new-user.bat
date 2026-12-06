@@ -40,10 +40,14 @@ if not exist "%WORK%\bundle.tar.gz" goto fail
 for %%G in ("%WORK%\bundle.tar.gz") do if %%~zG EQU 0 goto fail
 tar.exe -tzf "%WORK%\bundle.tar.gz" > "%WORK%\archive-members.txt"
 if errorlevel 1 goto fail
-findstr /L /X /C:"spec.yaml" "%WORK%\archive-members.txt" >nul || goto fail
-findstr /L /X /C:"spec.md" "%WORK%\archive-members.txt" >nul || goto fail
-findstr /L /X /C:"proofs/Spec.lean" /C:"proofs\Spec.lean" "%WORK%\archive-members.txt" >nul || goto fail
-findstr /L /X /C:"proofs/lakefile.lean" /C:"proofs\lakefile.lean" "%WORK%\archive-members.txt" >nul || goto fail
+REM bsdtar may display a Windows backslash with an additional escape.
+REM Accept only the exact expected members, with the supported display separators.
+powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $members = @(Get-Content -LiteralPath (Join-Path $env:WORK 'archive-members.txt')); foreach ($name in @('spec.yaml','spec.md','proofs/Spec.lean','proofs/lakefile.lean')) { $win = $name.Replace('/', [string][char]92); $escaped = $win.Replace([string][char]92, ([string][char]92 + [string][char]92)); if (($members -cnotcontains $name) -and ($members -cnotcontains $win) -and ($members -cnotcontains $escaped)) { Write-Error ('Missing archive member: ' + $name); exit 1 } }; exit 0"
+if errorlevel 1 (
+    echo Archive members:
+    type "%WORK%\archive-members.txt"
+    goto fail
+)
 if not "%MODE%"=="minimal" (
     if exist "%ROOT%\cmd\specdoc\specdoc.exe" (
         echo INFO: optional SpecDoc binary present - not executed
