@@ -17,6 +17,20 @@ It supplies no production approval, runtime security measurement, or
 release evidence. The workflow does not prevent tag creation or manual
 GitHub Release publication: separate administrative controls are required.
 
+The separate GHCR image publisher in `.github/workflows/multiarch-build.yaml`
+is triggered by version tags as well as ordinary development events. Its
+matrix-resolution job now fails before image builds on `v*` tag pushes, so
+the updated workflow refuses version-tagged publication. Main-branch pushes,
+scheduled runs and manual dispatches retain their existing image-publication
+behavior; this is not a registry-wide publication shutdown.
+
+The tag guard applies only when GitHub executes the updated workflow.
+An unprotected tag pointing to an older revision can execute historical
+publishing logic. Protected release references and authorization at the
+publication boundary are still needed for a repository-wide guarantee.
+The separate manually dispatched updates registry publisher and manually
+published GitHub Releases remain outside this containment workflow.
+
 ## Required subsequent implementation
 
 The trusted release policy must identify mandatory obligations independently
