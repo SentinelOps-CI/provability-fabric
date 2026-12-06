@@ -9,6 +9,12 @@ on:
       - 'core/evidence/**'
       - 'adapters/pcs/**'
       - 'spec-templates/v1/**'
+      - 'scripts/install.sh'
+      - 'scripts/install-dev.sh'
+      - 'scripts/test_installer_contract.py'
+      - 'Makefile'
+      - 'scripts/proto.mk'
+      - 'cmd/specdoc/**'
       - 'scripts/test-new-user.sh'
       - 'scripts/test_new_user_contract.py'
       - '.github/workflows/public-onboarding.yml'
@@ -19,6 +25,12 @@ on:
       - 'core/evidence/**'
       - 'adapters/pcs/**'
       - 'spec-templates/v1/**'
+      - 'scripts/install.sh'
+      - 'scripts/install-dev.sh'
+      - 'scripts/test_installer_contract.py'
+      - 'Makefile'
+      - 'scripts/proto.mk'
+      - 'cmd/specdoc/**'
       - 'scripts/test-new-user.sh'
       - 'scripts/test_new_user_contract.py'
       - '.github/workflows/public-onboarding.yml'
@@ -28,8 +40,25 @@ permissions:
 
 jobs:
   public-cli:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    name: Public CLI (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+          - platform: macos-arm64
+            runner: macos-15
+            goos: darwin
+            goarch: arm64
     env:
       EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -74,9 +103,16 @@ jobs:
           printf 'GOCACHE=%s\n' "$(mktemp -d "$RUNNER_TEMP/pf-buildcache.XXXXXXXX")" >> "$GITHUB_ENV"
           go version
           uname -sm
+          test "$(go env GOOS)" = '${{ matrix.goos }}'
+          test "$(go env GOARCH)" = '${{ matrix.goarch }}'
+          test "$(go env GOHOSTOS)" = '${{ matrix.goos }}'
+          test "$(go env GOHOSTARCH)" = '${{ matrix.goarch }}'
       - name: Exercise smoke-script regression controls
         working-directory: public-source
         run: python3 scripts/test_new_user_contract.py -v
+      - name: Exercise installer regression controls
+        working-directory: public-source
+        run: python3 scripts/test_installer_contract.py -v
       - name: Build CLI from public dependencies
         working-directory: public-source/core/cli/pf
         run: go build -mod=readonly -o pf .
@@ -86,3 +122,6 @@ jobs:
       - name: Run CLI unit tests
         working-directory: public-source/core/cli/pf
         run: go test -mod=readonly -count=1 ./...
+      - name: Execute actual minimal installer
+        working-directory: public-source
+        run: bash scripts/install.sh --minimal
