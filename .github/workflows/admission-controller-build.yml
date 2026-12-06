@@ -3,7 +3,7 @@ name: Admission Controller Locked Build
 
 on:
   pull_request:
-    branches: [main, security/admission-controller-aligned-k8s-20261130]
+    branches: [main, security/admission-controller-aligned-k8s-20261130, security/combined-rust-ledger-qualification-20261129]
     paths:
       - "runtime/admission-controller/**"
       - "charts/pf-enforce/**"

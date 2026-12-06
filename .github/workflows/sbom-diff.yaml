@@ -11,7 +11,7 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-    branches: [main]
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
   release:
     types: [published]
 
@@ -32,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           SYFT_DIR="$(mktemp -d)"
-          curl -sSL -o "$SYFT_DIR/syft.tgz" \
+          curl -fsSL -o "$SYFT_DIR/syft.tgz" \
             "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
           tar -xzf "$SYFT_DIR/syft.tgz" -C "$SYFT_DIR"
           SYFT_BIN="$(find "$SYFT_DIR" -type f -name syft | head -1)"
@@ -72,7 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           GRYPE_DIR="$(mktemp -d)"
-          curl -sSL -o "$GRYPE_DIR/grype.tgz" \
+          curl -fsSL -o "$GRYPE_DIR/grype.tgz" \
             "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_amd64.tar.gz"
           tar -xzf "$GRYPE_DIR/grype.tgz" -C "$GRYPE_DIR"
           GRYPE_BIN="$(find "$GRYPE_DIR" -type f -name grype | head -1)"
@@ -80,11 +80,29 @@ jobs:
           sudo install -m 0755 "$GRYPE_BIN" /usr/local/bin/grype
           grype version
 
-      - name: Scan for vulnerabilities
+      - name: Scan for vulnerabilities and retain exact findings
         run: |
-          # .grype.yaml documents approved exceptions for transitive deps on this branch.
-          grype sbom:./sbom.json --fail-on critical
-          echo "No critical vulnerabilities found"
+          set -euo pipefail
+          out="$RUNNER_TEMP/sbom-security-evidence"
+          mkdir -p "$out"
+          git rev-parse HEAD > "$out/checkout.txt"
+          sha256sum sbom.json .grype.yaml > "$out/input-sha256.txt"
+          grype version > "$out/grype-version.txt"
+          status=0
+          grype sbom:./sbom.json --fail-on critical -o json > "$out/scan.json" 2> "$out/scan.stderr" || status=$?
+          printf '%s\n' "$status" > "$out/scan.exit"
+          jq -e 'type == "object" and (.matches | type == "array") and ((.ignoredMatches // []) | type == "array")' "$out/scan.json" > /dev/null
+          jq '{reported: (.matches | length), ignored: ((.ignoredMatches // []) | length), severities: ([.matches[].vulnerability.severity] | group_by(.) | map({severity: .[0], count: length}))}' "$out/scan.json" | tee "$out/summary.json"
+          test "$status" -eq 0
+          jq -e '[.matches[] | select(.vulnerability.severity == "Critical")] | length == 0' "$out/scan.json" > /dev/null
+          echo "Critical threshold satisfied under configured Grype policy; see retained findings."
+      - name: Retain scan report and inputs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-security-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sbom-security-evidence/
+          if-no-files-found: error
 
   license-check:
     name: License Compliance Check
@@ -150,7 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           SYFT_DIR="$(mktemp -d)"
-          curl -sSL -o "$SYFT_DIR/syft.tgz" \
+          curl -fsSL -o "$SYFT_DIR/syft.tgz" \
             "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
           tar -xzf "$SYFT_DIR/syft.tgz" -C "$SYFT_DIR"
           SYFT_BIN="$(find "$SYFT_DIR" -type f -name syft | head -1)"
@@ -163,45 +181,28 @@ jobs:
           name: sbom-${{ github.sha }}
           path: .
 
-      - name: Generate baseline SBOM
+      - name: Validate version-aware inventory comparison
+        run: python3 -m unittest discover -s tests -p test_sbom_inventory.py -v
+
+      - name: Generate baseline SBOM in separate worktree
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          # Generate SBOM for the base branch
-          git checkout ${{ github.event.pull_request.base.sha }}
-          syft . -o json --file baseline-sbom.json
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/sbom-baseline" "$BASE_SHA"
+          syft "dir:$RUNNER_TEMP/sbom-baseline" -o json --file "$RUNNER_TEMP/baseline-sbom.json"
 
-      - name: Compare SBOMs
+      - name: Compare complete package identities
         run: |
-          # Compare current SBOM with baseline
-          echo "📊 SBOM Diff Analysis"
-          echo "====================="
+          set -euo pipefail
+          python3 tools/ci/sbom_inventory.py "$RUNNER_TEMP/baseline-sbom.json" sbom.json > "$RUNNER_TEMP/sbom-diff.json"
+          jq '{baseline_count,current_count,added: (.added|length),removed: (.removed|length)}' "$RUNNER_TEMP/sbom-diff.json"
 
-          # Extract package names from both SBOMs
-          CURRENT_PACKAGES=$(cat sbom.json | jq -r '.artifacts[].name' | sort | uniq)
-          BASELINE_PACKAGES=$(cat baseline-sbom.json | jq -r '.artifacts[].name' | sort | uniq)
-
-          # Find new packages
-          NEW_PACKAGES=$(comm -23 <(echo "$CURRENT_PACKAGES") <(echo "$BASELINE_PACKAGES"))
-          REMOVED_PACKAGES=$(comm -13 <(echo "$CURRENT_PACKAGES") <(echo "$BASELINE_PACKAGES"))
-
-          if [ -n "$NEW_PACKAGES" ]; then
-            echo "🆕 New packages added:"
-            echo "$NEW_PACKAGES"
-            
-            # Check licenses for new packages
-            for pkg in $NEW_PACKAGES; do
-              LICENSE=$(cat sbom.json | jq -r --arg pkg "$pkg" '.artifacts[] | select(.name == $pkg) | .licenses[0].value // "Unknown"')
-              echo "  $pkg: $LICENSE"
-            done
-          fi
-
-          if [ -n "$REMOVED_PACKAGES" ]; then
-            echo "🗑️  Packages removed:"
-            echo "$REMOVED_PACKAGES"
-          fi
-
-          if [ -z "$NEW_PACKAGES" ] && [ -z "$REMOVED_PACKAGES" ]; then
-            echo "✅ No package changes detected"
-          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom-version-location-diff-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sbom-diff.json
+          if-no-files-found: error
 
   compliance-report:
     name: Compliance Report
@@ -210,8 +211,8 @@ jobs:
     if: >-
       always() &&
       needs.generate-sbom.result == 'success' &&
-      needs.security-scan.result != 'failure' &&
-      needs.license-check.result != 'failure'
+      needs.security-scan.result == 'success' &&
+      needs.license-check.result == 'success'
     permissions:
       contents: read
       issues: write
@@ -284,7 +285,7 @@ jobs:
 
             ✅ SBOM generated successfully
             ✅ No GPL licenses detected
-            ✅ No high/critical vulnerabilities found`;
+            Critical threshold satisfied under the configured Grype policy; high-severity and ignored findings may remain. Consult the retained scan evidence.`;
 
             github.rest.issues.createComment({
               issue_number: context.issue.number,

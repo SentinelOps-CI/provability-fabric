@@ -95,3 +95,20 @@ Unsigned HTTP certificate storage now uses the same bounded original-byte parser
 ### Bounded query and dedicated verification-root contract
 
 Search and packet requests now share a 64 KiB strict JSON parser; duplicate and case-aliased fields, unknown fields, nulls, malformed pagination, inverted time intervals and unknown monitor filters reject before storage access. Omitted tenant remains authenticated-tenant scope. The configured JWKS endpoint must be dedicated to evidence verification: at most 32 distinct public Ed25519 keys with unique non-whitespace IDs, optional use=sig and alg=EdDSA, optional key_ops=[verify]. Duplicate JSON fields, private key fields, mixed key types, aliases of public material and noncanonical base64url reject the entire snapshot. Optional JWK metadata outside the explicit profile is incompatible and must be reviewed before rollout. The Go verifier still relies on the standard library's signature verification; this change does not establish key generation quality. Detached validation retains existing signature semantics and explicitly labels schema checking as partial and proof verification as not performed. HTTP signed issuance remains unavailable; operator trust-root configuration does not independently establish provenance or entitlement.
+
+### Runtime authority and indexed record consistency
+
+The serving schema is explicitly public.certificates. Migration and serving
+queries use that qualified relation, and tenant transactions set a local
+built-in-first search path. Startup rejects role switching, nonlogin roles,
+CREATEROLE/CREATEDB/REPLICATION, any explicit role membership, database-owner
+membership, and nonordinary or inherited certificate relations, in addition
+to prior RLS and effective table-privilege checks. Existing installations with
+custom certificate schemas or group-based runtime grants need explicit
+migration review. The administrator remains trusted; startup is not a
+continuous attestation of privileges. The independent disposable mutation
+test exercises role drift, an extra permissive policy, and temporary-table
+shadowing on a reused pooled connection. Reads compare decoded tenant,
+session, policy hash and monitor fields with their database index columns;
+inconsistent records fail instead of returning mislabeled evidence. This
+is not full historical certificate integrity or proof validation.

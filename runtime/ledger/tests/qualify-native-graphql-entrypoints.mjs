@@ -502,6 +502,39 @@ try {
     assert.equal((await submit(port, signedB)).status, 200);
     assert.equal(await db.retrievalReceipt.count(), 2);
   }, { PF_RETRIEVAL_RECEIPT_KEYS_JSON: receiptTrust }));
+  await check("receipt admission bounds pre-auth requests and prevents persistence", () => runProfile("production", "dist/index.js", 18409, async port => {
+    const start = performance.now();
+    const before = await db.retrievalReceipt.count();
+    for (let i = 0; i < 120; i++) {
+      const response = await submit(port, { tenant: "untrusted-" + i });
+      assert.equal(response.status, 400, "admitted malformed receipt " + i);
+      await response.text();
+    }
+    const blocked = signedReceipt("external-a", receiptA.privateKey);
+    const denied = await submit(port, blocked);
+    assert.equal(denied.status, 429);
+    assert.deepEqual(await denied.json(), { error: "Receipt admission rate exceeded" });
+    assert(Number(denied.headers.get("retry-after")) > 0);
+    // A malformed JSON request must also be rejected before the parser.
+    const malformed = await fetch("http://127.0.0.1:" + port + "/receipts", {
+      method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "192.0.2.1" },
+      body: "{", signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(malformed.status, 429);
+    await malformed.text();
+    assert(performance.now() - start < 60_000, "rate-limit fixture crossed a window");
+    assert.equal(await db.retrievalReceipt.count(), before);
+    assert.equal(await db.retrievalReceipt.count({ where: { receiptId: blocked.receipt_id } }), 0);
+    const health = await fetch("http://127.0.0.1:" + port + "/health", { signal: AbortSignal.timeout(5000) });
+    assert.equal(health.status, 200);
+    await health.text();
+  }, { PF_RETRIEVAL_RECEIPT_KEYS_JSON: receiptTrust }));
+  await check("receipt admission recovers after a new serving process", () => runProfile("production", "dist/index.js", 18409, async port => {
+    const replay = await submit(port, signedA);
+    assert.equal(replay.status, 200);
+    await replay.text();
+    assert.equal(await db.retrievalReceipt.count(), 2);
+  }, { PF_RETRIEVAL_RECEIPT_KEYS_JSON: receiptTrust }));
   // Positive authorization uses the actual compiled Rust sidecar listener.
   const sidecarBinary = process.env.PF_LEDGER_SIDECAR_BIN;
   assert(sidecarBinary, "actual sidecar binary required");
@@ -772,4 +805,4 @@ try {
   }
 }
 console.log(JSON.stringify({ checks, jwksRequests, productionTransport: process.env.PF_LEDGER_CONTAINER_IMAGE ? "image-default-command" : "native" }));
-assert(checks.length === 60 && checks.every(c => c.pass), "native entrypoint qualification failed");
+assert(checks.length === 62 && checks.every(c => c.pass), "native entrypoint qualification failed");
