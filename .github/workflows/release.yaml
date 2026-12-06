@@ -10,8 +10,10 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/release.yaml"
+      - ".github/workflows/multiarch-build.yaml"
       - "tools/ci/release_preflight.py"
       - "tests/test_release_preflight.py"
+      - "tests/test_release_publication_guard.py"
       - "tools/ci/release_evidence_model.py"
       - "tests/test_release_evidence_model.py"
       - "tools/ci/github_run_evidence.py"
@@ -68,6 +70,8 @@ jobs:
           persist-credentials: false
       - name: Exercise executable rejection and provenance contract
         run: python3 -m unittest discover -s tests -p test_release_preflight.py -v
+      - name: Check version-tag image publication fence (static source contract)
+        run: python3 -m unittest discover -s tests -p test_release_publication_guard.py -v
       - name: Test abstract evidence decision model (synthetic only)
         run: python3 -m unittest discover -s tests -p test_release_evidence_model.py -v
       - name: Exercise GitHub run evidence verifier negative controls
