@@ -1,87 +1,73 @@
 @echo off
-setlocal enabledelayedexpansion
-REM Modes: minimal | standard | full. Set TEST_MODE or pass --minimal, --standard, --full
-if "%1" neq "" set TEST_MODE=%1
-if "%TEST_MODE%"=="" set TEST_MODE=full
-if "%TEST_MODE%"=="--minimal" set TEST_MODE=minimal
-if "%TEST_MODE%"=="--standard" set TEST_MODE=standard
-if "%TEST_MODE%"=="--full" set TEST_MODE=full
+setlocal EnableExtensions DisableDelayedExpansion
+REM Native Windows CLI smoke only. Rust subset has a separate CI gate; Lean uses WSL.
+set "MODE=%TEST_MODE%"
+if not defined MODE set "MODE=full"
+if not "%~1"=="" set "MODE=%~1"
+if not "%~2"=="" goto invalid
+if "%MODE%"=="--minimal" set "MODE=minimal"
+if "%MODE%"=="--standard" set "MODE=standard"
+if "%MODE%"=="--full" set "MODE=full"
+if not "%MODE%"=="minimal" if not "%MODE%"=="standard" if not "%MODE%"=="full" goto invalid
 
-echo Testing new user experience (mode: %TEST_MODE%)...
-
-REM Test 1: Check if CLI builds and works
-echo 📋 Test 1: CLI Build and Help
-if exist "core\cli\pf\pf.exe" (
-    echo ✅ CLI binary exists
-) else (
-    echo ❌ CLI binary not found
+for %%R in ("%~dp0..") do set "ROOT=%%~fR"
+set "PF=%ROOT%\core\cli\pf\pf.exe"
+if not exist "%PF%" (
+    echo FAIL: CLI binary missing. 1>&2
     exit /b 1
 )
-
-REM Test 2: Check if init command works
-echo 📋 Test 2: Agent Initialization
-set TEST_AGENT=test-new-user-agent
-if exist "bundles\%TEST_AGENT%" (
-    rmdir /s /q "bundles\%TEST_AGENT%"
+REM Only clean a directory successfully created by this invocation.
+set "WORK=%TEMP%\pf-onboarding-%RANDOM%-%RANDOM%-%RANDOM%"
+mkdir "%WORK%" || exit /b 1
+set "PUSHED="
+echo Checking native Windows CLI smoke...
+xcopy "%ROOT%\spec-templates\v1" "%WORK%\spec-templates\v1\" /E /I /Q /Y >nul
+if errorlevel 1 goto fail
+pushd "%WORK%" || goto fail
+set "PUSHED=1"
+"%PF%" --help
+if errorlevel 1 goto fail
+"%PF%" init test-new-user-agent
+if errorlevel 1 goto fail
+set "BUNDLE=bundles\test-new-user-agent"
+for %%F in (spec.yaml spec.md proofs\Spec.lean proofs\lakefile.lean) do (
+    if not exist "%BUNDLE%\%%F" goto fail
+    for %%G in ("%BUNDLE%\%%F") do if %%~zG EQU 0 goto fail
 )
-
-.\core\cli\pf\pf.exe init %TEST_AGENT%
-
-if exist "bundles\%TEST_AGENT%" (
-    echo ✅ Agent bundle created
-) else (
-    echo ❌ Agent bundle not created
+"%PF%" bundle pack "%BUNDLE%" -o "%WORK%\bundle.tar.gz"
+if errorlevel 1 goto fail
+if not exist "%WORK%\bundle.tar.gz" goto fail
+for %%G in ("%WORK%\bundle.tar.gz") do if %%~zG EQU 0 goto fail
+tar.exe -tzf "%WORK%\bundle.tar.gz" > "%WORK%\archive-members.txt"
+if errorlevel 1 goto fail
+findstr /L /X /C:"spec.yaml" "%WORK%\archive-members.txt" >nul || goto fail
+findstr /L /X /C:"spec.md" "%WORK%\archive-members.txt" >nul || goto fail
+findstr /L /X /C:"proofs/Spec.lean" /C:"proofs\Spec.lean" "%WORK%\archive-members.txt" >nul || goto fail
+findstr /L /X /C:"proofs/lakefile.lean" /C:"proofs\lakefile.lean" "%WORK%\archive-members.txt" >nul || goto fail
+if not "%MODE%"=="minimal" (
+    if exist "%ROOT%\cmd\specdoc\specdoc.exe" (
+        echo INFO: optional SpecDoc binary present - not executed
+    ) else (
+        echo SKIP: optional SpecDoc binary absent
+    )
+)
+popd
+set "PUSHED="
+rmdir /s /q "%WORK%"
+if exist "%WORK%" (
+    echo FAIL: temporary workspace cleanup failed. 1>&2
     exit /b 1
 )
+echo SKIP: Lean and Rust checks outside native CLI smoke scope.
+echo PASS: required native Windows CLI smoke checks (%MODE%); not full platform qualification.
+exit /b 0
 
-REM Test 3: Check if required files are present
-echo 📋 Test 3: Required Files Check
-if exist "bundles\%TEST_AGENT%\spec.yaml" (
-    echo ✅ spec.yaml exists
-) else (
-    echo ❌ spec.yaml missing
-    exit /b 1
-)
+:invalid
+echo FAIL: invalid mode or arguments. 1>&2
+exit /b 1
 
-if exist "bundles\%TEST_AGENT%\spec.md" (
-    echo ✅ spec.md exists
-) else (
-    echo ❌ spec.md missing
-    exit /b 1
-)
-
-if exist "bundles\%TEST_AGENT%\proofs\Spec.lean" (
-    echo ✅ proofs\Spec.lean exists
-) else (
-    echo ❌ proofs\Spec.lean missing
-    exit /b 1
-)
-
-if exist "bundles\%TEST_AGENT%\proofs\lakefile.lean" (
-    echo ✅ proofs\lakefile.lean exists
-) else (
-    echo ❌ proofs\lakefile.lean missing
-    exit /b 1
-)
-
-REM Test 4: Check if CLI commands work
-echo 📋 Test 4: CLI Commands
-.\core\cli\pf\pf.exe --help >nul 2>&1
-if %errorlevel% equ 0 (
-    echo ✅ CLI help command works
-) else (
-    echo ❌ CLI help command failed
-    exit /b 1
-)
-
-if "%TEST_MODE%" neq "minimal" (
-    echo Test 5: SpecDoc CLI
-    if exist "cmd\specdoc\specdoc.exe" (echo SpecDoc CLI exists) else (echo SpecDoc CLI not found - optional)
-)
-if "%TEST_MODE%"=="minimal" (
-    echo Test 5: Bundle pack
-    core\cli\pf\pf.exe bundle pack bundles\test-new-user-agent -o %TEMP%\test-new-user-agent.tar.gz 2>nul && echo Bundle pack works || echo Bundle pack skipped
-)
-
-echo.
-echo All tests passed for mode: %TEST_MODE%. See docs\guides\reuse-and-extend.md 
+:fail
+echo FAIL: native Windows CLI smoke failed. 1>&2
+if defined PUSHED popd
+rmdir /s /q "%WORK%"
+exit /b 1
