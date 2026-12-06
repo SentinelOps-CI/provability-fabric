@@ -36,7 +36,7 @@ esac
 class SmokeContract(unittest.TestCase):
     def run_case(self, failure='', mode='--minimal'):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             script = root / 'scripts/test-new-user.sh'
             script.parent.mkdir()
             shutil.copyfile(SCRIPT, script)
