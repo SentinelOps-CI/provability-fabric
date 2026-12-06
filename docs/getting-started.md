@@ -8,6 +8,8 @@ Provability Fabric connects **specs and Lean proofs** (where present) to **runti
 
 ## Prerequisites
 
+For Step 1, Git and Go 1.23+ suffice for compilation. The optional minimal installer and smoke also need platform archive utilities (`tar` on Unix; `tar.exe` and PowerShell on native Windows). Rust, Node, Docker and Make are for the additional workflows below.
+
 | Tool | Notes |
 |------|--------|
 | Git | Clone the public repository; initialize external standards only with authorized access when needed |
@@ -29,6 +31,8 @@ cd provability-fabric
 cd core/cli/pf && go build -o pf . && cd ../../..
 ./core/cli/pf/pf --help            # Windows: core\cli\pf\pf.exe
 ```
+
+For an isolated first-run functional check, run `bash scripts/test-new-user.sh --minimal` or, in native Windows Command Prompt, `scripts\test-new-user.bat --minimal`. Alternatively use the minimal installer for your platform, which also builds SpecDoc if present and runs that smoke check. See [installation modes](guides/reuse-and-extend.md#install-modes).
 
 The CLI build is the intended public entry point. It does not qualify the evidence/replay workflows. For multi-module development, see the [contribution guide](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md).
 
