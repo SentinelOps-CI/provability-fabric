@@ -769,4 +769,4 @@ try {
   }
 }
 console.log(JSON.stringify({ checks, jwksRequests, productionTransport: process.env.PF_LEDGER_CONTAINER_IMAGE ? "image-default-command" : "native" }));
-assert(checks.length === 58 && checks.every(c => c.pass), "native entrypoint qualification failed");
+assert(checks.length === 60 && checks.every(c => c.pass), "native entrypoint qualification failed");
