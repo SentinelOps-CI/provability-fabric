@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Bash installer qualification
+
+on:
+  pull_request:
+    branches: [main, fix/onboarding-smoke-strict]
+    paths:
+      - 'scripts/install.sh'
+      - 'scripts/install-dev.sh'
+      - 'scripts/test_installer_contract.py'
+      - 'scripts/test-new-user.sh'
+      - 'core/cli/pf/**'
+      - 'core/evidence/**'
+      - 'adapters/pcs/**'
+      - 'cmd/specdoc/**'
+      - 'spec-templates/v1/**'
+      - '.github/workflows/bash-installer.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/install.sh'
+      - 'scripts/install-dev.sh'
+      - 'scripts/test_installer_contract.py'
+      - 'scripts/test-new-user.sh'
+      - 'core/cli/pf/**'
+      - 'core/evidence/**'
+      - 'adapters/pcs/**'
+      - 'cmd/specdoc/**'
+      - 'spec-templates/v1/**'
+      - '.github/workflows/bash-installer.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          submodules: false
+      - name: Verify candidate and syntax
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          bash -n scripts/install.sh
+          bash -n scripts/install-dev.sh
+          bash -n scripts/test-new-user.sh
+      - name: Execute installer contract regression controls
+        run: python3 scripts/test_installer_contract.py -v
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/cli/pf/go.mod
+          cache: false
+      - name: Execute actual minimal installer
+        run: |
+          go version
+          bash scripts/install.sh --minimal
+      - name: Verify Make minimal caller
+        run: make install-minimal
