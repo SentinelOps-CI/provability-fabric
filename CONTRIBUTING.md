@@ -144,7 +144,7 @@ CI: optional path-filtered job `.github/workflows/test-windows.yml` runs that sa
 
 ### Minimal checks
 
-- **CLI version**: `./core/cli/pf/pf --version` (or `core\cli\pf\pf.exe --version` on Windows) from the repo root after building the CLI.
+- **CLI help**: `./core/cli/pf/pf --help` (or `core\cli\pf\pf.exe --help` on Windows) from the repo root after building the CLI.
 - **CLI unit tests**: From `core/cli/pf`, run `go test ./...`
 
 ### Standard (plus Rust)
