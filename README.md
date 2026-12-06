@@ -135,27 +135,33 @@ Full PCS documentation lives at [docs/pcs/README.md](docs/pcs/README.md).
 
 ## Quick start
 
-**Canonical path (3 clicks):** [Getting started (15 min)](docs/getting-started.md) → [Local workflows](docs/dev/local-workflows.md) → [Deployment guide](docs/guides/deployment-guide.md) when you need production trust-chain env.
+**Canonical path (3 clicks):** [Getting started](docs/getting-started.md) → [Local workflows](docs/dev/local-workflows.md) → [Deployment guide](docs/guides/deployment-guide.md) when you need production trust-chain env.
 
 Prefer Make / Compose targets from those docs over ad-hoc scripts. Longer product concepts: [guides/getting-started.md](docs/guides/getting-started.md).
 
+The public repository can be cloned without initializing submodules. CERT-V1 and TRACE-REPLAY-KIT are documented as private upstream repositories; standards-dependent workflows need authorized access. See [external dependencies](external/README.md) before running `make dev-standards`. The CLI-only build below is the intended starting point for contributors without that access; it is not a qualification of evidence validation or replay.
+
 ### Option 1 — Install script
 
+Linux/macOS:
+
 ```bash
-git clone --recurse-submodules https://github.com/SentinelOps-CI/provability-fabric
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-make dev-standards   # optional: verify CERT-V1 + TRACE-REPLAY-KIT pins
+./scripts/install.sh --minimal
+```
 
-# Linux / macOS
-./scripts/install.sh
-./scripts/test-new-user.sh
+Native Windows (Command Prompt):
 
-# Windows (Command Prompt is recommended for install scripts)
-scripts\install.bat
-scripts\test-new-user.bat
+```bat
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
+cd provability-fabric
+scripts\install.bat --minimal
 ```
 
 Git Bash on Windows can mis-handle paths and execution; prefer **cmd** or **PowerShell** for `install.bat` / `test-new-user.bat`. For Git Bash issues: `bash scripts/windows-troubleshoot.sh`.
+
+The minimal installer builds the CLI and SpecDoc (if present), then runs an isolated unsigned-bundle smoke check. In addition to Git and Go 1.23+, the scripts use standard platform utilities including `tar`; native Windows uses `tar.exe` and PowerShell. Use [standard or full mode](docs/guides/reuse-and-extend.md#install-modes) for selected additional development dependencies. No installation mode establishes production deployment, proof verification or private-standards qualification.
 
 ### Option 2 — Compose (Make wrappers)
 
@@ -170,25 +176,28 @@ See [local-workflows.md](docs/dev/local-workflows.md) for the launch matrix, por
 ### Option 3 — Build the CLI from source
 
 ```bash
-git clone --recurse-submodules https://github.com/SentinelOps-CI/provability-fabric
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-make dev-standards   # optional: verify CERT-V1 + TRACE-REPLAY-KIT pins
 
-cd core/cli/pf
-go build -o pf .    # Windows: pf.exe
-export PATH="$PATH:$(pwd)"          # Linux / macOS
-# Windows (cmd):  set PATH=%PATH%;%CD%
-# Windows (PS):   $env:PATH += ";$PWD"
-
-cd ../../..
-./pf init my-agent                  # Windows: pf.exe init my-agent
-
-cd spec-templates/v1/proofs
-lake build                          # requires Lean 4
-cd ../../..
-
-python tests/trust_fire_orchestrator.py
+cd core/cli/pf && go build -o pf . && cd ../../..
+./core/cli/pf/pf init my-agent
 ```
+
+Native Windows (Command Prompt), from the repository root:
+
+```bat
+cd core\cli\pf && go build -o pf.exe . && cd ..\..\.. && core\cli\pf\pf.exe init my-agent
+```
+
+Optional proof build (requires Lean 4):
+
+```bash
+cd spec-templates/v1/proofs
+lake build
+cd ../../..
+```
+
+The historical `tests/trust_fire_orchestrator.py` simulation is not an integration or security qualification; see [CONTRIBUTING.md](CONTRIBUTING.md) for scoped tests.
 
 **Kubernetes:** use Helm charts under [`charts/`](charts/) and [`runtime/admission-controller/deploy/`](runtime/admission-controller/deploy/) with values suited to your cluster.
 
@@ -200,7 +209,7 @@ python tests/trust_fire_orchestrator.py
 |---------|-----------|
 | **Minimal** | [Go 1.23+](https://go.dev/dl/) (`core/cli/pf/go.mod`). Lean optional for proofs. No Docker/Node/Rust required for bare CLI. |
 | **CLI + Rust runtime** | Go + [Rust](https://rustup.rs/) (see `rust-toolchain.toml`). Docker/Node optional. |
-| **Full stack** | Go, Python 3.8+, Node 18+, Rust, Docker; Lean and kubectl optional. |
+| **Full stack** | Go, Python 3.8+, Node 20+, Rust, Docker; Lean and kubectl optional. |
 
 **Data retention manager (if used):** PostgreSQL, S3, BigQuery, and Python deps (`psycopg2-binary`, `boto3`, `google-cloud-bigquery`, `pandas`, `pyarrow`, `pyyaml`) as required by your deployment.
 
@@ -247,11 +256,10 @@ Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and [Co
 **Typical dev loop:**
 
 ```bash
-git clone --recurse-submodules https://github.com/SentinelOps-CI/provability-fabric
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-make dev-standards   # optional: verify CERT-V1 + TRACE-REPLAY-KIT pins
 
-cd core/cli/pf && go build -o pf . && cd ../..
+cd core/cli/pf && go build -o pf . && cd ../../..
 # Optional: cmd/specdoc and other Go tools as needed
 
 # Python test deps (install where requirements.txt exists), for example:
@@ -263,8 +271,6 @@ cd core/cli/pf && go build -o pf . && cd ../..
 
 cd console && npm install && npm start   # optional UI at http://localhost:3000
 cd ..
-
-python tests/trust_fire_orchestrator.py
 ```
 
 ---

@@ -53,11 +53,11 @@ help:
 	@$(ECHOOK) "  make demo-setup      - Setup demo data and policies"
 	@$(ECHOOK) ""
 	@$(ECHOOK) "Platform:"
-	@$(ECHOOK) "  make install         - Install platform locally (full mode)"
+	@$(ECHOOK) "  make install         - Selected development dependencies (full mode)"
 	@$(ECHOOK) "  make install-dev     - Path-aware install (SCOPE=auto|go|node|python|rust|all)"
 	@$(ECHOOK) "  make install-minimal - CLI + bundles only (Go required)"
 	@$(ECHOOK) "  make install-standard - CLI + Rust workspace"
-	@$(ECHOOK) "  make install-full    - Full install (all Python/Node deps)"
+	@$(ECHOOK) "  make install-full    - Selected full-mode development dependencies"
 	@$(ECHOOK) "  make go-work         - Init local go.work from go.work.example"
 	@$(ECHOOK) "  make validate-certs  - Validate all CERT-V1 certificates"
 	@$(ECHOOK) "  make submodules      - Init/update external standards submodules"
@@ -347,22 +347,22 @@ SCOPE ?= auto
 install-dev:
 	@$(ECHOOK) "Installing path-aware dev deps (SCOPE=$(SCOPE))..."
 	bash scripts/install-dev.sh --scope=$(SCOPE)
-	@$(ECHOOK) "install-dev completed (use SCOPE=all for full bootstrap)"
+	@$(ECHOOK) "PASS: selected install-dev steps; not full platform qualification"
 
 install-minimal:
 	@$(ECHOOK) "Installing (minimal: CLI + bundles only)..."
 	./scripts/install.sh --minimal
-	@$(ECHOOK) "Minimal install completed. See docs/guides/reuse-and-extend.md"
+	@$(ECHOOK) "PASS: selected minimal installation steps; see docs/guides/reuse-and-extend.md"
 
 install-standard:
 	@$(ECHOOK) "Installing (standard: CLI + Rust workspace)..."
 	./scripts/install.sh --standard
-	@$(ECHOOK) "Standard install completed. See docs/guides/reuse-and-extend.md"
+	@$(ECHOOK) "PASS: selected standard installation steps; not full platform qualification"
 
 install-full:
-	@$(ECHOOK) "Installing (full: all components)..."
+	@$(ECHOOK) "Installing selected full-mode development dependencies..."
 	./scripts/install.sh --full
-	@$(ECHOOK) "Platform installed successfully"
+	@$(ECHOOK) "PASS: selected full-mode installation steps; not full platform qualification"
 
 validate-certs:
 	@$(ECHOOK) "🔍 Validating CERT-V1 certificates..."

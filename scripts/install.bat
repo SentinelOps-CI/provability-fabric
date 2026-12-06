@@ -1,114 +1,140 @@
 @echo off
-REM Provability-Fabric Installation Script for Windows
-REM Modes: minimal (CLI + bundles), standard (+ Rust), full (all). Set INSTALL_MODE or pass first arg.
+setlocal EnableExtensions DisableDelayedExpansion
+REM Install selected native development components, not a deployed platform.
+set "MODE=%INSTALL_MODE%"
+if not defined MODE set "MODE=full"
+if not "%~1"=="" set "MODE=%~1"
+if not "%~2"=="" goto invalid
+if "%MODE%"=="--minimal" set "MODE=minimal"
+if "%MODE%"=="--standard" set "MODE=standard"
+if "%MODE%"=="--full" set "MODE=full"
+if not "%MODE%"=="minimal" if not "%MODE%"=="standard" if not "%MODE%"=="full" goto invalid
 
-if "%1" neq "" set INSTALL_MODE=%1
-if "%INSTALL_MODE%"=="" set INSTALL_MODE=full
-if "%INSTALL_MODE%"=="--minimal" set INSTALL_MODE=minimal
-if "%INSTALL_MODE%"=="--standard" set INSTALL_MODE=standard
-if "%INSTALL_MODE%"=="--full" set INSTALL_MODE=full
-
-echo Setting up Provability-Fabric development environment (mode: %INSTALL_MODE%)...
-
-REM Check prerequisites
-echo Checking prerequisites...
-
-where go >nul 2>&1
-if %errorlevel% neq 0 (
-    echo Go is not installed. Please install Go 1.21+ from https://golang.org/dl/
-    exit /b 1
+where go.exe >nul 2>&1 || goto missing_go
+if not "%MODE%"=="minimal" (
+    where cargo.exe >nul 2>&1 || goto missing_cargo
 )
-
-if "%INSTALL_MODE%"=="full" (
-    where python >nul 2>&1
-    if %errorlevel% neq 0 (
-        echo Python is not installed. Please install Python 3.8+ for full install.
-        exit /b 1
-    )
+if "%MODE%"=="full" (
+    where python.exe >nul 2>&1 || goto missing_python
 )
+for %%R in ("%~dp0..") do set "ROOT=%%~fR"
+set "WORK=%TEMP%\pf-install-%RANDOM%-%RANDOM%-%RANDOM%"
+mkdir "%WORK%" || exit /b 1
+pushd "%ROOT%" || goto fail_before_push
+echo Installing native development components (%MODE%)...
 
-if "%INSTALL_MODE%" neq "minimal" (
-    where cargo >nul 2>&1
-    if %errorlevel% neq 0 (
-        echo Rust/cargo not found. Install from https://rustup.rs/ for standard/full install.
-        exit /b 1
-    )
-)
-
-where node >nul 2>&1
-if %errorlevel% neq 0 (set NODE_AVAILABLE=false) else (set NODE_AVAILABLE=true)
-
-echo Prerequisites check completed
-
-REM Build CLI tools
-echo Building CLI tools...
-cd core\cli\pf
-go build -o pf.exe .
-echo Built pf CLI tool
-cd ..\..\..
-
+REM Fresh staging prevents a stale executable satisfying a failed build.
+call :build "%ROOT%\core\cli\pf" pf.exe
+if errorlevel 1 goto fail
 if not exist bundles mkdir bundles
+if not exist bundles goto fail
+echo PASS: CLI build
 
 if exist "cmd\specdoc\main.go" (
-    cd cmd\specdoc
-    go build -o specdoc.exe .
-    echo Built specdoc CLI tool
-    cd ..\..
-)
-
-if "%INSTALL_MODE%"=="standard" goto build_rust
-if "%INSTALL_MODE%"=="full" goto build_rust
-goto test_basic
-:build_rust
-echo Building Rust workspace...
-cargo build --workspace 2>nul
-if %errorlevel% neq 0 echo Rust workspace build had warnings or partial failure
-goto test_basic
-
-:test_basic
-REM Full-only: Python and Node
-if "%INSTALL_MODE%" neq "full" goto do_test
-echo Installing Python dependencies...
-if exist "tests\integration\requirements.txt" pip install -r tests\integration\requirements.txt
-if exist "tests\proof-fuzz\requirements.txt" pip install -r tests\proof-fuzz\requirements.txt
-if exist "tools\compliance\requirements.txt" pip install -r tools\compliance\requirements.txt
-if exist "tools\insure\requirements.txt" pip install -r tools\insure\requirements.txt
-if exist "tools\proofbot\requirements.txt" pip install -r tools\proofbot\requirements.txt
-if "%NODE_AVAILABLE%"=="true" if exist "console\package.json" (
-    cd console
-    npm install --no-audit --no-fund
-    cd ..
-    echo Installed console dependencies
-)
-
-:do_test
-echo Testing basic functionality...
-if not exist "core\cli\pf\pf.exe" (echo pf CLI not found & exit /b 1)
-core\cli\pf\pf.exe --help >nul 2>&1
-echo pf CLI is working
-core\cli\pf\pf.exe init test-agent
-echo Agent initialization works
-
-where lake >nul 2>&1
-if %errorlevel% equ 0 (
-    echo Testing Lean build...
-    cd spec-templates\v1\proofs
-    lake build >nul 2>&1
-    echo Lean build works
-    cd ..\..\..
+    call :build "%ROOT%\cmd\specdoc" specdoc.exe
+    if errorlevel 1 goto fail
+    echo PASS: SpecDoc build
 ) else (
-    echo Lean 4 not found, skipping Lean build test
+    echo SKIP: optional SpecDoc source absent
 )
+if not "%MODE%"=="minimal" (
+    cargo.exe build --workspace
+    if errorlevel 1 goto fail
+    echo PASS: Rust workspace build
+)
+if "%MODE%"=="full" (
+    for %%F in (tests\integration\requirements.txt tests\proof-fuzz\requirements.txt tools\compliance\requirements.txt tools\insure\requirements.txt tools\proofbot\requirements.txt) do (
+        if exist "%%F" (
+            python.exe -m pip install -r "%%F"
+            if errorlevel 1 goto fail
+        )
+    )
+    if exist "console\package.json" (
+        where node.exe >nul 2>&1
+        if errorlevel 1 (
+            echo SKIP: optional console dependencies - Node.js absent
+        ) else (
+            where npm >nul 2>&1 || goto fail
+            pushd console || goto fail
+            call npm install --no-audit --no-fund
+            if errorlevel 1 (
+                popd
+                goto fail
+            )
+            popd
+            echo PASS: console dependencies
+        )
+    ) else (
+        echo SKIP: optional console source absent
+    )
+)
+call scripts\test-new-user.bat --minimal
+if errorlevel 1 goto fail
+if not "%MODE%"=="minimal" (
+    where lake.exe >nul 2>&1
+    if errorlevel 1 (
+        echo SKIP: optional Lean toolchain absent
+    ) else (
+        pushd spec-templates\v1\proofs || goto fail
+        lake.exe build
+        if errorlevel 1 (
+            popd
+            goto fail
+        )
+        popd
+        echo PASS: Lean template build
+    )
+) else (
+    echo SKIP: Lean and Rust outside minimal installation scope
+)
+popd
+rmdir /s /q "%WORK%"
+if exist "%WORK%" (
+    echo FAIL: temporary workspace cleanup failed. 1>&2
+    exit /b 1
+)
+echo PASS: selected native development installation steps (%MODE%); not full platform qualification.
+echo See docs\guides\reuse-and-extend.md and CONTRIBUTING.md for scoped tests.
+exit /b 0
 
-if exist "bundles\test-agent" rmdir /s /q bundles\test-agent
+:build
+pushd "%~1" || exit /b 1
+go.exe build -o "%WORK%\%~2" .
+if errorlevel 1 (
+    popd
+    exit /b 1
+)
+if not exist "%WORK%\%~2" (
+    popd
+    exit /b 1
+)
+for %%F in ("%WORK%\%~2") do if %%~zF EQU 0 (
+    popd
+    exit /b 1
+)
+move /y "%WORK%\%~2" "%~1\%~2" >nul
+if errorlevel 1 (
+    popd
+    exit /b 1
+)
+popd
+exit /b 0
 
-echo.
-echo Installation completed successfully (mode: %INSTALL_MODE%)
-echo.
-echo Next steps:
-echo 1. Add the CLI to your PATH: set PATH=%%PATH%%;%%CD%%\core\cli\pf
-echo 2. Initialize an agent: core\cli\pf\pf.exe init my-agent
-if "%INSTALL_MODE%"=="full" echo 3. Run tests: python tests\trust_fire_orchestrator.py
-echo.
-echo For minimal/standard/full modes see docs\guides\reuse-and-extend.md
-echo For Lean 4 proofs: cd spec-templates\v1\proofs ^&^& lake build 
+:invalid
+echo FAIL: invalid mode or arguments. 1>&2
+exit /b 1
+:missing_go
+echo FAIL: Go 1.23+ required. 1>&2
+exit /b 1
+:missing_cargo
+echo FAIL: Rust/cargo required for standard/full. 1>&2
+exit /b 1
+:missing_python
+echo FAIL: Python required for full dependency install. 1>&2
+exit /b 1
+:fail
+popd
+:fail_before_push
+rmdir /s /q "%WORK%"
+echo FAIL: native development installation failed. 1>&2
+exit /b 1
