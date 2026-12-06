@@ -48,8 +48,9 @@ if [[ "$mode" != minimal ]]; then
         printf 'SKIP: optional SpecDoc binary absent\n'
     fi
     if command -v lake >/dev/null 2>&1; then
-        (cd "$bundle/proofs" && lake build) || fail 'Lean build failed'
-        printf 'PASS: Lean bundle build\n'
+        # The repository template references vendored libraries by relative path.
+        (cd "$root/spec-templates/v1/proofs" && lake build) || fail 'Lean build failed'
+        printf 'PASS: Lean repository template build\n'
     else
         printf 'SKIP: optional Lean toolchain absent\n'
     fi
