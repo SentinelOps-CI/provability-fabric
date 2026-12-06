@@ -2,7 +2,7 @@
 name: Imported native npm tree qualification
 on:
   pull_request:
-    branches: [security/consolidated-authority-integration-20261202]
+    branches: [security/consolidated-authority-integration-20261202, security/combined-rust-ledger-qualification-20261129]
     paths:
       - '.github/workflows/npm-imported-native-qualification.yml'
       - 'package*.json'
