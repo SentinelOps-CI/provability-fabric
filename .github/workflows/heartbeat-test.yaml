@@ -8,6 +8,7 @@ on:
     paths:
       - "runtime/sidecar-watcher/**"
       - "runtime/attestor/**"
+      - "runtime/shared/heartbeat.rs"
       - ".github/workflows/heartbeat-test.yaml"
       - "tools/ci/install_kube_ci_tools.sh"
   workflow_dispatch:
@@ -20,6 +21,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -62,6 +66,14 @@ jobs:
 
       - name: Deploy attestor service
         run: |
+          set -euo pipefail
+          key="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$key"
+          disabled_key="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$disabled_key"
+          keys="$(printf '[{"capsule_hash":"test-capsule-hash","key":"%s"},{"capsule_hash":"no-heartbeat-hash","key":"%s"}]' "$key" "$disabled_key")"
+          kubectl create secret generic heartbeat-attestor-keys --from-literal=keys="$keys"
+          kubectl create secret generic heartbeat-sidecar-key --from-literal=key="$key"
           cat <<EOF | kubectl apply -f -
           apiVersion: apps/v1
           kind: Deployment
@@ -86,6 +98,11 @@ jobs:
                   env:
                   - name: REDIS_URL
                     value: "redis://redis-master:6379"
+                  - name: PF_ATTESTOR_CAPSULE_KEYS
+                    valueFrom:
+                      secretKeyRef:
+                        name: heartbeat-attestor-keys
+                        key: keys
                   resources:
                     requests:
                       memory: "64Mi"
@@ -131,6 +148,11 @@ jobs:
                 value: "test-capsule-hash"
               - name: ENABLE_HEARTBEAT
                 value: "true"
+              - name: PF_HEARTBEAT_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: heartbeat-sidecar-key
+                    key: key
               - name: BUDGET_LIMIT
                 value: "100.0"
               - name: SPAM_SCORE_LIMIT
@@ -161,11 +183,11 @@ jobs:
 
           # Test liveness endpoint
           echo "Testing liveness endpoint..."
-          response=$(curl -s http://localhost:8080/liveness/test-capsule-hash)
+          response=$(curl -fsS http://localhost:8080/liveness/test-capsule-hash)
           echo "Liveness response: $response"
 
           # Check if alive
-          alive=$(echo "$response" | jq -r '.alive')
+          alive=$(echo "$response" | jq -er 'if (.alive | type) == "boolean" then (.alive | tostring) else error("invalid liveness response") end')
           if [ "$alive" != "true" ]; then
             echo "Liveness check failed - pod not alive"
             exit 1
@@ -191,11 +213,11 @@ jobs:
           PF_PID=$!
           sleep 5
 
-          response=$(curl -s http://localhost:8080/liveness/test-capsule-hash)
+          response=$(curl -fsS http://localhost:8080/liveness/test-capsule-hash)
           echo "Liveness response after attestor failure: $response"
 
-          alive=$(echo "$response" | jq -r '.alive')
-          if [ "$alive" = "true" ]; then
+          alive=$(echo "$response" | jq -er 'if (.alive | type) == "boolean" then (.alive | tostring) else error("invalid liveness response") end')
+          if [ "$alive" != "false" ]; then
             echo "Liveness should be false after attestor failure"
             exit 1
           fi
@@ -244,11 +266,11 @@ jobs:
           PF_PID=$!
           sleep 5
 
-          response=$(curl -s http://localhost:8080/liveness/no-heartbeat-hash)
+          response=$(curl -fsS http://localhost:8080/liveness/no-heartbeat-hash)
           echo "Liveness response for no-heartbeat pod: $response"
 
-          alive=$(echo "$response" | jq -r '.alive')
-          if [ "$alive" = "true" ]; then
+          alive=$(echo "$response" | jq -er 'if (.alive | type) == "boolean" then (.alive | tostring) else error("invalid liveness response") end')
+          if [ "$alive" != "false" ]; then
             echo "Liveness should be false for pod without heartbeat"
             exit 1
           fi

@@ -19,6 +19,7 @@ from .bound_snapshot import MAX_CONTENT, grant_for, identity, ledger_key, scope,
 from .effect_protocol import canonical, decode, digest, MAX_MESSAGE
 from .signed_protocol import SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, SNAPSHOT_LEDGER_ACK, public_key, sign, verify
 from .snapshot_ledger_protocol import ack_payload
+from .kernel_approval import approval_binding
 from .snapshot_monitor_protocol import monitor_binding, validate_config, verify_observation
 from .snapshot_policy import decision, validate_policy
 from .snapshot_socket import read_frame, write_frame
@@ -176,7 +177,7 @@ def serve(cfg):
                 bytes.fromhex(authority["receipt_public"]), allowed,
                 registry_sha256=authority["registry_sha256"], resource_map_digest=authority["resource_map_digest"],
                 policy_digest=authority["policy_digest"], ledger_public=public_key(private),
-                **monitor_binding(authority)) != authority:
+                **monitor_binding(authority), **approval_binding(authority)) != authority:
         raise ValueError("ledger authority mismatch")
     validate_policy(policy, allowed)
     if digest(policy) != authority["policy_digest"] or ledger_key(authority) is None:

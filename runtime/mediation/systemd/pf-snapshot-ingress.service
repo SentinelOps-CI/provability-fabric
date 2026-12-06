@@ -1,0 +1,26 @@
+[Unit]
+Description=Provability Fabric bounded snapshot ingress
+After=network.target
+
+[Service]
+Type=simple
+User=pf-snapshot-coordinator
+Group=pf-snapshot-coordinator
+WorkingDirectory=/opt/pf-snapshot
+Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -s -m runtime.mediation.snapshot_ingress /etc/pf-snapshot/ingress.json
+RuntimeDirectory=pf-snapshot-ingress
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/pf-snapshot/coordinator
+RestrictAddressFamilies=AF_UNIX AF_INET
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

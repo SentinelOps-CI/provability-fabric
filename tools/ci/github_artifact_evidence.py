@@ -11,7 +11,6 @@ import hmac
 from http.client import HTTPException
 import json
 import re
-import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -66,12 +65,13 @@ def verify_metadata(policy, metadata):
     return size
 
 
-def verify_archive(policy, size, stream):
+def _verify_archive(policy, size, stream, *, capture):
     """Stream the ZIP bytes, enforcing exact size and independently pinned hash."""
     policy.validate()
     _check(type(size) is int and 0 < size <= MAX_ARCHIVE, "invalid archive size")
     digest = hashlib.sha256()
     count = 0
+    content = bytearray() if capture else None
     while True:
         chunk = stream.read(min(65536, size - count + 1))
         _check(type(chunk) is bytes, "invalid archive stream")
@@ -80,9 +80,15 @@ def verify_archive(policy, size, stream):
         count += len(chunk)
         _check(count <= size, "archive exceeds declared size")
         digest.update(chunk)
+        if content is not None:
+            content.extend(chunk)
     _check(count == size, "truncated archive")
     _check(hmac.compare_digest(digest.hexdigest(), policy.sha256), "archive digest mismatch")
-    return digest.hexdigest()
+    return bytes(content) if capture else digest.hexdigest()
+
+
+def verify_archive(policy, size, stream):
+    return _verify_archive(policy, size, stream, capture=False)
 
 
 class _RejectRedirect(HTTPRedirectHandler):
@@ -109,32 +115,13 @@ def _signed_url(value):
     return value
 
 
-def _open_metadata(opener, request, *, just_uploaded):
-    """Retry only publication-lag 404s for a caller's newly uploaded artifact."""
-    delays = (1, 2, 4, 8) if just_uploaded else ()
-    for attempt in range(len(delays) + 1):
-        try:
-            return opener.open(request, timeout=20)
-        except HTTPError as exc:
-            status = exc.code
-            exc.close()
-            if status == 404 and attempt < len(delays):
-                time.sleep(delays[attempt])
-                continue
-            # Fixed stage and numeric HTTP status only; no URL or response body.
-            raise EvidenceError(f"artifact retrieval failed: metadata_transport (HTTP {status})") from None
-
-
-def retrieve(policy, token, *, just_uploaded=False):
+def _retrieve(policy, token, *, capture):
     """Read authenticated API metadata, then hash the archive via a separate
     credential-free HTTPS request. Never log signed URLs or bearer credentials.
-    Set just_uploaded only for a freshly finalized upload; all identity and
-    byte checks still apply, and non-404 failures are never retried.
     """
     policy.validate()
     _check(isinstance(token, str) and bool(token) and not any(c.isspace() for c in token),
            "missing or invalid API credential")
-    _check(type(just_uploaded) is bool, "invalid upload retry mode")
     opener = build_opener(_RejectRedirect())
     base = (f"https://api.github.com/repos/{policy.repository}/actions/artifacts/"
             f"{policy.artifact_id}")
@@ -142,8 +129,7 @@ def retrieve(policy, token, *, just_uploaded=False):
                "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "pf-artifact-verifier"}
     stage = "metadata_transport"
     try:
-        with _open_metadata(opener, Request(base, headers=headers),
-                            just_uploaded=just_uploaded) as response:
+        with opener.open(Request(base, headers=headers), timeout=20) as response:
             _check(response.status == 200, "unexpected metadata status")
             data = response.read(MAX_METADATA + 1)
             _check(len(data) <= MAX_METADATA, "oversized metadata")
@@ -156,7 +142,9 @@ def retrieve(policy, token, *, just_uploaded=False):
                 raise EvidenceError("expected signed archive redirect")
         except HTTPError as exc:
             try:
-                _check(exc.code == 302, "unexpected archive redirect status")
+                if exc.code != 302:
+                    # Let the outer HTTP handler redact the stage and status.
+                    raise
                 url = _signed_url(exc.headers.get("Location"))
             finally:
                 exc.close()
@@ -168,8 +156,27 @@ def retrieve(policy, token, *, just_uploaded=False):
         ) as response:
             _check(response.status == 200, "unexpected archive status")
             stage = "archive_read"
-            return verify_archive(policy, size, response)
-    except (URLError, OSError, HTTPException, UnicodeError, json.JSONDecodeError):
+            return _verify_archive(policy, size, response, capture=capture)
+    except HTTPError as exc:
+        # The numeric status is useful for distinguishing access, missing
+        # metadata and server errors. No header or URL crosses this boundary.
+        code = exc.code
+        exc.close()
+        status = str(code) if type(code) is int and 100 <= code <= 599 else "unknown"
+        raise EvidenceError("artifact retrieval failed: " + stage + " HTTP " + status) from None
+    except EvidenceError:
+        raise
+    except (URLError, OSError, HTTPException, ValueError, RecursionError):
         # Only fixed stage labels are exposed. Never interpolate the exception,
         # headers, response body, URL, or credentials into diagnostic messages.
         raise EvidenceError("artifact retrieval failed: " + stage) from None
+
+
+def retrieve(policy, token):
+    """Return the verified digest, retaining no archive bytes."""
+    return _retrieve(policy, token, capture=False)
+
+
+def retrieve_bytes(policy, token):
+    """Return bounded immutable bytes only after identity and digest checks."""
+    return _retrieve(policy, token, capture=True)

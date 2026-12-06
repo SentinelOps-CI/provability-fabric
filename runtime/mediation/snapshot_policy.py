@@ -6,6 +6,7 @@ spam classifier or assumption monitor. The policy digest binds both roles
 and their stores to one static policy version.
 """
 from .effect_protocol import ID, digest
+from .snapshot_refusal import PolicyRefusal
 
 MAX_BUDGET = 10**12
 MAX_SPAM = 1_000_000
@@ -67,9 +68,9 @@ def decision(policy, allowed, request, expected_digest):
     account = limits[request["tenant"]]
     fact = facts[tuple(request[k] for k in SCOPE_FIELDS)]
     if not fact["assumption_ok"] or fact["assumption_epoch"] != account["assumption_epoch"]:
-        raise PermissionError("snapshot assumption refused")
+        raise PolicyRefusal("static_assumption")
     if fact["spam_ppm"] > account["spam_limit_ppm"]:
-        raise PermissionError("snapshot spam limit")
+        raise PolicyRefusal("static_spam")
     return fact["cost"], account["budget"]
 
 
@@ -95,5 +96,5 @@ def charge(db, key, decision, *, existing):
     if row is not None:
         raise ValueError("orphan snapshot charge")
     if cost > budget - used:
-        raise PermissionError("snapshot budget limit")
+        raise PolicyRefusal("budget")
     db.execute("INSERT INTO policy_charges VALUES(?,?,?)", (*key, cost))

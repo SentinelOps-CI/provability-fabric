@@ -52,3 +52,15 @@ the archived Intel and latest failed-run diagnostic data show the
 possibility of continued failure. Retain all failed runs and paired
 diagnostics. Fresh exact-head qualification is required. No change to
 acceptance criteria is authorized by these comparative results.
+
+## Consolidated repeatability: 2026-12-03
+
+Exact head 06e31a9d49b97469ea8cedea2c349b551a2cfbdc, run 47087041441. All 15 original gate observations and 930 paired diagnostic rows were recovered from native job logs; each job reported 6144 bounded traces, ownership checks and 4000 concurrent deliveries. All times below are nanoseconds (median of five original gate trials, median of 31 fresh paired rounds).
+
+| Job / sampled CPU | Gate passes | Original push / pop | Production fresh push / pop | Direct Crossbeam fresh push / pop |
+| --- | ---: | ---: | ---: | ---: |
+| 144185777235 / Xeon Platinum 8370C | 0/5 | 1383551 / 1282381 | 1340254 / 1298192 | 1354236 / 1303099 |
+| 144185777595 / EPYC 9V74 | 5/5 | 372850 / 421212 | 396095 / 434292 | 392880 / 434352 |
+| 144185777756 / EPYC 7763 | 5/5 | 437027 / 483965 | 548435 / 515834 | 540299 / 529569 |
+
+The failure recurs on a second sampled Intel model; this is not a randomized CPU comparison or a causal effect. The direct queue has nearly the same cost on that host, so removing the production wrapper is not a supported fix. Sequential controls are not thread-safe substitutes. No threshold or implementation change. A new independent consumer validates the complete original trial and paired populations, exact nanosecond conversions, native test summaries, external source/run identities and evidence digests. It retains valid failing observations and returns failure; it cannot establish representative hardware. Independent production allocations and a predeclared deployment workload are still needed.

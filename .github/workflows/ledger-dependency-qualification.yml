@@ -7,6 +7,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'scripts/ledger_dependency_audit.mjs'
+      - 'scripts/ledger_dependency_audit.test.mjs'
       - 'core/sdk/typescript/**'
       - 'scripts/qualify_ledger_graphql_http.mjs'
       - 'scripts/verify_ledger_graphql_resolution.cjs'
@@ -22,18 +23,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Exercise audit evidence rejection contracts
+        run: node --test scripts/ledger_dependency_audit.test.mjs
       - name: Check lockfile parity
         run: node scripts/check_npm_lockfile_parity.mjs
       - name: Capture exact advisory reports for both install paths
-        run: node scripts/ledger_dependency_audit.mjs "$RUNNER_TEMP/ledger-audit"
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          node scripts/ledger_dependency_audit.mjs "$RUNNER_TEMP/ledger-audit"
       - name: Upload dependency audit records
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ledger-dependency-audit-${{ github.sha }}-${{ github.run_id }}
+          name: ledger-dependency-audit-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ledger-audit
           if-no-files-found: error
       - name: Require zero high and critical production findings
@@ -45,6 +52,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Build locked ledger image
         run: docker build -t pf-ledger:qualification runtime/ledger
       - name: Verify production image dependency closure and Prisma
@@ -67,6 +75,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

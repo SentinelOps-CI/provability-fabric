@@ -18,8 +18,9 @@ on:
       - "scripts/vendor-mathlib.sh"
       - ".github/workflows/lean-offline.yaml"
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, security/combined-rust-ledger-qualification-20261129]
     paths:
+      - "services/evidence-service/**"
       - "**/*.lean"
       - "**/lakefile.lean"
       - "lean-toolchain"
