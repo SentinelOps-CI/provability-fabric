@@ -1,6 +1,6 @@
-# Getting started (first 15 minutes)
+# Getting started
 
-This is the shortest path from a clean clone to a running local stack. For contribution norms, see [CONTRIBUTING.md](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md). For the full launch matrix, see [dev/local-workflows.md](dev/local-workflows.md).
+Start with a CLI-only build from a clean clone, then choose the local stack and checks needed for your task. Setup time depends on toolchain availability, downloads and hardware. For contribution norms, see [CONTRIBUTING.md](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md). For the full launch matrix, see [dev/local-workflows.md](dev/local-workflows.md).
 
 ## What you get
 
@@ -10,7 +10,7 @@ Provability Fabric connects **specs and Lean proofs** (where present) to **runti
 
 | Tool | Notes |
 |------|--------|
-| Git | Clone with submodules when you need standards/replay |
+| Git | Clone the public repository; initialize external standards only with authorized access when needed |
 | Go 1.23+ | CLI (`core/cli/pf`) |
 | Rust (stable) | See root `rust-toolchain.toml` |
 | Node.js 20+ | Ledger / console |
@@ -19,31 +19,28 @@ Provability Fabric connects **specs and Lean proofs** (where present) to **runti
 
 Windows: prefer **WSL** for SWE-bench / replay harness paths. Native Windows works for CLI, many Rust tests, and Compose.
 
-## Minute 0–5: clone and CLI
+## Step 1: clone and CLI
 
 ```bash
-git clone --recurse-submodules https://github.com/SentinelOps-CI/provability-fabric.git
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-
-# Optional: Go workspace for multi-module local edits
-./scripts/go-work-init.sh          # or: make go-work
-# Windows PowerShell: copy go.work.example go.work
-
-# Path-aware deps from recent changes (or SCOPE=all for full bootstrap)
-make install-dev
 
 # Build the CLI
 cd core/cli/pf && go build -o pf . && cd ../../..
 ./core/cli/pf/pf --help            # Windows: core\cli\pf\pf.exe
 ```
 
-Standards submodules (CERT-V1 / TRACE-REPLAY-KIT) when you need Evidence smoke locally:
+The CLI build is the intended public entry point. It does not qualify the evidence/replay workflows. For multi-module development, see the [contribution guide](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md).
+
+Standards submodules (CERT-V1 / TRACE-REPLAY-KIT) are private upstream dependencies according to the [external dependency guide](https://github.com/SentinelOps-CI/provability-fabric/blob/main/external/README.md). Run the following only for standards-dependent work and with authorized access:
 
 ```bash
-make dev-standards                 # needs STANDARDS_GITHUB_TOKEN if repos are private
+make dev-standards                 # requires authorized upstream access
 ```
 
-## Minute 5–10: wiring and a warm stack
+## Step 2: optional local stack
+
+The evidence and replay components have additional prerequisites, including the external standards. A successful Compose smoke check does not establish full evidence/replay functionality.
 
 ```bash
 make check-wiring                  # compose ports ↔ code defaults
@@ -71,7 +68,7 @@ Stop:
 make down                          # or: docker compose down
 ```
 
-## Minute 10–15: first useful checks
+## Step 3: scoped checks
 
 ```bash
 # Rust workspace smoke (optional; long)
