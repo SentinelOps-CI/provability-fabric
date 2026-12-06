@@ -118,8 +118,18 @@ the signed external tenant in a transaction. Tenant + receipt UUID is the
 idempotency identity; identical replay returns 200, initial committed insert
 201, conflicting signed reuse 409. Only committed responses include
 {contract:"pf-retrieval-receipt-v1",receipt_id,persisted:true}.
-No trust keys means 503, never implicit signature acceptance. Use private
-HTTPS ingress; this is signed producer authentication, not user JWT auth.
+No trust keys means 503 for admitted requests, never implicit signature acceptance.
+Before JSON parsing, signature verification or database access, a fixed-key,
+in-process limiter admits at most 120 POST requests per 60-second fixed window
+across all receipt producers. Excess requests return 429 with Retry-After.
+Malformed and unauthorized requests consume the same budget; the limiter does
+not trust forwarded addresses or unverified tenant names. This is a conservative
+local overload ceiling, not a measured throughput target, distributed quota,
+per-tenant fairness guarantee or a complete denial-of-service defense. An
+untrusted caller reaching the route could exhaust its shared budget; deploy
+behind private authenticated HTTPS ingress with separately qualified upstream
+traffic controls. The budget resets on process restart and each replica has
+its own budget. This is signed producer authentication, not user JWT auth.
 Rotation, retention, durable retry/outbox and deployed producer trust
 provisioning are separate obligations. The new native/image fixture is
 pending execution.

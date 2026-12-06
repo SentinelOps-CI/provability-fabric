@@ -29,9 +29,10 @@ export async function startProductionProfile(): Promise<void> {
     const app = express()
     const port = process.env.PORT || 4000
     app.use(cors())
+    // Receipt admission must precede JSON parsing as well as verification and SQL.
+    registerProductionReceipts(app, prisma, receiptSigners)
     app.use(bodyParser.json())
     registerProductionRestRoutes(app, prisma)
-    registerProductionReceipts(app, prisma, receiptSigners)
     const dispatchMcp = createMcpDispatcher(prisma, createReadPolicyClient(
       process.env.SIDECAR_URL || 'http://localhost:8006',
       'https://' + process.env.AUTH0_DOMAIN + '/',
