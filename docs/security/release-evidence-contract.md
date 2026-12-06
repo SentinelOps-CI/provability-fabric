@@ -19,10 +19,11 @@ GitHub Release publication: separate administrative controls are required.
 
 The separate GHCR image publisher in `.github/workflows/multiarch-build.yaml`
 is triggered by version tags as well as ordinary development events. Its
-matrix-resolution job now fails before image builds on `v*` tag pushes, so
-the updated workflow refuses version-tagged publication. Main-branch pushes,
-scheduled runs and manual dispatches retain their existing image-publication
-behavior; this is not a registry-wide publication shutdown.
+matrix-resolution job now fails before image builds when the workflow
+reference is a `v*` tag, including tag pushes and manual dispatches on that
+tag. Main-branch pushes, scheduled runs and manual dispatches on branch
+references retain their existing image-publication behavior. This is not a
+registry-wide publication shutdown.
 
 The tag guard applies only when GitHub executes the updated workflow.
 An unprotected tag pointing to an older revision can execute historical
