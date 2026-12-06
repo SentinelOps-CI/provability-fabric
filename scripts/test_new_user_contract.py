@@ -64,9 +64,10 @@ class SmokeContract(unittest.TestCase):
                 (tools / name).symlink_to(source)
             for name in ('lake', 'cargo'):
                 tool = tools / name
-                tool.write_text(f'#!/bin/bash\n[[ "$FAIL_AT" != {name} ]]\n')
+                cwd_check = '[[ "$PWD" == "$FIXTURE_ROOT/spec-templates/v1/proofs" ]] || exit 90\n' if name == 'lake' else ''
+                tool.write_text(f'#!/bin/bash\n{cwd_check}[[ "$FAIL_AT" != {name} ]]\n')
                 tool.chmod(0o755)
-            env = dict(os.environ, FAIL_AT=failure, TMPDIR=str(scratch), PATH=str(tools), TEST_MODE='minimal')
+            env = dict(os.environ, FAIL_AT=failure, FIXTURE_ROOT=str(root), TMPDIR=str(scratch), PATH=str(tools), TEST_MODE='minimal')
             result = subprocess.run(['bash', str(script), mode], cwd=root, env=env, text=True, capture_output=True, timeout=20)
             self.assertEqual(sentinel.read_text(), 'preserve me')
             self.assertEqual(list(scratch.iterdir()), [])
