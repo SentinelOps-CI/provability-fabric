@@ -209,7 +209,7 @@ The historical `tests/trust_fire_orchestrator.py` simulation is not an integrati
 |---------|-----------|
 | **Minimal** | [Go 1.23+](https://go.dev/dl/) (`core/cli/pf/go.mod`). Lean optional for proofs. No Docker/Node/Rust required for bare CLI. |
 | **CLI + Rust runtime** | Go + [Rust](https://rustup.rs/) (see `rust-toolchain.toml`). Docker/Node optional. |
-| **Full stack** | Go, Python 3.8+, Node 18+, Rust, Docker; Lean and kubectl optional. |
+| **Full stack** | Go, Python 3.8+, Node 20+, Rust, Docker; Lean and kubectl optional. |
 
 **Data retention manager (if used):** PostgreSQL, S3, BigQuery, and Python deps (`psycopg2-binary`, `boto3`, `google-cloud-bigquery`, `pandas`, `pyarrow`, `pyyaml`) as required by your deployment.
 
