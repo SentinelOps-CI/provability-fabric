@@ -57,15 +57,13 @@ No config file is required for CLI-only usage. Optional: use `~/.config/provabil
 
 ### Verify minimal install
 
-Run:
+Run the isolated smoke from the repository root after building the CLI:
 
 ```bash
-./core/cli/pf/pf --help
-./core/cli/pf/pf init test-agent
-./core/cli/pf/pf bundle pack bundles/test-agent -o /tmp/test-agent.tar.gz
+bash scripts/test-new-user.sh --minimal
 ```
 
-See also [scripts/test-new-user.sh](https://github.com/SentinelOps-CI/provability-fabric/blob/main/scripts/test-new-user.sh) (and `.bat` on Windows) with minimal mode.
+In native Windows Command Prompt, run `scripts\test-new-user.bat --minimal`. Both use a fresh temporary workspace, check the required bundle files and unsigned archive members, and preserve existing user bundles. The minimal installers run these checks automatically.
 
 ## Standard reuse (CLI + Rust workspace)
 
@@ -95,9 +93,9 @@ Optional crates (egress-firewall, core/sdk/rust, etc.) need extra deps; see root
 
 See [Install modes](#install-modes) below.
 
-## Full install (all components)
+## Full-mode development dependency installation
 
-For the complete platform (all Go services, console, ledger, bench tooling):
+For selected development dependencies (not a complete platform deployment):
 
 - Linux/macOS: `./scripts/install.sh` or `./scripts/install.sh --full`
 - Windows: `scripts\install.bat` or `set INSTALL_MODE=full` then `scripts\install.bat`
@@ -110,11 +108,11 @@ The install scripts support three modes:
 
 | Mode | Flag / env | Behavior |
 |------|------------|----------|
-| **minimal** | `--minimal` or `INSTALL_MODE=minimal` | Build CLI only; create `bundles` dir; no Rust, Node, or optional Python |
-| **standard** | `--standard` or `INSTALL_MODE=standard` | Build CLI + `cargo build --workspace`; no full Python/Node stacks |
-| **full** | `--full` or `INSTALL_MODE=full` (default) | Current behavior: CLI, Rust, Python deps, Node where used |
+| **minimal** | `--minimal` or `INSTALL_MODE=minimal` | Build CLI and SpecDoc if present; create `bundles` dir and run isolated CLI smoke; no Rust, Node or Python installation |
+| **standard** | `--standard` or `INSTALL_MODE=standard` | Minimal steps plus `cargo build --workspace` and optional repository Lean template build when Lake is available |
+| **full** | `--full` or `INSTALL_MODE=full` (default) | Standard steps plus selected Python requirements and console npm dependencies when Node is available |
 
-Make targets: `make install-minimal`, `make install-standard`, `make install-full`. Default `make install` uses full.
+Make targets: `make install-minimal`, `make install-standard`, `make install-full`. Default `make install` uses full. A selected build or dependency step that fails returns a nonzero exit; absent optional Node or Lake is explicitly skipped. Standard/full modes may require additional toolchains and platform-specific libraries. Prefer Linux/WSL for broader development and do not treat these scripts as qualification of every service, proof, or deployment. Real platform and mode coverage is determined by the corresponding CI runs, not by the mode name.
 
 ## Adding adapters
 
@@ -152,4 +150,4 @@ See root [README](https://github.com/SentinelOps-CI/provability-fabric/blob/main
 
 ## First-run verification
 
-Scripts `scripts/test-new-user.sh` (Linux/macOS) and `scripts/test-new-user.bat` (Windows) provide selected first-run smoke checks. They do not establish full installation or integration qualification. Inspect individual command results; the existing scripts may report failed or skipped checks without a nonzero exit status. For scoped component tests and standards-dependent gates, see [Contributing](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md).
+Scripts `scripts/test-new-user.sh` (Linux/macOS) and `scripts/test-new-user.bat` (Windows) enforce required CLI checks in every mode. On Unix, standard/full additionally run selected Rust tests and the repository Lean template build if Lake is available; native Windows remains a CLI smoke subset in every mode, with Rust subset tests handled separately. Required failures return nonzero; optional skips are reported explicitly. These checks do not establish full installation, signing, formal proof correctness or integration qualification. For scoped component tests and standards-dependent gates, see [Contributing](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md).
