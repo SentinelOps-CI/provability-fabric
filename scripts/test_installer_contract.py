@@ -139,5 +139,35 @@ class InstallerContract(unittest.TestCase):
                 self.assertEqual(log, "")
 
 
+    def test_make_callers(self):
+        # Exercise the real Make recipes in isolation, replacing only their callees.
+        for target in ("install", "install-minimal", "install-standard", "install-full", "install-dev"):
+            for status in (0, 7):
+                with self.subTest(target=target, callee_status=status):
+                    with tempfile.TemporaryDirectory(prefix="pf make contract ") as directory:
+                        root = Path(directory)
+                        scripts = root / "scripts"
+                        scripts.mkdir()
+                        shutil.copyfile(SCRIPTS.parent / "Makefile", root / "Makefile")
+                        shutil.copyfile(SCRIPTS / "proto.mk", scripts / "proto.mk")
+                        for name in ("install.sh", "install-dev.sh"):
+                            stub = scripts / name
+                            stub.write_text(f"#!/bin/sh\nexit {status}\n")
+                            stub.chmod(0o755)
+                        env = dict(os.environ)
+                        for key in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"):
+                            env.pop(key, None)
+                        result = subprocess.run(["make", "-rR", target, "SCOPE=go"],
+                                                cwd=root, env=env, text=True,
+                                                capture_output=True, timeout=20)
+                        output = result.stdout + result.stderr
+                        if status == 0:
+                            self.assertEqual(result.returncode, 0, output)
+                            self.assertIn("PASS: selected", result.stdout)
+                        else:
+                            self.assertNotEqual(result.returncode, 0, output)
+                            self.assertNotIn("PASS: selected", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
