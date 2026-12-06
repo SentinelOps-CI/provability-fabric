@@ -99,11 +99,11 @@ detect_scopes() {
 
 install_go() {
   echo "==> Go: workspace + CLI"
-  bash scripts/go-work-init.sh
   if ! have_cmd go; then
-    echo "Go not installed; skip CLI build. Install Go 1.23+ from https://go.dev/dl/" >&2
-    return 0
+    echo "FAIL: Go 1.23+ required for selected Go scope" >&2
+    return 1
   fi
+  bash scripts/go-work-init.sh
   (cd core/cli/pf && go build -o pf .)
   echo "Built core/cli/pf/pf"
 }
@@ -111,8 +111,8 @@ install_go() {
 install_node() {
   echo "==> Node: scoped package installs"
   if ! have_cmd npm; then
-    echo "npm not found; skip Node installs" >&2
-    return 0
+    echo "FAIL: npm required for selected Node scope" >&2
+    return 1
   fi
   local dirs=(
     runtime/ledger
@@ -129,7 +129,7 @@ install_node() {
         (cd "$d" && npm install --no-fund --no-audit)
       fi
       if [[ "$d" == "runtime/ledger" ]] && grep -q '"prisma:generate"' "$d/package.json" 2>/dev/null; then
-        (cd "$d" && npm run prisma:generate) || true
+        (cd "$d" && npm run prisma:generate)
       fi
     fi
   done
@@ -141,14 +141,14 @@ install_python() {
   if have_cmd python3; then py=python3
   elif have_cmd python; then py=python
   else
-    echo "Python not found; skip" >&2
-    return 0
+    echo "FAIL: Python required for selected Python scope" >&2
+    return 1
   fi
   "$py" -m pip install --upgrade pip >/dev/null
   "$py" -m pip install pytest jsonschema pyyaml requests
   for req in tests/integration/requirements.txt tools/cert-validate/requirements.txt; do
     if [[ -f "$req" ]]; then
-      "$py" -m pip install -r "$req" || true
+      "$py" -m pip install -r "$req"
     fi
   done
 }
@@ -156,8 +156,8 @@ install_python() {
 install_rust() {
   echo "==> Rust: fetch workspace"
   if ! have_cmd cargo; then
-    echo "cargo not found; skip (install from https://rustup.rs/)" >&2
-    return 0
+    echo "FAIL: cargo required for selected Rust scope" >&2
+    return 1
   fi
   cargo fetch
 }
@@ -173,6 +173,17 @@ if [[ "$SCOPE" == "auto" ]]; then
 fi
 
 IFS=',' read -r -a SCOPE_LIST <<< "$SCOPE"
+# Reject malformed scopes before mutating any component.
+if [[ -z "$SCOPE" || "$SCOPE" == ,* || "$SCOPE" == *, || "$SCOPE" == *,,* ]]; then
+  echo "FAIL: empty installation scope" >&2
+  exit 2
+fi
+for s in "${SCOPE_LIST[@]}"; do
+  case "$s" in
+    go|node|python|py|rust|all|full) ;;
+    *) echo "Unknown scope: $s" >&2; exit 2 ;;
+  esac
+done
 for s in "${SCOPE_LIST[@]}"; do
   case "$s" in
     go) install_go ;;
@@ -192,6 +203,6 @@ for s in "${SCOPE_LIST[@]}"; do
 done
 
 echo ""
-echo "install-dev complete (scopes: $SCOPE)."
+echo "PASS: selected development dependency steps (scopes: $SCOPE); not full platform qualification."
 echo "For a full bootstrap: make install-full"
 echo "Local loops: see docs/guides/developer-guide.md (K8s/Kind optional)."
