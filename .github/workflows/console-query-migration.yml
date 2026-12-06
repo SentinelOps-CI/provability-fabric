@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Console imported query migration qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/console-query-migration.yml'
+      - 'scripts/ci/console-query-*'
+      - 'console/**'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+      npm_config_engine_strict: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Verify exact imported source and native lock stability
+        id: resolve
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          d="$RUNNER_TEMP/console-query"
+          mkdir -p "$d/work" "$d/evidence"
+          git rev-parse HEAD > "$d/evidence/source.txt"
+          node --version > "$d/evidence/node.txt"
+          npm --version > "$d/evidence/npm.txt"
+          git archive HEAD console | tar -x -C "$d/work"
+          cd "$d/work/console"
+          printf '%s  %s\n' \
+            'd44152bd93adbe777b2887124250e44afe2a2cb951defe3ee534fc8823dd29fb' package.json \
+            'd45cafe0b5d9aa1031fa7d1da1021f0a3b1e3564c6f5399775be4a86dfd9830f' package-lock.json > "$d/evidence/SHA256SUMS"
+          sha256sum -c "$d/evidence/SHA256SUMS"
+          cp package.json package-lock.json "$d/evidence/"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          sha256sum -c "$d/evidence/SHA256SUMS"
+          cp src/App.tsx src/pages/PerfPage.tsx src/pages/PoliciesPage.tsx "$d/evidence/"
+      - name: Capture both dependency audit scopes
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/console-query"
+          cd "$d/work/console"
+          for scope in all production; do
+            args=()
+            if [[ "$scope" == production ]]; then args+=(--omit=dev); fi
+            code=0
+            npm audit --json --audit-level=low "${args[@]}" > "$d/evidence/$scope.json" || code=$?
+            printf '%s\n' "$code" > "$d/evidence/$scope.exit"
+          done
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          for scope in ("all", "production"):
+              report=json.loads((Path(sys.argv[1]) / (scope + ".json")).read_text())
+              assert "error" not in report and isinstance(report.get("vulnerabilities"), dict)
+              print(scope, report["metadata"]["vulnerabilities"])
+              for name, issue in sorted(report["vulnerabilities"].items()):
+                  print(name, issue.get("severity"), issue.get("nodes"))
+          PY
+      - name: Build locked native candidate and actual browser image
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        id: build
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/console-query"
+          cd "$d/work/console"
+          npm ci --no-audit --no-fund
+          npm run build
+          sha256sum -c "$d/evidence/SHA256SUMS"
+          rm -rf node_modules build
+          docker build --pull -t pf-console-query:local .
+          docker network create pf-console-query
+          docker run -d --name pf-console-query-api --network pf-console-query --network-alias api-gateway \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/scripts/ci/console-query-fixture.mjs,target=/fixture.mjs,readonly" \
+            node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a node /fixture.mjs
+          docker run -d --name pf-console-query --network pf-console-query -p 127.0.0.1:13000:3000 pf-console-query:local
+          for trial in $(seq 1 30); do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:13000/api/v1/telemetry/opt; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+      - name: Compare actual browser behavior and fixture effects
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/console-query"
+          timeout 240s node scripts/ci/console-query-browser.mjs | tee "$d/evidence/browser.txt"
+          docker exec pf-console-query-api node --input-type=module -e 'import assert from "node:assert/strict"; const state=await(await fetch("http://127.0.0.1:8000/__fixture/state")).json(); assert.deepEqual(state,{enabled:true,writes:1,rejected:1,unexpected:0}); const q=await(await fetch("http://127.0.0.1:8000/__fixture/query-state")).json(); assert(q.sloReads>=2); assert.deepEqual(q.policyCalls.map(x=>x.path),["/api/v1/policy/compile","/api/v1/proofs/run","/api/v1/policy/build"]); console.log(JSON.stringify(q));' | tee "$d/evidence/fixture.txt"
+      - name: Require zero findings in both scopes
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/console-query/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          for scope in ("all", "production"):
+              report=json.loads((root / (scope + ".json")).read_text())
+              assert "error" not in report and not report["vulnerabilities"]
+              assert (root / (scope + ".exit")).read_text().strip()=="0"
+              counts=report["metadata"]["vulnerabilities"]
+              assert all(type(counts[k]) is int and counts[k]==0 for k in ("info","low","moderate","high","critical","total"))
+          PY
+      - name: Clean isolated resources
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          for name in pf-console-query pf-console-query-api; do
+            if docker container inspect "$name" >/dev/null 2>&1; then docker rm -f "$name"; fi
+          done
+          if docker network inspect pf-console-query >/dev/null 2>&1; then docker network rm pf-console-query; fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: console-query-imported-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/console-query/evidence
+          if-no-files-found: error
