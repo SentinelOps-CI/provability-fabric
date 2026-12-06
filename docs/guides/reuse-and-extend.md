@@ -6,9 +6,11 @@ This guide is for users who want to fork the repository, run a minimal subset, o
 
 | Tier | Contents | Prerequisites |
 |------|----------|---------------|
-| **Minimal** | CLI (`core/cli/pf`), `spec-templates/v1`, `bundles/`, config schemas | Go 1.21+; Lean 4 optional for proofs |
+| **Minimal** | CLI (`core/cli/pf`), `spec-templates/v1`, `bundles/`, config schemas | Go 1.23+; Lean 4 optional for proofs |
 | **Standard** | Minimal + Rust workspace (attestor, sidecar-watcher, adapters/http-get, adapters/file-read, etc.) + optional Go services | Go, Rust; Node/Docker optional |
 | **Full** | All platform services, console, ledger, bench, experiments, demos | Go, Rust, Node, Python, Docker; see [Getting started](getting-started.md) |
+
+The CLI module uses local Go module replacements for `adapters/pcs` and `core/evidence`; retain both when preparing a minimal fork. The external CERT-V1 and TRACE-REPLAY-KIT repositories have restricted access; the CLI-only instructions below do not qualify standards-dependent validation or replay.
 
 Components not required for a minimal fork: `services/`, `console/`, `bench/`, `experiments/`, `demos/`, and optional Rust crates (egress-firewall, core/sdk/rust, fuzz). See [Extension points](extension-points.md) for runtime and adapter boundaries.
 
@@ -31,7 +33,7 @@ Use this path if you only need to author specification bundles and run the CLI (
 
 ### Prerequisites
 
-- **Go 1.21+** (required)
+- **Go 1.23+** (required)
 - **Lean 4** (optional; only if you build or modify proofs under `spec-templates/v1/proofs` or bundle `proofs/`)
 
 ### Build and run
@@ -42,13 +44,13 @@ cd core/cli/pf && go build -o pf . && cd ../../..
 # Windows: output is pf.exe; add the directory to PATH
 
 # Create a new agent bundle from the default template
-./pf init my-agent
-# Windows: pf.exe init my-agent
+./core/cli/pf/pf init my-agent
+# Windows (cmd): core\cli\pf\pf.exe init my-agent
 
 # Edit bundles/my-agent/spec.yaml and bundles/my-agent/proofs/ as needed
 
 # Pack the bundle (no signing)
-./pf bundle pack bundles/my-agent -o my-agent.tar.gz
+./core/cli/pf/pf bundle pack bundles/my-agent -o my-agent.tar.gz
 ```
 
 No config file is required for CLI-only usage. Optional: use `~/.config/provability-fabric/config.yaml` or `./provability-fabric.yaml` for project-level settings; see [Configuration](../reference/configuration.md).
@@ -58,9 +60,9 @@ No config file is required for CLI-only usage. Optional: use `~/.config/provabil
 Run:
 
 ```bash
-./pf --version
-./pf init test-agent
-./pf bundle pack bundles/test-agent -o /tmp/test-agent.tar.gz
+./core/cli/pf/pf --help
+./core/cli/pf/pf init test-agent
+./core/cli/pf/pf bundle pack bundles/test-agent -o /tmp/test-agent.tar.gz
 ```
 
 See also [scripts/test-new-user.sh](https://github.com/SentinelOps-CI/provability-fabric/blob/main/scripts/test-new-user.sh) (and `.bat` on Windows) with minimal mode.
@@ -71,7 +73,7 @@ Add the Rust runtime and adapters used in your deployment.
 
 ### Prerequisites
 
-- Go 1.21+ and Rust (toolchain from root `rust-toolchain.toml`)
+- Go 1.23+ and Rust (toolchain from root `rust-toolchain.toml`)
 - Optionally Node and Docker if you run platform services
 
 ### Build
@@ -150,10 +152,4 @@ See root [README](https://github.com/SentinelOps-CI/provability-fabric/blob/main
 
 ## First-run verification
 
-Scripts `scripts/test-new-user.sh` (Linux/macOS) and `scripts/test-new-user.bat` (Windows) verify an install. They respect install mode:
-
-- **Minimal**: `pf --version`, `pf init test-agent`, optionally `pf bundle pack`.
-- **Standard**: above plus `cargo test --workspace` (or subset).
-- **Full**: full test suite as documented in [Contributing](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md).
-
-Run them after install to confirm your tier works.
+Scripts `scripts/test-new-user.sh` (Linux/macOS) and `scripts/test-new-user.bat` (Windows) provide selected first-run smoke checks. They do not establish full installation or integration qualification. Inspect individual command results; the existing scripts may report failed or skipped checks without a nonzero exit status. For scoped component tests and standards-dependent gates, see [Contributing](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md).

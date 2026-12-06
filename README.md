@@ -135,16 +135,17 @@ Full PCS documentation lives at [docs/pcs/README.md](docs/pcs/README.md).
 
 ## Quick start
 
-**Canonical path (3 clicks):** [Getting started (15 min)](docs/getting-started.md) → [Local workflows](docs/dev/local-workflows.md) → [Deployment guide](docs/guides/deployment-guide.md) when you need production trust-chain env.
+**Canonical path (3 clicks):** [Getting started](docs/getting-started.md) → [Local workflows](docs/dev/local-workflows.md) → [Deployment guide](docs/guides/deployment-guide.md) when you need production trust-chain env.
 
 Prefer Make / Compose targets from those docs over ad-hoc scripts. Longer product concepts: [guides/getting-started.md](docs/guides/getting-started.md).
+
+The public repository can be cloned without initializing submodules. CERT-V1 and TRACE-REPLAY-KIT are documented as private upstream repositories; standards-dependent workflows need authorized access. See [external dependencies](external/README.md) before running `make dev-standards`. The CLI-only build below is the intended starting point for contributors without that access; it is not a qualification of evidence validation or replay.
 
 ### Option 1 — Install script
 
 ```bash
-git clone --recurse-submodules https://github.com/SentinelOps-CI/provability-fabric
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-make dev-standards   # optional: verify CERT-V1 + TRACE-REPLAY-KIT pins
 
 # Linux / macOS
 ./scripts/install.sh
@@ -170,9 +171,8 @@ See [local-workflows.md](docs/dev/local-workflows.md) for the launch matrix, por
 ### Option 3 — Build the CLI from source
 
 ```bash
-git clone --recurse-submodules https://github.com/SentinelOps-CI/provability-fabric
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-make dev-standards   # optional: verify CERT-V1 + TRACE-REPLAY-KIT pins
 
 cd core/cli/pf
 go build -o pf .    # Windows: pf.exe
@@ -181,14 +181,19 @@ export PATH="$PATH:$(pwd)"          # Linux / macOS
 # Windows (PS):   $env:PATH += ";$PWD"
 
 cd ../../..
-./pf init my-agent                  # Windows: pf.exe init my-agent
+./core/cli/pf/pf init my-agent      # Windows: core\cli\pf\pf.exe init my-agent
 
-cd spec-templates/v1/proofs
-lake build                          # requires Lean 4
-cd ../../..
-
-python tests/trust_fire_orchestrator.py
 ```
+
+Optional proof build (requires Lean 4):
+
+```bash
+cd spec-templates/v1/proofs
+lake build
+cd ../../..
+```
+
+The historical `tests/trust_fire_orchestrator.py` simulation is not an integration or security qualification; see [CONTRIBUTING.md](CONTRIBUTING.md) for scoped tests.
 
 **Kubernetes:** use Helm charts under [`charts/`](charts/) and [`runtime/admission-controller/deploy/`](runtime/admission-controller/deploy/) with values suited to your cluster.
 
@@ -247,11 +252,10 @@ Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and [Co
 **Typical dev loop:**
 
 ```bash
-git clone --recurse-submodules https://github.com/SentinelOps-CI/provability-fabric
+git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-make dev-standards   # optional: verify CERT-V1 + TRACE-REPLAY-KIT pins
 
-cd core/cli/pf && go build -o pf . && cd ../..
+cd core/cli/pf && go build -o pf . && cd ../../..
 # Optional: cmd/specdoc and other Go tools as needed
 
 # Python test deps (install where requirements.txt exists), for example:
@@ -263,8 +267,6 @@ cd core/cli/pf && go build -o pf . && cd ../..
 
 cd console && npm install && npm start   # optional UI at http://localhost:3000
 cd ..
-
-python tests/trust_fire_orchestrator.py
 ```
 
 ---
