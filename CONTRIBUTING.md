@@ -65,7 +65,7 @@ For path-aware local deps (Go/Node/Python/Rust only where needed):
 ```bash
 make install-dev                 # auto-detect from git changes
 make install-dev SCOPE=node      # ledger/SDK/dsse-ts npm installs
-make install-dev SCOPE=all       # full bootstrap (same as install-full)
+make install-dev SCOPE=all       # selected full-mode dependencies (same as install-full)
 ```
 
 ### Standard (CLI + Rust workspace)
@@ -78,12 +78,9 @@ cargo build --workspace
 
 Optional crates (e.g. egress-firewall, core/sdk/rust) may need extra dependencies; see root [Cargo.toml](Cargo.toml) comments. Build them separately when needed.
 
-### Full (all components)
+### Additional development dependencies
 
-Run the installation script for your platform:
-
-- Linux/macOS: `./scripts/install.sh` (or `./scripts/install.sh --full` for full mode)
-- Windows: `scripts\install.bat` (or with `INSTALL_MODE=full`)
+For an initial public CLI installation, run `./scripts/install.sh --minimal` (Linux/macOS) or `scripts\install.bat --minimal` (native Windows). Use standard or full mode only for the additional dependencies needed by your task; these modes do not deploy every platform service. For broader development on Windows, prefer WSL. Failed selected steps return a nonzero exit status; absent optional tools are reported as skips.
 
 See [Reuse and extend](docs/guides/reuse-and-extend.md) for install modes (minimal, standard, full) and tiered setup.
 
@@ -145,6 +142,7 @@ CI: optional path-filtered job `.github/workflows/test-windows.yml` runs that sa
 ### Minimal checks
 
 - **CLI help**: `./core/cli/pf/pf --help` (or `core\cli\pf\pf.exe --help` on Windows) from the repo root after building the CLI.
+- **Isolated first-run smoke**: From the repository root, run `bash scripts/test-new-user.sh --minimal` or `scripts\test-new-user.bat --minimal` in native Windows. This checks CLI help, initialization, required files, unsigned archive readability and expected members; it does not verify signatures or proofs.
 - **CLI unit tests**: From `core/cli/pf`, run `go test ./...`
 
 ### Standard (plus Rust)
