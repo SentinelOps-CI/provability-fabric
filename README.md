@@ -141,20 +141,20 @@ Prefer Make / Compose targets from those docs over ad-hoc scripts. Longer produc
 
 The public repository can be cloned without initializing submodules. CERT-V1 and TRACE-REPLAY-KIT are documented as private upstream repositories; standards-dependent workflows need authorized access. See [external dependencies](external/README.md) before running `make dev-standards`. The CLI-only build below is the intended starting point for contributors without that access; it is not a qualification of evidence validation or replay.
 
-### Option 1 — Install script
+### Option 1 — Minimal development installation
 
 ```bash
 git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
 
 # Linux / macOS
-./scripts/install.sh
-./scripts/test-new-user.sh
+./scripts/install.sh --minimal
 
 # Windows (Command Prompt is recommended for install scripts)
-scripts\install.bat
-scripts\test-new-user.bat
+scripts\install.bat --minimal
 ```
+
+The minimal installer builds the CLI and SpecDoc (if present) and executes an isolated unsigned-bundle smoke test. It needs Go 1.23+, Git and the platform's archive tools; native Windows also uses PowerShell for archive-member checks. For additional development dependencies, see [installation modes](docs/guides/reuse-and-extend.md#install-modes). Successful installation does not imply platform deployment or proof validation.
 
 Git Bash on Windows can mis-handle paths and execution; prefer **cmd** or **PowerShell** for `install.bat` / `test-new-user.bat`. For Git Bash issues: `bash scripts/windows-troubleshoot.sh`.
 
