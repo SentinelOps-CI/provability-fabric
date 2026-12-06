@@ -147,16 +147,20 @@ The public repository can be cloned without initializing submodules. CERT-V1 and
 git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
 
-# Linux / macOS
-./scripts/install.sh
-./scripts/test-new-user.sh
+# Linux / macOS (minimal public CLI + bundle setup; Go 1.23+)
+./scripts/install.sh --minimal
+./scripts/test-new-user.sh --minimal
 
-# Windows (Command Prompt is recommended for install scripts)
-scripts\install.bat
-scripts\test-new-user.bat
+# Windows (Command Prompt; minimal native CLI + bundle setup)
+scripts\install.bat --minimal
+scripts\test-new-user.bat --minimal
 ```
 
 Git Bash on Windows can mis-handle paths and execution; prefer **cmd** or **PowerShell** for `install.bat` / `test-new-user.bat`. For Git Bash issues: `bash scripts/windows-troubleshoot.sh`.
+
+The commands above qualify only the minimal CLI/bundle path. Use `--standard` or
+`--full` with the additional toolchains and dependencies described below;
+neither mode is a production or private-standards qualification.
 
 ### Option 2 — Compose (Make wrappers)
 
