@@ -1,0 +1,8 @@
+{
+  "action_count": 100000,
+  "median_latency_us": 0.9340000133306603,
+  "mean_latency_us": 0.9783977500967467,
+  "p95_latency_us": 1.0059999908662576,
+  "memory_mb": 5,
+  "timestamp": 1797268079.498807
+}
