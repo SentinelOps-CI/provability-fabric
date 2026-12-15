@@ -63,7 +63,7 @@ jobs:
             exit 1
           fi
       - name: Set up declared Go toolchain
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: public-source/core/cli/pf/go.mod
           cache: false
