@@ -161,7 +161,12 @@ jobs:
 
       - name: Run ledger unit tests
         working-directory: runtime/ledger
-        run: npm test -- --watchAll=false
+        run: |
+          set -euo pipefail
+          npm test | tee "$RUNNER_TEMP/ledger-billing-tests.txt"
+          for result in 'tests 21' 'pass 21' 'fail 0' 'skipped 0' 'todo 0'; do
+            grep -Fx "# $result" "$RUNNER_TEMP/ledger-billing-tests.txt"
+          done
 
       - name: Upload test results
         uses: actions/upload-artifact@v4
