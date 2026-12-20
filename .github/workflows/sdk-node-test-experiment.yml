@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/sdk-node-test-experiment.yml'
-      - 'scripts/ci/sdk_node_test_experiment.py'
       - 'core/sdk/typescript/**'
 permissions:
   contents: read
@@ -28,7 +27,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - name: Prepare isolated SDK migration and native lockfile
+      - name: Verify committed native SDK inputs
         id: prepare
         run: |
           set -euo pipefail
@@ -40,33 +39,11 @@ jobs:
           npm --version > "$d/evidence/npm.txt"
           git archive HEAD core/sdk/typescript | tar -x -C "$d/work"
           cd "$d/work/core/sdk/typescript"
-          cp package.json "$d/evidence/before-package.json"
-          cp package-lock.json "$d/evidence/before-lock.json"
-          python3 "$GITHUB_WORKSPACE/scripts/ci/sdk_node_test_experiment.py" "$PWD" > "$d/evidence/test-inventory.json"
-          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+          sha256sum package.json package-lock.json > "$d/evidence/SHA256SUMS"
           cp package.json package-lock.json tsconfig.test-experiment.json "$d/evidence/"
           cp -r src/__tests__ "$d/evidence/"
-          sha256sum package.json package-lock.json > "$d/evidence/SHA256SUMS"
-          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
-          sha256sum -c "$d/evidence/SHA256SUMS"
-          python3 - "$d/evidence" <<'PY'
-          import json, sys
-          from pathlib import Path
-          root = Path(sys.argv[1])
-          before = json.loads((root / "before-package.json").read_text())
-          after = json.loads((root / "package.json").read_text())
-          for name in ("jest", "ts-jest", "@types/jest"):
-              del before["devDependencies"][name]
-          before["scripts"]["test"] = "tsc -p tsconfig.test-experiment.json && node --test .test-dist/__tests__/*.test.js"
-          del before["scripts"]["test:watch"]
-          assert before == after
-          old = json.loads((root / "before-lock.json").read_text())["packages"]
-          new = json.loads((root / "package-lock.json").read_text())["packages"]
-          assert not any(k.endswith(("/jest", "/ts-jest", "/@types/jest")) for k in new)
-          delta = {k: {"before": old.get(k), "after": new.get(k)}
-                   for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
-          (root / "graph-delta.json").write_text(json.dumps(delta, indent=2) + "\n")
-          PY
+          test ! -e jest.config.js
+          node --check scripts/native-test.mjs
       - name: Retain complete and production advisory evidence
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
@@ -105,7 +82,7 @@ jobs:
               report = json.loads((root / (scope + ".json")).read_text())
               counts = report["metadata"]["vulnerabilities"]
               print(scope, counts)
-              assert "error" not in report and not report["vulnerabilities"], scope
+              assert "error" not in report and report["vulnerabilities"] == {}, scope
               assert (root / (scope + ".exit")).read_text().strip() == "0", scope
               assert all(type(counts[k]) is int and counts[k] == 0 for k in
                          ("info", "low", "moderate", "high", "critical", "total")), (scope, counts)
@@ -119,6 +96,8 @@ jobs:
           mkdir -p "$bundle"
           cd "$d/work/core/sdk/typescript"
           cp package.json "$bundle/"
+          # The native runner cleans its temporary output after each run.
+          ./node_modules/.bin/tsc -p tsconfig.test-experiment.json --noEmitOnError
           cp -R .test-dist "$bundle/"
           cp "$d/evidence/source.txt" "$bundle/"
           npm pack --ignore-scripts --pack-destination "$bundle" --json > "$bundle/pack.json"
@@ -170,7 +149,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '18.20.8'
-      - name: Record strict pre-migration development installation outcome
+      - name: Record strict current development installation outcome
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE"

@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Public onboarding
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'core/cli/pf/**'
+      - 'core/evidence/**'
+      - 'adapters/pcs/**'
+      - 'spec-templates/v1/**'
+      - 'scripts/test-new-user.sh'
+      - 'scripts/test_new_user_contract.py'
+      - '.github/workflows/public-onboarding.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'core/cli/pf/**'
+      - 'core/evidence/**'
+      - 'adapters/pcs/**'
+      - 'spec-templates/v1/**'
+      - 'scripts/test-new-user.sh'
+      - 'scripts/test_new_user_contract.py'
+      - '.github/workflows/public-onboarding.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  public-cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      GIT_CONFIG_NOSYSTEM: '1'
+      GIT_CONFIG_GLOBAL: /dev/null
+      GIT_TERMINAL_PROMPT: '0'
+      GOWORK: 'off'
+      GOPRIVATE: ''
+      GONOPROXY: ''
+      GONOSUMDB: ''
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+      GOTOOLCHAIN: local
+    steps:
+      - name: Fetch exact public revision anonymously
+        shell: bash
+        run: |
+          unset GITHUB_TOKEN GH_TOKEN STANDARDS_GITHUB_TOKEN GIT_ASKPASS SSH_ASKPASS
+          git init public-source
+          cd public-source
+          git remote add origin https://github.com/SentinelOps-CI/provability-fabric.git
+          ref="$EXPECTED_SHA"
+          if [[ -n "$PR_NUMBER" ]]; then ref="refs/pull/$PR_NUMBER/head"; fi
+          git -c credential.helper= -c core.askPass= fetch --depth=1 --no-recurse-submodules origin "$ref"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git submodule status > "$RUNNER_TEMP/public-submodules.txt"
+          cat "$RUNNER_TEMP/public-submodules.txt"
+          if grep -q '^[ +U]' "$RUNNER_TEMP/public-submodules.txt"; then
+            echo 'Unexpected initialized or inconsistent submodule' >&2
+            exit 1
+          fi
+      - name: Set up declared Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: public-source/core/cli/pf/go.mod
+          cache: false
+      - name: Create empty Go caches and record environment
+        shell: bash
+        run: |
+          printf 'GOMODCACHE=%s\n' "$(mktemp -d "$RUNNER_TEMP/pf-modcache.XXXXXXXX")" >> "$GITHUB_ENV"
+          printf 'GOCACHE=%s\n' "$(mktemp -d "$RUNNER_TEMP/pf-buildcache.XXXXXXXX")" >> "$GITHUB_ENV"
+          go version
+          uname -sm
+      - name: Exercise smoke-script regression controls
+        working-directory: public-source
+        run: python3 scripts/test_new_user_contract.py -v
+      - name: Build CLI from public dependencies
+        working-directory: public-source/core/cli/pf
+        run: go build -mod=readonly -o pf .
+      - name: Run actual CLI first-run smoke
+        working-directory: public-source
+        run: bash scripts/test-new-user.sh --minimal
+      - name: Run CLI unit tests
+        working-directory: public-source/core/cli/pf
+        run: go test -mod=readonly -count=1 ./...

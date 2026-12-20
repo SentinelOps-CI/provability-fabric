@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Native Windows installer qualification
+
+on:
+  pull_request:
+    branches: [main, fix/windows-onboarding-smoke]
+    paths:
+      - 'scripts/install.bat'
+      - 'scripts/test-new-user.bat'
+      - 'scripts/test_windows_installer_contract.py'
+      - 'core/cli/pf/**'
+      - 'core/evidence/**'
+      - 'adapters/pcs/**'
+      - 'cmd/specdoc/**'
+      - 'spec-templates/v1/**'
+      - '.github/workflows/windows-installer.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/install.bat'
+      - 'scripts/test-new-user.bat'
+      - 'scripts/test_windows_installer_contract.py'
+      - 'core/cli/pf/**'
+      - 'core/evidence/**'
+      - 'adapters/pcs/**'
+      - 'cmd/specdoc/**'
+      - 'spec-templates/v1/**'
+      - '.github/workflows/windows-installer.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          submodules: false
+      - name: Verify candidate revision
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:EXPECTED_SHA) { throw "Unexpected checkout revision" }
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/cli/pf/go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Execute native installer contract controls
+        run: python scripts/test_windows_installer_contract.py -v
+      - name: Execute actual native minimal installer
+        shell: cmd
+        run: call scripts\install.bat --minimal

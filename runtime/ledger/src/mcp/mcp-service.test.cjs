@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+const assert = require('node:assert/strict');
+const { describe, it } = require('node:test');
 
 describe('McpService tenant resolution', () => {
   function resolveTenantId(user) {
@@ -7,10 +9,10 @@ describe('McpService tenant resolution', () => {
   }
 
   it('prefers tid over legacy claims', () => {
-    expect(resolveTenantId({ tid: 'canonical', tenant_id: 'legacy' })).toBe('canonical');
+    assert.strictEqual(resolveTenantId({ tid: 'canonical', tenant_id: 'legacy' }), 'canonical');
   });
 
   it('falls back to tenant_id', () => {
-    expect(resolveTenantId({ tenant_id: 'legacy-tenant' })).toBe('legacy-tenant');
+    assert.strictEqual(resolveTenantId({ tenant_id: 'legacy-tenant' }), 'legacy-tenant');
   });
 });

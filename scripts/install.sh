@@ -1,150 +1,86 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Install selected development components, not a deployed platform.
+set -euo pipefail
 
-# Provability-Fabric Installation Script
-# This script sets up the development environment for new users
-# Modes: --minimal (CLI + bundles only), --standard (+ Rust workspace), --full (all deps)
-# Use INSTALL_MODE=minimal|standard|full or pass --minimal, --standard, --full
-
-set -e  # Exit on any error
-
-# Parse install mode from args or env
-INSTALL_MODE="${INSTALL_MODE:-full}"
+mode=${INSTALL_MODE:-full}
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 for arg in "$@"; do
     case "$arg" in
-        --minimal) INSTALL_MODE=minimal ;;
-        --standard) INSTALL_MODE=standard ;;
-        --full) INSTALL_MODE=full ;;
+        --minimal|--standard|--full) mode=${arg#--} ;;
+        *) fail "unknown argument: $arg" ;;
     esac
 done
+case "$mode" in minimal|standard|full) ;; *) fail "unknown install mode: $mode" ;; esac
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+cd "$root"
+printf 'Installing development components (%s)\n' "$mode"
 
-# Detect Windows environment
-if [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "cygwin" ]] || [[ "$(uname -s)" == "MINGW"* ]]; then
-    IS_WINDOWS=true
-    echo "Detected Windows environment (Git Bash/WSL)"
-else
-    IS_WINDOWS=false
+command -v go >/dev/null 2>&1 || fail 'Go 1.23+ required (see core/cli/pf/go.mod)'
+if [[ "$mode" != minimal ]]; then
+    command -v cargo >/dev/null 2>&1 || fail 'Rust/cargo required for standard/full'
 fi
-
-echo "Setting up Provability-Fabric development environment (mode: $INSTALL_MODE)..."
-
-# Check prerequisites
-echo "Checking prerequisites..."
-
-# Check Go (required for all modes)
-if ! command -v go &> /dev/null; then
-    echo "Go is not installed. Please install Go 1.21+ from https://golang.org/dl/"
-    exit 1
-fi
-
-# Python required only for full
-if [ "$INSTALL_MODE" = "full" ]; then
-    if ! command -v python3 &> /dev/null && ! command -v python &> /dev/null; then
-        echo "Python is not installed. Please install Python 3.8+ for full install."
-        exit 1
-    fi
-else
-    if ! command -v python3 &> /dev/null && ! command -v python &> /dev/null; then
-        echo "Python not found (optional for minimal/standard)."
+if [[ "$mode" == full ]]; then
+    if command -v python3 >/dev/null 2>&1; then py=python3
+    elif command -v python >/dev/null 2>&1; then py=python
+    else fail 'Python required for full dependency install'
     fi
 fi
 
-# Rust required for standard/full
-if [ "$INSTALL_MODE" != "minimal" ]; then
-    if ! command -v cargo &> /dev/null; then
-        echo "Rust/cargo not found. Install from https://rustup.rs/ for standard/full install."
-        exit 1
-    fi
-fi
-
-# Node.js (optional for full)
-if command -v node &> /dev/null; then
-    NODE_AVAILABLE=true
-else
-    NODE_AVAILABLE=false
-    [ "$INSTALL_MODE" = "full" ] && echo "Node.js not found. UI components will be skipped."
-fi
-
-echo "Prerequisites check completed"
-
-# Build CLI tools (all modes)
-echo "Building CLI tools..."
-cd core/cli/pf
-go build -o pf .
-echo "Built pf CLI tool"
-cd ../../..
-
-# Create bundles dir if missing
+# Build into new paths; an old binary must not satisfy a failed or missing build.
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/pf-install.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+(cd core/cli/pf && go build -o "$scratch/pf" .) || fail 'CLI build failed'
+[[ -s "$scratch/pf" && -x "$scratch/pf" ]] || fail 'CLI build produced no executable'
+mv -f -- "$scratch/pf" core/cli/pf/pf
 mkdir -p bundles
+printf 'PASS: CLI build\n'
 
-# Build specdoc CLI (optional, skip in minimal if not present)
-if [ -f "cmd/specdoc/main.go" ]; then
-    cd cmd/specdoc
-    go build -o specdoc .
-    echo "Built specdoc CLI tool"
-    cd ../..
+if [[ -f cmd/specdoc/main.go ]]; then
+    (cd cmd/specdoc && go build -o "$scratch/specdoc" .) || fail 'SpecDoc build failed'
+    [[ -s "$scratch/specdoc" && -x "$scratch/specdoc" ]] || fail 'SpecDoc build produced no executable'
+    mv -f -- "$scratch/specdoc" cmd/specdoc/specdoc
+    printf 'PASS: SpecDoc build\n'
 else
-    [ "$INSTALL_MODE" != "minimal" ] && echo "specdoc CLI not found, skipping"
+    printf 'SKIP: optional SpecDoc source absent\n'
 fi
 
-# Standard: build Rust workspace
-if [ "$INSTALL_MODE" = "standard" ] || [ "$INSTALL_MODE" = "full" ]; then
-    echo "Building Rust workspace..."
-    if cargo build --workspace 2>/dev/null; then
-        echo "Rust workspace built"
-    else
-        echo "Rust workspace build had warnings or partial failure (optional crates may need extra deps)"
-    fi
+if [[ "$mode" != minimal ]]; then
+    cargo build --workspace || fail 'Rust workspace build failed'
+    printf 'PASS: Rust workspace build\n'
 fi
 
-# Full only: Python and Node dependencies
-if [ "$INSTALL_MODE" = "full" ]; then
-    echo "Installing Python dependencies..."
+if [[ "$mode" == full ]]; then
     for req in tests/integration/requirements.txt tests/proof-fuzz/requirements.txt tools/compliance/requirements.txt tools/insure/requirements.txt tools/proofbot/requirements.txt; do
-        if [ -f "$req" ]; then
-            pip install -r "$req" && echo "Installed $req" || true
+        if [[ -f "$req" ]]; then
+            "$py" -m pip install -r "$req" || fail "dependency install failed: $req"
         fi
     done
-
-    if [ "$NODE_AVAILABLE" = true ] && [ -f "console/package.json" ]; then
-        echo "Installing console Node.js dependencies..."
-        cd console && npm install --no-audit --no-fund && cd ..
-        echo "Installed console dependencies"
+    if [[ -f console/package.json ]]; then
+        if command -v node >/dev/null 2>&1; then
+            command -v npm >/dev/null 2>&1 || fail 'npm missing for console install'
+            (cd console && npm install --no-audit --no-fund) || fail 'console dependency install failed'
+            printf 'PASS: console dependencies\n'
+        else
+            printf 'SKIP: optional console dependencies (Node.js absent)\n'
+        fi
+    else
+        printf 'SKIP: optional console source absent\n'
     fi
 fi
 
-# Test basic functionality
-echo "Testing basic functionality..."
-if [ -f "core/cli/pf/pf" ]; then PF_BIN="core/cli/pf/pf"; elif [ -f "core/cli/pf/pf.exe" ]; then PF_BIN="core/cli/pf/pf.exe"; else
-    PF_BIN=""
-fi
-[ -z "$PF_BIN" ] && { echo "pf CLI binary not found"; exit 1; }
-"$PF_BIN" --help > /dev/null 2>&1
-echo "pf CLI is working"
-"$PF_BIN" init test-agent
-echo "Agent initialization works"
-
-# Lean build test (optional)
-if command -v lake &> /dev/null; then
-    echo "Testing Lean build..."
-    (cd spec-templates/v1/proofs && lake build > /dev/null 2>&1) && echo "Lean build works" || echo "Lean build skipped/failed"
+# Reuse the strict first-run CLI smoke; it owns its temporary bundle and archive.
+bash scripts/test-new-user.sh --minimal || fail 'CLI first-run smoke failed'
+if [[ "$mode" != minimal ]]; then
+    if command -v lake >/dev/null 2>&1; then
+        (cd spec-templates/v1/proofs && lake build) || fail 'Lean template build failed'
+        printf 'PASS: Lean template build\n'
+    else
+        printf 'SKIP: optional Lean toolchain absent\n'
+    fi
 else
-    echo "Lean 4 not found, skipping Lean build test"
+    printf 'SKIP: Lean and Rust outside minimal installation scope\n'
 fi
 
-# Clean up test agent
-echo "Cleaning up test files..."
-if [ -d "bundles/test-agent" ]; then
-    rm -rf "bundles/test-agent" 2>/dev/null || true
-    [ "$IS_WINDOWS" = true ] && (find "bundles/test-agent" -type f -exec rm -f {} \; 2>/dev/null; find "bundles/test-agent" -type d -empty -exec rmdir {} \; 2>/dev/null; rmdir "bundles/test-agent" 2>/dev/null) || true
-fi
-
-echo ""
-echo "Installation completed successfully (mode: $INSTALL_MODE)"
-echo ""
-echo "Next steps:"
-echo "1. Add the CLI to your PATH: export PATH=\$PATH:\$(pwd)/core/cli/pf"
-echo "2. Initialize an agent: ./core/cli/pf/pf init my-agent"
-[ "$INSTALL_MODE" = "full" ] && echo "3. Run tests: python tests/trust_fire_orchestrator.py"
-echo ""
-echo "For minimal/standard/full modes, see docs/guides/reuse-and-extend.md"
-echo "For Lean 4 proofs: cd spec-templates/v1/proofs && lake build" 
+printf 'PASS: selected development installation steps (%s); not full platform qualification\n' "$mode"
+printf 'See docs/guides/reuse-and-extend.md and CONTRIBUTING.md for scoped tests.\n'

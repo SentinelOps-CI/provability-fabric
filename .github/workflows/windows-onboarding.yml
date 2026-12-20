@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Native Windows onboarding
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'core/cli/pf/**'
+      - 'core/evidence/**'
+      - 'adapters/pcs/**'
+      - 'spec-templates/v1/**'
+      - 'scripts/test-new-user.bat'
+      - 'scripts/test_new_user_windows_contract.py'
+      - '.github/workflows/windows-onboarding.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'core/cli/pf/**'
+      - 'core/evidence/**'
+      - 'adapters/pcs/**'
+      - 'spec-templates/v1/**'
+      - 'scripts/test-new-user.bat'
+      - 'scripts/test_new_user_windows_contract.py'
+      - '.github/workflows/windows-onboarding.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-cli:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          submodules: false
+      - name: Verify exact checkout
+        shell: pwsh
+        run: |
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:EXPECTED_SHA) { throw "Unexpected checkout revision" }
+          git submodule status
+          if ($LASTEXITCODE -ne 0) { throw "Cannot inspect submodules" }
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/cli/pf/go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Record native tooling
+        shell: pwsh
+        run: |
+          go version
+          if ($LASTEXITCODE -ne 0) { throw "Go unavailable" }
+          tar.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "Windows tar unavailable" }
+      - name: Exercise native cmd contract controls
+        run: python scripts/test_new_user_windows_contract.py -v
+      - name: Build real Windows CLI
+        working-directory: core/cli/pf
+        run: go build -mod=readonly -o pf.exe .
+      - name: Execute actual native Windows smoke
+        shell: cmd
+        run: call scripts\test-new-user.bat --minimal
+      - name: Run Go CLI unit tests
+        working-directory: core/cli/pf
+        run: go test -mod=readonly -count=1 ./...

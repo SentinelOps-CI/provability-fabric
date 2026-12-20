@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import assert from 'node:assert/strict';
+import { describe, it, afterEach } from 'node:test';
 import { verifyTracePayload } from '../verifyTrace.js';
 
 describe('verifyTracePayload', () => {
@@ -32,7 +34,7 @@ describe('verifyTracePayload', () => {
       sign_alg: 'ed25519',
       sig: 'a'.repeat(64),
     });
-    expect(result.valid).toBe(true);
+    assert.strictEqual(result.valid, true);
   });
 
   it('rejects when unset (fail-closed default) without trust root', () => {
@@ -49,22 +51,22 @@ describe('verifyTracePayload', () => {
       sign_alg: 'ed25519',
       sig: 'a'.repeat(64),
     });
-    expect(result.valid).toBe(false);
-    expect(result.reason).toMatch(/trust root/i);
+    assert.strictEqual(result.valid, false);
+    assert.match(result.reason ?? '', /trust root/i);
   });
 
   it('rejects unknown trace format when enforcement is on', () => {
     process.env.PF_ENFORCE_DSSE = '1';
     const result = verifyTracePayload({ foo: 'bar' });
-    expect(result.valid).toBe(false);
-    expect(result.reason).toBe('unsupported trace format');
+    assert.strictEqual(result.valid, false);
+    assert.strictEqual(result.reason, 'unsupported trace format');
   });
 
   it('rejects unknown trace format when unset (default enforce)', () => {
     delete process.env.PF_ENFORCE_DSSE;
     const result = verifyTracePayload({ foo: 'bar' });
-    expect(result.valid).toBe(false);
-    expect(result.reason).toBe('unsupported trace format');
+    assert.strictEqual(result.valid, false);
+    assert.strictEqual(result.reason, 'unsupported trace format');
   });
 
   it('rejects receipts missing required fields when enforcement is on', () => {
@@ -74,12 +76,12 @@ describe('verifyTracePayload', () => {
       sig: 'abc',
       sign_alg: 'ed25519',
     });
-    expect(result.valid).toBe(false);
+    assert.strictEqual(result.valid, false);
   });
 
   it('allows unknown format only when PF_ENFORCE_DSSE=0', () => {
     process.env.PF_ENFORCE_DSSE = '0';
     const result = verifyTracePayload({ foo: 'bar' });
-    expect(result.valid).toBe(true);
+    assert.strictEqual(result.valid, true);
   });
 });
