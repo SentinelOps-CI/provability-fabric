@@ -45,7 +45,7 @@ jobs:
       - name: Check production ring in isolation with debug assertions
         run: |
           set -euo pipefail
-          cargo build --locked --release -p crossbeam-queue --message-format=json > "$RUNNER_TEMP/ring-deps.jsonl"
+          cargo build --locked --profile dev -p crossbeam-queue --message-format=json > "$RUNNER_TEMP/ring-deps.jsonl"
           queue=$(python3 - "$RUNNER_TEMP/ring-deps.jsonl" <<'PY'
           import json, sys
           with open(sys.argv[1]) as stream:
@@ -59,11 +59,12 @@ jobs:
           PY
           )
           rustc --edition 2021 --test runtime/sidecar-watcher/src/fifo.rs \
-            -L dependency="$(dirname "$queue")" -L dependency=target/release/deps \
+            -L dependency="$(dirname "$queue")" -L dependency=target/debug/deps \
             --extern crossbeam_queue="$queue" -o "$RUNNER_TEMP/ring-tests"
           "$RUNNER_TEMP/ring-tests" --test-threads=1 | tee "$RUNNER_TEMP/fifo-repeat/isolated.txt"
           grep -F '6 passed; 0 failed' "$RUNNER_TEMP/fifo-repeat/isolated.txt"
       - name: Run five original release gates and retain every outcome
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           cargo test --locked --release -p sidecar-watcher --lib --no-run
