@@ -20,6 +20,9 @@ if ! command -v openssl >/dev/null 2>&1; then
   echo "ERROR: openssl is required for disposable receipt signing" >&2
   exit 2
 fi
+PF_LOCAL_POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+[[ ${#PF_LOCAL_POSTGRES_PASSWORD} -eq 64 ]]
+export PF_LOCAL_POSTGRES_PASSWORD
 SMOKE_KEY_DIR="$(mktemp -d)"
 chmod 700 "$SMOKE_KEY_DIR"
 SMOKE_COMPOSE_STARTED=0
