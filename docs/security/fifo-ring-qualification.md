@@ -7,19 +7,24 @@ also show hardware sensitivity. Crossbeam is the comparison baseline.
 
 ## Candidate and limitations
 
-Keep the public name for existing clients. One acquire transition serializes
-access to the initialized ring. Release publishes the entire operation.
-Initialization costs O(rounded capacity) and touches the slot tags. Each
-successful operation moves one value. A rejected push returns its argument.
-A slot is occupied exactly on the circular interval from head inclusive to
-tail exclusive. A push fills the vacant tail unless advancing it would
-reach head. A pop takes the head unless the indices agree. Both indices
-stay masked. With one slot the ring is both empty and full.
+The [serialized implementation](https://github.com/SentinelOps-CI/provability-fabric/actions/runs/50649318451/job/156287044248)
+missed all five original trials on the Xeon Platinum 8573C. It also took
+longer than Crossbeam in most contended comparisons.
 
-The implementation trades parallelism for lower uncontended coordination
-cost. A preempted owner blocks progress and a waiter might starve. Review
-the unsafe boundary, memory footprint and representative contention costs
-prior to adoption. No latency guarantee extends to arbitrary hosts.
+The adaptive implementation serializes the initial ring with an acquire
+exchange and release store. Head and tail delimit the circular occupied
+interval. One slot is reserved. The first overlapping access requests a
+permanent transfer to Crossbeam. The migrating thread acquires the same
+guard, drains in logical order and publishes the populated queue through
+OnceLock prior to release. A thread that observed an uninitialized cell
+must check it again after acquiring the guard. Later operations use the
+published queue directly. Capacities zero and one always reject pushes.
+
+The public name is historical. Migration takes O(rounded capacity) time
+and temporarily holds both allocations. A preempted owner delays migration.
+Review the unsafe access boundary and memory budget prior to adoption.
+The measured workload includes migration when contention occurs. A single
+thread operating the same queue sequentially retains the ring backend.
 
 ## Evidence to retain
 

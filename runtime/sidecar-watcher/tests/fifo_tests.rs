@@ -35,7 +35,7 @@ fn unwind_releases_guard() {
     let queue = LockFreeRingBuffer::new(4);
     queue.push(7).unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        queue.with_ring(|_| panic!("forced unwind"));
+        queue.access(|_| panic!("forced unwind"));
     }));
     assert!(result.is_err());
     assert!(!queue.held.load(Ordering::Acquire));
@@ -178,4 +178,66 @@ fn sustained_delivery() {
         });
         done_rx.recv_timeout(Duration::from_secs(15)).expect("FIFO MPMC timeout or failure");
     }
+}
+
+#[test]
+fn migrate_full_wrapped_ring_preserves_ownership() {
+    let queue = LockFreeRingBuffer::new(4);
+    let values: Vec<_> = (0..5).map(Arc::new).collect();
+    for value in &values[..3] {
+        queue.push(value.clone()).unwrap();
+    }
+    for value in &values[..2] {
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), value));
+    }
+    for value in &values[3..] {
+        queue.push(value.clone()).unwrap();
+    }
+    assert!(queue.shared.get().is_none());
+    queue.promote();
+    assert!(queue.is_full());
+    let refused = queue.push(values[0].clone()).unwrap_err();
+    assert!(Arc::ptr_eq(&refused, &values[0]));
+    drop(refused);
+    for value in &values[2..] {
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), value));
+    }
+    assert!(queue.is_empty());
+    assert!(values.iter().all(|value| Arc::strong_count(value) == 1));
+    for size in [0, 1] {
+        let empty = LockFreeRingBuffer::new(size);
+        empty.promote();
+        assert_eq!(empty.push(1), Err(1));
+        assert!(empty.is_full() && empty.is_empty());
+        assert_eq!(empty.pop(), None);
+    }
+}
+
+#[test]
+fn competing_migrations_publish_one_queue() {
+    let q = LockFreeRingBuffer::new(16);
+    for value in 0..7 {
+        q.push(value).unwrap();
+    }
+    let barrier = Barrier::new(8);
+    thread::scope(|scope| {
+        for value in 7..15 {
+            let q = &q;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                let shared = q.promote();
+                assert!(std::ptr::eq(shared, q.shared.get().unwrap()));
+                q.push(value).unwrap();
+            });
+        }
+    });
+    assert!(q.is_full());
+    for expected in 0..7 {
+        assert_eq!(q.pop(), Some(expected));
+    }
+    let mut tail: Vec<_> = (0..8).map(|_| q.pop().unwrap()).collect();
+    tail.sort_unstable();
+    assert_eq!(tail, (7..15).collect::<Vec<_>>());
+    assert!(q.is_empty());
 }
