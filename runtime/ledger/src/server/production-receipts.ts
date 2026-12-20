@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, createPublicKey, verify, type KeyObject } from 'node:crypto'
-import type { Express } from 'express'
+import { json, type Express } from 'express'
+import { rateLimit } from 'express-rate-limit'
 import type { PrismaClient } from '@prisma/client'
 import { canonicalReceiptPayload, type ReceiptFields } from '../crypto/dsse.js'
 import { UnknownTenantError, withVerifiedTenantTransaction } from './tenant-transaction.js'
@@ -84,7 +85,18 @@ export async function assertReceiptServingRole(prisma: PrismaClient): Promise<vo
  * ambient PF_ENFORCE_DSSE override is accepted at this boundary. */
 export function registerProductionReceipts(app: Express, prisma: PrismaClient,
   signers: ReadonlyMap<string, TrustedSigner>): void {
-  app.post('/receipts', async (req, res) => {
+  // A fixed process-wide key bounds aggregate admissions and avoids allocating
+  // a limiter entry for each untrusted source, tenant or forwarded address.
+  // This is a local overload ceiling, not a distributed or per-tenant quota.
+  const receiptLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 120,
+    keyGenerator: () => 'receipt-ingress',
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Receipt admission rate exceeded' },
+  })
+  app.post('/receipts', receiptLimiter, json(), async (req, res) => {
     if (!signers.size) { res.status(503).json({ error: 'Receipt ingestion unavailable' }); return }
     const receipt = parseReceipt(req.body)
     if (!receipt) { res.status(400).json({ error: 'Invalid receipt' }); return }
