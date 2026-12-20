@@ -83,6 +83,42 @@ jobs:
         run: |
           set -euo pipefail
           cargo run --locked --release -p sidecar-watcher --example queue_performance_diagnostic | tee "$RUNNER_TEMP/fifo-repeat/paired.csv"
+      - name: Compare contended FIFO delivery and verify each paired sample
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/fifo-repeat"
+          timeout 360s cargo run --locked --release -p sidecar-watcher --example fifo_contention | tee "$d/contention.csv"
+          python3 - "$d/contention.csv" <<'PY' | tee "$d/contention-summary.txt"
+          import csv
+          from statistics import median
+          import sys
+
+          with open(sys.argv[1], newline="") as stream:
+              rows = list(csv.DictReader(stream))
+          observed = {}
+          for row in rows:
+              name = row["implementation"]
+              slots, p, c, r, pos, items, ns, full, empty = (
+                  int(row[k]) for k in ("slots", "producers", "consumers", "round",
+                                        "position", "items", "elapsed_ns", "full", "empty")
+              )
+              key = slots, p, c, r, name
+              assert key not in observed and items == 100000 and ns > 0
+              assert min(full, empty) >= 0 and pos in (0, 1)
+              assert name == ("ring" if (r + pos) % 2 == 0 else "crossbeam")
+              observed[key] = ns
+          assert len(observed) == 120
+          for slots in (32, 1024):
+              for p, c in ((1, 1), (4, 1), (4, 4)):
+                  ring = [observed[slots, p, c, r, "ring"] for r in range(10)]
+                  base = [observed[slots, p, c, r, "crossbeam"] for r in range(10)]
+                  ratios = [a / b for a, b in zip(ring, base)]
+                  print(f"slots={slots} writers={p} readers={c} ring_median_ns={median(ring)} "
+                        f"crossbeam_median_ns={median(base)} paired_time_ratio={median(ratios):.3f} "
+                        f"ring_worst_ns={max(ring)} crossbeam_worst_ns={max(base)}")
+          PY
       - name: Retain all trials, never select a passing subset
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
