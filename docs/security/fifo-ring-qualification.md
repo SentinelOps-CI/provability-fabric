@@ -30,3 +30,20 @@ production and Crossbeam diagnostic rows. No host filtering or retries
 to select successes. The isolated checks and optimized tests cover finite
 histories only. The history oracle respects real-time precedence, checks
 accepted and rejected values, and rejects an impossible empty-queue pop.
+
+## Contended delivery
+
+Run `cargo run --locked --release -p sidecar-watcher --example fifo_contention`.
+Compare ten alternating pairs for each of 1/1, 4/1 and 4/4 writers/readers
+with 31 and 1,023 usable slots. Each sample delivers 100,000 distinct values.
+Time starts at release of the start barrier and ends at the last worker's
+completion. The fixed consumer quotas expose stragglers and avoid a shared
+progress counter. Full and empty attempts yield the thread. Per-reader
+subsequences must respect writer order. Across readers, verify exact delivery
+and final emptiness. The separate history checker tests global ordering.
+
+A paired time ratio above one means the ring took longer. Include all samples
+and inspect slow runs and retry counts. These wall times include scheduling,
+backpressure and result collection. They do not measure individual operation
+latency or establish fairness. The strict 1 ms checks continue to apply to
+each phase of the original sequential benchmark.
