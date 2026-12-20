@@ -33,8 +33,57 @@ if content is not None: sys.stdout.buffer.write(content)
 """
 
 
+def check_transition(before, after, key, *, insert):
+    """Require the exact append-only transition, including unchanged prior rows."""
+    if insert and key in before:
+        raise AssertionError("operation was already present")
+    expected = set(before) | ({key} if insert else set())
+    if set(after) != expected or any(after[k] != row for k, row in before.items()):
+        raise AssertionError("unexpected committed state transition")
+
+
+class TransitionTests(unittest.TestCase):
+    def test_substitution_loss_replay_and_unexpected_writes(self):
+        old, new, other = ("a", "1"), ("a", "2"), ("b", "2")
+        prior = {old: b"original"}
+        valid = {**prior, new: b"new"}
+        check_transition(prior, valid, new, insert=True)
+        check_transition(valid, valid, new, insert=False)
+        for after in (prior, {new: b"new"}, {**prior, other: b"new"},
+                      {**valid, old: b"changed"}, {**valid, other: b"extra"}):
+            with self.assertRaises(AssertionError):
+                check_transition(prior, after, new, insert=True)
+        with self.assertRaises(AssertionError):
+            check_transition(valid, valid, new, insert=True)
+        with self.assertRaises(AssertionError):
+            check_transition(prior, valid, new, insert=False)
+
+
 @unittest.skipUnless(ENABLED, "dedicated disposable PostgreSQL qualification required")
 class IngressTests(RemoteLedgerFixture, LiveMonitorFixture, SnapshotFixture, unittest.TestCase):
+    def committed_state(self):
+        """Use independent read connections to the actuator and PostgreSQL."""
+        effects = {}
+        for encoded, content, receipt in self.rows(self.effect):
+            grant = decode(encoded)
+            req = grant["request"]
+            key = (req["tenant"], req["operation"])
+            self.assertNotIn(key, effects)
+            self.assertEqual(grant, grant_for(self.authority, req))
+            self.assertEqual(hashlib.sha256(content).hexdigest(), req["sha256"])
+            effects[key] = (encoded, content, receipt)
+        ledger = {}
+        for tenant, operation, envelope, receipt, cost in self.persisted():
+            key = (tenant, operation)
+            self.assertNotIn(key, ledger)
+            self.assertIn(key, effects)
+            encoded, _, local_receipt = effects[key]
+            self.assertEqual(envelope["payload"], decode(encoded))
+            self.assertEqual(receipt, decode(local_receipt))
+            self.assertEqual(cost, 2)
+            ledger[key] = (envelope, receipt, cost)
+        return effects, ledger
+
     def start_ingress(self):
         self.ingress_path.unlink(missing_ok=True)
         cfg = decode(self.ccfg.read_bytes()) | {
@@ -157,6 +206,7 @@ print(json.dumps({'uid':os.geteuid(),'control_sha256':hashlib.sha256(control).he
         cases = []
         def observe(label,request,status,reason=None,*,reads=(),effect_delta=0,ledger_delta=0,**kwargs):
             before = (len(self.rows(self.control)),len(self.rows(self.effect)),len(self.persisted()))
+            prior_effects, prior_ledger = self.committed_state()
             client,content = self.workload(request,**kwargs)
             metadata=client['outcome']
             self.assertEqual(metadata["status"],status,label)
@@ -173,6 +223,14 @@ print(json.dumps({'uid':os.geteuid(),'control_sha256':hashlib.sha256(control).he
             for name in reads:
                 self.assertEqual(masks[name] & 33,33,label)
             after = (len(self.rows(self.control)),len(self.rows(self.effect)),len(self.persisted()))
+            effects, ledger = self.committed_state()
+            key = (request["tenant"], request["operation"])
+            check_transition(prior_effects, effects, key, insert=bool(effect_delta))
+            check_transition(prior_ledger, ledger, key, insert=bool(ledger_delta))
+            if effect_delta or status == "committed":
+                self.assertEqual(decode(effects[key][0])["request"], request, label)
+            if status == "committed":
+                self.assertEqual(ledger[key][1], metadata["commitment"]["receipt"], label)
             self.assertEqual(after[1]-before[1],effect_delta,label)
             self.assertEqual(after[2]-before[2],ledger_delta,label)
             self.assertIsNone(self.ingress.poll(),label)
