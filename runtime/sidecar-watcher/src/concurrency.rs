@@ -16,7 +16,8 @@
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{hash_map::RandomState, VecDeque};
+use crossbeam_queue::ArrayQueue;
+use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -24,65 +25,61 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bounded mutex-protected FIFO (legacy type name).
+/// Bounded concurrent FIFO using the workspace's pinned Crossbeam queue.
 ///
-/// Preserve the historical power-of-two slot capacity and one reserved slot.
-/// Ownership moves out on pop; unused slots never retain consumed events.
+/// Preserve the historical rounded slot count, reserved slot, and ownership
+/// transfer on acceptance, rejection and consumption. Zero usable slots
+/// are represented explicitly instead of constructing an invalid ArrayQueue.
 pub struct LockFreeRingBuffer<T> {
-    buffer: Mutex<VecDeque<T>>,
+    buffer: Option<ArrayQueue<T>>,
     capacity: usize,
 }
 
 impl<T: Default + Clone> LockFreeRingBuffer<T> {
-    /// Create a ring buffer with power-of-two storage capacity.
     pub fn new(capacity: usize) -> Self {
         let actual_capacity = capacity.next_power_of_two();
+        let usable = actual_capacity - 1;
         Self {
-            buffer: Mutex::new(VecDeque::with_capacity(actual_capacity)),
+            buffer: (usable != 0).then(|| ArrayQueue::new(usable)),
             capacity: actual_capacity,
         }
     }
 
-    /// Report configured buffer capacity, including the reserved slot.
     pub fn slot_capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Enqueue an item, returning ownership unchanged if the queue is full.
     #[inline(always)]
     pub fn push(&self, item: T) -> Result<(), T> {
-        let mut buffer = self.buffer.lock();
-        if buffer.len() >= self.capacity - 1 {
-            return Err(item);
+        match &self.buffer {
+            Some(buffer) => buffer.push(item),
+            None => Err(item),
         }
-        buffer.push_back(item);
-        Ok(())
     }
 
-    /// Remove the oldest item, transferring ownership to the consumer.
     #[inline(always)]
     pub fn pop(&self) -> Option<T> {
-        self.buffer.lock().pop_front()
+        self.buffer.as_ref().and_then(ArrayQueue::pop)
     }
 
-    /// Exact size at the point of lock acquisition.
+    /// Sample the occupied slots; this does not reserve a subsequent operation.
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.buffer.lock().len()
+        self.buffer.as_ref().map_or(0, ArrayQueue::len)
     }
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.buffer.lock().is_empty()
+        self.len() == 0
     }
 
     #[inline(always)]
     pub fn is_full(&self) -> bool {
-        self.buffer.lock().len() >= self.capacity - 1
+        self.len() == self.capacity - 1
     }
 }
 
-/// Event ingress using a bounded mutex-protected FIFO.
+/// Event ingress using a bounded concurrent FIFO.
 pub struct EventIngress<T> {
     ring_buffer: Arc<LockFreeRingBuffer<T>>,
     worker_handles: Vec<thread::JoinHandle<()>>,
