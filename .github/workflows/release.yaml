@@ -7,7 +7,7 @@ on:
     tags:
       - "v*"
   pull_request:
-    branches: [main]
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
     paths:
       - ".github/workflows/release.yaml"
       - "tools/ci/release_preflight.py"
@@ -20,7 +20,29 @@ on:
       - "tests/test_github_artifact_evidence.py"
       - "tools/ci/release_artifact_provenance.py"
       - "tests/test_release_artifact_provenance.py"
+      - "tools/ci/release_archive_contents.py"
+      - "tests/test_release_archive_contents.py"
+      - "tools/ci/release_measurements.py"
+      - "tests/test_release_measurements.py"
+      - "tools/ci/release_observation.py"
+      - "tests/test_release_observation.py"
+      - "tools/ci/release_campaign.py"
+      - "tests/test_release_campaign.py"
+      - "tools/ci/release_full_campaign.py"
+      - "tests/test_release_full_campaign.py"
+      - "tools/ci/release_qualification.py"
+      - "tests/test_release_qualification.py"
+      - "tools/ci/release_qualification_observation.py"
+      - "tests/test_release_qualification_observation.py"
+      - "tools/ci/release_source_binding.py"
+      - "tests/test_release_source_binding.py"
       - "core/lean-libs/Runtime/ReleaseEvidence.lean"
+      - "core/crypto/dsse/**"
+      - "core/crypto/dsse-rs/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "lean-toolchain"
       - "docs/security/release-evidence-contract.md"
   workflow_dispatch:
     inputs:
@@ -59,8 +81,130 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_github_run_evidence.py -v
       - name: Exercise artifact identity, digest and redirect negative controls
         run: python3 -m unittest discover -s tests -p test_github_artifact_evidence.py -v
+      - name: Verify exact bounded ZIP member inventory and contents
+        run: python3 -m unittest discover -s tests -p test_release_archive_contents.py -v
+      - name: Adjudicate exact measurement thresholds (synthetic boundary tests only)
+        run: python3 -m unittest discover -s tests -p test_release_measurements.py -v
+      - name: Exercise independent observation signature and semantic composition
+        run: python3 -m unittest discover -s tests -p test_release_observation.py -v
+      - name: Require coherent four-obligation campaign and pinned plan
+        run: python3 -m unittest discover -s tests -p test_release_campaign.py -v
+      - name: Exercise independent qualification evidence semantics
+        run: python3 -m unittest discover -s tests -p test_release_qualification.py -v
+      - name: Authenticate independent qualification collector and adjudicate exact records
+        run: python3 -m unittest discover -s tests -p test_release_qualification_observation.py -v
+      - name: Exercise coherent cross-profile release campaign (partial only)
+        run: python3 -m unittest discover -s tests -p test_release_full_campaign.py -v
+      - name: Verify release tag, source tree and workflow binding contract
+        run: python3 -m unittest discover -s tests -p test_release_source_binding.py -v
       - name: Verify signed artifact provenance with disposable Ed25519 keys
         run: python3 -m unittest discover -s tests -p test_release_artifact_provenance.py -v
+
+  native-formal-consumer-smoke:
+    name: Actual native and formal transcript consumer smoke (not release qualification)
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - name: Record actual checkout and toolchain
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-transcript-smoke"
+          mkdir -p "$dir"
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          { git rev-parse HEAD; git rev-parse 'HEAD^{tree}'; rustc -Vv; cargo -V; sha256sum Cargo.lock rust-toolchain.toml lean-toolchain .github/workflows/release.yaml core/lean-libs/Runtime/ReleaseEvidence.lean; } > "$dir/checkout.txt"
+      - name: Execute exact native DSSE test inventory
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-transcript-smoke"
+          status=0
+          CARGO_TERM_COLOR=never cargo test --locked -p pf-dsse --lib -- --test-threads=1 > "$dir/libtest.log" 2> "$dir/libtest.stderr" || status=$?
+          printf '%s\n' "$status" > "$dir/libtest.exit"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from tools.ci.release_qualification import adjudicate_libtest
+          root=Path(os.environ["RUNNER_TEMP"])/"release-transcript-smoke"
+          expected=tuple("verify::tests::"+name for name in (
+              "verify_fixture_envelope","enforce_dsse_default_and_opt_out",
+              "reject_receipt_without_trust_root_when_unset","structural_pass_when_opt_out",
+              "reject_tampered_signature"))
+          print(adjudicate_libtest((root/"libtest.log").read_bytes(),expected,int((root/"libtest.exit").read_text())))
+          PY
+          git diff --exit-code -- Cargo.lock
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/crypto/dsse/go.mod
+          cache: false
+      - name: Execute exact native Go DSSE test inventory
+        env:
+          GOWORK: "off"
+          GOFLAGS: ""
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-transcript-smoke"
+          go version > "$dir/go-version.txt"
+          status=0
+          (cd core/crypto/dsse && go test -mod=readonly -count=1 -json .) > "$dir/go-test.jsonl" 2> "$dir/go-test.stderr" || status=$?
+          printf '%s\n' "$status" > "$dir/go-test.exit"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from tools.ci.release_qualification import adjudicate_go_test
+          root=Path(os.environ["RUNNER_TEMP"])/"release-transcript-smoke"
+          expected={"github.com/provability-fabric/core/crypto/dsse":(
+              "TestVerifyFixtureEnvelope","TestEnforceDSSEDefaultAndOptOut",
+              "TestRejectUnsignedWhenUnset","TestStructuralPassWhenOptOut",
+              "TestRejectTamperedPayload","TestRejectTamperedSignature","TestVersionedResultHashSignature")}
+          print(adjudicate_go_test((root/"go-test.jsonl").read_bytes(),expected,int((root/"go-test.exit").read_text())))
+          PY
+          git diff --exit-code -- core/crypto/dsse
+      - name: Compile abstract release model and adjudicate exact axiom output
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-transcript-smoke"
+          test -d "$dir"
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v4.2.1/elan-init.sh | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          toolchain="$(tr -d '\n\r' < lean-toolchain)"
+          test "$toolchain" = leanprover/lean4:v4.7.0
+          elan toolchain install "$toolchain"
+          lean --version > "$dir/lean-version.txt"
+          status=0
+          lean -DwarningAsError=true core/lean-libs/Runtime/ReleaseEvidence.lean > "$dir/lean.log" 2> "$dir/lean.stderr" || status=$?
+          printf '%s\n' "$status" > "$dir/lean.exit"
+          test ! -s "$dir/lean.stderr"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from tools.ci.release_qualification import adjudicate_lean_axioms
+          root=Path(os.environ["RUNNER_TEMP"])/"release-transcript-smoke"
+          expected={"PF.Runtime.ReleaseEvidence."+name:axioms for name,axioms in (
+              ("valid_iff",("propext",)),
+              ("approval_sound",("propext","Quot.sound")),
+              ("approval_complete",("propext","Quot.sound")),
+              ("missing_coverage_rejects",()))}
+          print(adjudicate_lean_axioms((root/"lean.log").read_bytes(),expected,int((root/"lean.exit").read_text())))
+          PY
+          git diff --exit-code
+      - name: Retain actual transcripts, exit codes and checkout identities
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-transcript-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-transcript-smoke/
+          if-no-files-found: error
 
   github-metadata-smoke:
     name: Historical GitHub API metadata smoke (not release qualification)
@@ -93,8 +237,40 @@ jobs:
           print("Verified historical run/job metadata; no production approval")
           PY
 
+  github-artifact-producer:
+    name: Produce synthetic archive integrity fixture
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Create synthetic artifact and measure checkout
+        env:
+          EXPECTED_CHECKOUT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse --verify HEAD)"
+          test "$actual" = "$EXPECTED_CHECKOUT"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          printf 'artifact integrity smoke only\ncheckout=%s\n' "$actual" > "$RUNNER_TEMP/artifact-fixture.txt"
+      - name: Upload synthetic artifact
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-integrity-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/artifact-fixture.txt
+          if-no-files-found: error
+          retention-days: 7
   github-artifact-smoke:
     name: Native archive byte integrity smoke (not release qualification)
+    needs: github-artifact-producer
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       contents: read
@@ -105,38 +281,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Create synthetic artifact
-        run: printf 'artifact integrity smoke only\n' > "$RUNNER_TEMP/artifact-fixture.txt"
-      - name: Upload synthetic artifact
-        id: upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-integrity-smoke-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/artifact-fixture.txt
-          if-no-files-found: error
-          retention-days: 7
       - name: Verify authenticated archive metadata and actual archive bytes
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          ARTIFACT_ID: ${{ needs.github-artifact-producer.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.github-artifact-producer.outputs.artifact-digest }}
           ARTIFACT_NAME: release-integrity-smoke-${{ github.run_id }}-${{ github.run_attempt }}
           SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_CHECKOUT: ${{ github.sha }}
           SOURCE_BRANCH: ${{ github.head_ref }}
           REPOSITORY_ID: ${{ github.repository_id }}
         run: |
           python3 - <<'PY'
           import os
-          from tools.ci.github_artifact_evidence import ArtifactPolicy, retrieve
+          import hashlib
+          from tools.ci.github_artifact_evidence import ArtifactPolicy, retrieve_bytes
+          from tools.ci.release_archive_contents import MemberPolicy, verify_contents
           env = os.environ
           expected = env["ARTIFACT_DIGEST"]
           p = ArtifactPolicy(env["GITHUB_REPOSITORY"], int(env["REPOSITORY_ID"]),
                              int(env["GITHUB_RUN_ID"]), int(env["ARTIFACT_ID"]),
                              env["ARTIFACT_NAME"], env["SOURCE_BRANCH"],
                              env["SOURCE_SHA"], expected)
-          if retrieve(p, env["GH_TOKEN"], just_uploaded=True) != expected:
-              raise SystemExit("archive digest verification failed")
-          print("Authenticated metadata and archive bytes verified; no release approval")
+          data = ("artifact integrity smoke only\ncheckout=" + env["EXPECTED_CHECKOUT"] + "\n").encode("ascii")
+          members = (MemberPolicy("artifact-fixture.txt", len(data), hashlib.sha256(data).hexdigest()),)
+          verified = verify_contents(p, members, retrieve_bytes(p, env["GH_TOKEN"]))
+          if len(verified) != 1 or verified[0].data != data:
+              raise SystemExit("archive content verification failed")
+          print("Authenticated metadata, archive bytes and exact synthetic member verified; no release approval")
           PY
 
   production-release:

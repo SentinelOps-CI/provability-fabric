@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Native npm pruning integration experiment
+on:
+  pull_request:
+    branches: [security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - '.github/workflows/npm-native-pruning-experiment.yml'
+      - 'scripts/ci/sdk_node_test_experiment.py'
+      - 'core/sdk/typescript/**'
+      - 'demos/verifiable-mcp-fraud/**'
+      - 'runtime/ledger/package*.json'
+      - 'package*.json'
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [workspace, demo]
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+      SCOPE: ${{ matrix.scope }}
+      npm_config_engine_strict: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Reproduce exact qualified SDK pruning in isolated archive
+        id: prepare
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          d="$RUNNER_TEMP/npm-pruning"
+          mkdir -p "$d/work" "$d/sdk" "$d/evidence"
+          git rev-parse HEAD > "$d/evidence/source.txt"
+          node --version > "$d/evidence/node.txt"
+          npm --version > "$d/evidence/npm.txt"
+          git archive HEAD package.json package-lock.json core/sdk/typescript runtime/ledger demos/verifiable-mcp-fraud scripts/check_npm_lockfile_parity.mjs .dockerignore | tar -x -C "$d/work"
+          git archive HEAD core/sdk/typescript | tar -x -C "$d/sdk"
+          cd "$d/sdk/core/sdk/typescript"
+          cp package-lock.json "$d/evidence/sdk-original-lock.json"
+          test "$(git hash-object package.json)" = 1667396de2a8e496d1246bb1beae34a6e4af1bd2
+          test "$(git hash-object package-lock.json)" = fcbcd4d8200cff57b071dd5aa9b55a48094a727b
+          git -C "$GITHUB_WORKSPACE" show 3ac9f819573231c2dd00f68bfef77cf5e8ed2607:core/sdk/typescript/package-lock.json > package-lock.json
+          test "$(git hash-object package-lock.json)" = 671be601e7fba62a0d0b3f3a3fbb5dd8f9190bcd
+          python3 "$GITHUB_WORKSPACE/scripts/ci/sdk_node_test_experiment.py" "$PWD" > "$d/evidence/sdk-test-inventory.json"
+          npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+          test "$(git hash-object package-lock.json)" = 5802cc9a6f40826f8751c9668e390e4aea778c96
+          test "$(git hash-object package.json)" = af34000623b35eab1a39929cf425a3de17ca7ad8
+          test "$(git hash-object src/__tests__/client.test.ts)" = d559e8568c9797b69f03eaa9bcc0d97ae81db62e
+          test "$(git hash-object src/__tests__/smoke.test.ts)" = eb7c627ab066ccf7ba3b495ae10eae8897e795dc
+          test "$(git hash-object src/__tests__/verifyTrace.test.ts)" = 699c1022719f0a7f4cf5787b7dae2360d68f2f19
+          test "$(git hash-object tsconfig.test-experiment.json)" = 914fc2c2e0c8514a859648f344793b67290ebe07
+          cp package.json "$d/evidence/sdk-package.json"
+          cp package-lock.json "$d/evidence/sdk-lock.json"
+          mkdir -p "$d/evidence/sdk-tests"
+          cp src/__tests__/*.test.ts tsconfig.test-experiment.json "$d/evidence/sdk-tests/"
+          rm -rf "$d/work/core/sdk/typescript"
+          cp -a "$PWD" "$d/work/core/sdk/typescript"
+      - name: Resolve workspace or demo graph natively
+        id: resolve
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-pruning"
+          case "$SCOPE" in
+            workspace)
+              cd "$d/work/runtime/ledger"
+              cp package-lock.json "$d/evidence/ledger-before-lock.json"
+              npm update minimatch --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund
+              cp package-lock.json "$d/evidence/ledger-lock.json"
+              cd "$d/work"
+              cp package-lock.json "$d/evidence/before-lock.json"
+              npm update minimatch --package-lock-only --ignore-scripts --no-audit --no-fund
+              node scripts/check_npm_lockfile_parity.mjs
+              ;;
+            demo)
+              cd "$d/work/demos/verifiable-mcp-fraud"
+              cp package.json "$d/evidence/before-package.json"
+              cp package-lock.json "$d/evidence/before-lock.json"
+              python3 - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path(".")
+          tests = {str(p) for p in root.rglob("*") if p.is_file() and
+                   (".test." in p.name or ".spec." in p.name)}
+          assert tests == {"tests/mcp-stdio.test.mjs"}, tests
+          path = root / "package.json"
+          pkg = json.loads(path.read_text())
+          assert pkg["scripts"]["test"] == "jest"
+          for dep in ("jest", "ts-jest"):
+              del pkg["devDependencies"][dep]
+          pkg["scripts"]["test"] = "npm run build && node --test tests/mcp-stdio.test.mjs"
+          path.write_text(json.dumps(pkg, indent=2) + "\n")
+          PY
+              npm update minimatch --package-lock-only --ignore-scripts --no-audit --no-fund
+              ;;
+            *) exit 1 ;;
+          esac
+          cp package.json "$d/evidence/package.json"
+          cp package-lock.json "$d/evidence/package-lock.json"
+          python3 - "$d/evidence" "$SCOPE" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          def load(name):
+              return json.loads((root / name).read_text())
+          old = load("before-lock.json")["packages"]
+          new = load("package-lock.json")["packages"]
+          delta = {k: {"before": old.get(k), "after": new.get(k)}
+                   for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)}
+          (root / "graph-delta.json").write_text(json.dumps(delta, indent=2) + "\n")
+          print("graph entries:", len(old), "->", len(new), "changed", len(delta))
+          if sys.argv[2] == "demo":
+              before, after = load("before-package.json"), load("package.json")
+              for dep in ("jest", "ts-jest"):
+                  del before["devDependencies"][dep]
+              before["scripts"]["test"] = "npm run build && node --test tests/mcp-stdio.test.mjs"
+              assert before == after
+              assert not any(k.endswith(("/jest", "/ts-jest", "/glob")) for k in new)
+              assert new["../../core/sdk/typescript"]["devDependencies"] == load("sdk-package.json")["devDependencies"]
+          PY
+          sha256sum package.json package-lock.json > "$d/evidence/SHA256SUMS"
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          sha256sum -c "$d/evidence/SHA256SUMS"
+      - name: Capture both advisory scopes
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-pruning"
+          cd "$d/work"
+          if [[ "$SCOPE" == demo ]]; then cd demos/verifiable-mcp-fraud; fi
+          code=0
+          npm audit --json --audit-level=low > "$d/evidence/all.json" || code=$?
+          printf '%s\n' "$code" > "$d/evidence/all.exit"
+          code=0
+          npm audit --omit=dev --json --audit-level=low > "$d/evidence/production.json" || code=$?
+          printf '%s\n' "$code" > "$d/evidence/production.exit"
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for scope in ("all", "production"):
+              report = json.loads((root / (scope + ".json")).read_text())
+              assert "error" not in report and isinstance(report.get("vulnerabilities"), dict)
+              print(scope, report["metadata"]["vulnerabilities"])
+              for name, item in sorted(report["vulnerabilities"].items()):
+                  print(name, item.get("severity"), item.get("nodes"))
+                  for via in item.get("via", []):
+                      if isinstance(via, dict):
+                          print(via.get("url"), via.get("range"), via.get("title"))
+          PY
+      - name: Execute SDK and unchanged ledger or demo controls
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-pruning"
+          cd "$d/work"
+          if [[ "$SCOPE" == workspace ]]; then
+            npm ci --no-audit --no-fund
+            npm run build -w @provability-fabric/core-sdk-typescript
+            npm test -w @provability-fabric/core-sdk-typescript | tee "$d/evidence/sdk-test.txt"
+            grep -Fx '# tests 14' "$d/evidence/sdk-test.txt"
+            grep -Fx '# pass 14' "$d/evidence/sdk-test.txt"
+            npm run prisma:generate -w provability-fabric-ledger
+            npm run typecheck:server -w provability-fabric-ledger
+            npm test -w provability-fabric-ledger -- --runInBand 2>&1 | tee "$d/evidence/ledger-test.txt"
+            grep -E 'Tests: +21 passed, 21 total' "$d/evidence/ledger-test.txt"
+          else
+            (cd "$d/sdk/core/sdk/typescript" && npm ci --workspaces=false --no-audit --no-fund && npm run build)
+            cp -a "$d/sdk/core/sdk/typescript/dist" core/sdk/typescript/
+            cd demos/verifiable-mcp-fraud
+            npm ci --no-audit --no-fund
+            npm run lint
+            npm test 2>&1 | tee "$d/evidence/demo-test.txt"
+            grep -Fx '# tests 1' "$d/evidence/demo-test.txt"
+            grep -Fx '# pass 1' "$d/evidence/demo-test.txt"
+          fi
+          sha256sum -c "$d/evidence/SHA256SUMS"
+          git -C "$GITHUB_WORKSPACE" diff --exit-code
+      - name: Build demo image and verify actual HTTP transport
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' && matrix.scope == 'demo' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-pruning"
+          cd "$d/work"
+          docker build --pull -f demos/verifiable-mcp-fraud/Dockerfile -t pf-npm-pruning-demo:ci .
+          docker run -d --name pf-npm-pruning-demo --publish 127.0.0.1:13001:3001 \
+            --env MCP_ENABLE_STDIO=false pf-npm-pruning-demo:ci
+          python3 - <<'PY'
+          import json, time
+          from urllib.request import urlopen
+          from urllib.error import URLError
+          for _ in range(40):
+              try:
+                  with urlopen("http://127.0.0.1:13001/health", timeout=2) as response:
+                      assert response.status == 200 and response.read() == b"ok"
+                  break
+              except (URLError, TimeoutError, ConnectionError):
+                  time.sleep(1)
+          else:
+              raise RuntimeError("candidate image did not become ready")
+          with urlopen("http://127.0.0.1:13001/api/tools", timeout=5) as response:
+              assert response.status == 200
+              tools = json.load(response)
+              assert isinstance(tools, list) and tools
+          PY
+          docker exec pf-npm-pruning-demo sha256sum package-lock.json > "$d/evidence/image-lock.txt"
+          test "$(cut -d' ' -f1 "$d/evidence/image-lock.txt")" = "$(sha256sum demos/verifiable-mcp-fraud/package-lock.json | cut -d' ' -f1)"
+      - name: Clean isolated demo container
+        if: ${{ always() && matrix.scope == 'demo' }}
+        run: |
+          if docker container inspect pf-npm-pruning-demo >/dev/null 2>&1; then
+            docker logs pf-npm-pruning-demo > "$RUNNER_TEMP/npm-pruning/evidence/container.log" 2>&1
+            docker rm -f pf-npm-pruning-demo
+          fi
+      - name: Require strict zero-finding policy
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/npm-pruning/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for scope in ("all", "production"):
+              report = json.loads((root / (scope + ".json")).read_text())
+              counts = report["metadata"]["vulnerabilities"]
+              assert "error" not in report and report["vulnerabilities"] == {}, scope
+              assert (root / (scope + ".exit")).read_text().strip() == "0", scope
+              assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                         ("info", "low", "moderate", "high", "critical", "total")), (scope, counts)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: npm-native-pruning-${{ matrix.scope }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npm-pruning/evidence/
+          if-no-files-found: error

@@ -2,6 +2,7 @@
 """Read-only GitHub Actions metadata verifier; never authorizes a release."""
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 import json
 import re
 from urllib.request import Request, build_opener, HTTPRedirectHandler
@@ -36,8 +37,8 @@ def _timestamp(value):
     _check(isinstance(value, str), "invalid timestamp")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise EvidenceError("invalid timestamp") from exc
+    except ValueError:
+        raise EvidenceError("invalid timestamp") from None
     _check(parsed.tzinfo is not None, "timestamp lacks offset")
     return parsed
 
@@ -76,7 +77,7 @@ def verify(policy, run, jobs_response, *, now):
     about the executable's actual security properties or release approval.
     """
     policy.validate()
-    _check(isinstance(now, datetime) and now.tzinfo is not None, "invalid clock")
+    _check(isinstance(now, datetime) and now.utcoffset() is not None, "invalid clock")
     _check(type(run) is dict and type(jobs_response) is dict, "invalid API object")
     expected = {
         "id": policy.run_id, "workflow_id": policy.workflow_id,
@@ -112,6 +113,11 @@ def verify(policy, run, jobs_response, *, now):
         }.items():
             _check(type(job.get(key)) is type(value) and job[key] == value,
                    "job mismatch: " + key)
+        started = _timestamp(job.get("started_at"))
+        completed = _timestamp(job.get("completed_at"))
+        _check(started <= completed <= updated, "invalid job chronology")
+        _check(timedelta(0) <= now - completed <= policy.max_age,
+               "job outside freshness window")
         steps = job.get("steps")
         _check(type(steps) is list and all(type(s) is dict for s in steps),
                "invalid job steps")
@@ -131,7 +137,7 @@ def retrieve(policy, token, *, now=None):
            "missing or invalid API credential")
     opener = build_opener(NoRedirect())
     root = "https://api.github.com/repos/" + policy.repository + "/actions/runs/"
-    def read(suffix):
+    def read(suffix, stage):
         req = Request(root + suffix, headers={
             "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "pf-release-metadata-verifier",
@@ -141,9 +147,24 @@ def retrieve(policy, token, *, now=None):
                 _check(response.status == 200, "unexpected HTTP status")
                 data = response.read(MAX_BYTES + 1)
                 _check(len(data) <= MAX_BYTES, "API response exceeds limit")
-                return json.loads(data, object_pairs_hook=_json_object)
-        except (URLError, OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise EvidenceError("GitHub API retrieval failed") from exc
-    run = read(str(policy.run_id))
-    jobs = read(f"{policy.run_id}/attempts/{policy.attempt}/jobs?per_page=100")
+                stage += "_decode"
+                obj = json.loads(data, object_pairs_hook=_json_object)
+                _check(type(obj) is dict, "invalid API object")
+                # Bound structural depth independently of the Python decoder.
+                stack = [(obj, 1)]
+                while stack:
+                    value, depth = stack.pop()
+                    if type(value) in (dict, list):
+                        _check(depth <= 32, "API response exceeds nesting limit")
+                        children = value.values() if type(value) is dict else value
+                        stack.extend((child, depth + 1) for child in children
+                                     if type(child) in (dict, list))
+                return obj
+        except EvidenceError:
+            raise
+        except (URLError, OSError, HTTPException, ValueError, RecursionError):
+            # Never chain transport or parser exceptions containing response data.
+            raise EvidenceError("GitHub API retrieval failed: " + stage) from None
+    run = read(str(policy.run_id), "run")
+    jobs = read(f"{policy.run_id}/attempts/{policy.attempt}/jobs?per_page=100", "jobs")
     return verify(policy, run, jobs, now=now or datetime.now(timezone.utc))

@@ -14,5 +14,5 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/target/release/tool-broker /usr/local/bin/tool-broker
-ENV KERNEL_URL=http://runtime-sidecar:8006
+# No default approval authority. The operator provisions all required inputs.
 CMD ["tool-broker"]

@@ -15,4 +15,3 @@ tracing-subscriber = "0.3"
 uuid = { version = "1.0", features = ["v4"] }
 base64 = "0.21"
 axum = { version = "=0.7.9", features = ["http2"] }
-jsonwebtoken = "9.0"

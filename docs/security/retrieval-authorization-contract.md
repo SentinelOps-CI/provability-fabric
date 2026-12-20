@@ -177,10 +177,10 @@ provisioning, retention and retry/outbox semantics still need qualification.
 Set `RETRIEVAL_POSTGRES_URL` to a dedicated restricted SELECT role after
 administrator-run schema migration. The gateway rejects empty or invalid
 configuration, owners, superusers, RLS bypass roles, roles with table write
-privileges, and missing forced RLS or restrictive guard. This startup check
-does not establish policy expression correctness or the absence of indirect
-privileges. Operators must verify the actual database policy and trust the
-administrator. Absence of the variable preserves the historical memory mode.
+privileges, and missing forced RLS or restrictive guard. The checks now include the exact
+restrictive tenant predicate and direct role privileges, as described below.
+Operators must trust the administrator and independently monitor subsequent
+catalog and privilege changes. Absence of the variable preserves the historical memory mode.
 
 PostgreSQL serving bypasses the result cache because document labels and
 contents are mutable independently of the gateway. A database read failure
@@ -196,3 +196,7 @@ rollout, ledger-persistence test or general proof of mediation.
 ### Bounded trust-root configuration and rotation semantics
 
 The candidate parses the key object directly, rejecting duplicate (including escaped-equivalent) IDs before map construction. Limits are 16 KiB of configuration, 32 keys, 128 bytes per key ID and 512 bytes for the issuer identifier; whitespace/control characters in identifiers, weak Ed25519 keys and aliases of identical public key material reject startup. Distinct keys under distinct identifiers support overlap during rotation. Removing a key from configuration rejects its still-unexpired credentials only on instances that have actually loaded the new configuration. This immutable verifier has no hot reload, fleet-wide atomic revocation or individual token revocation. A restart test models overlap, new-key-only state and a stale instance; it does not demonstrate fleet convergence. Production acceptance requires an independently administered issuer with authenticated principal-to-tenant/subject/scope mapping, private-key custody, audited issuance, distribution and rollout observability, an emergency key-removal procedure and explicit replay/revocation semantics. Do not replace this with a signer that trusts caller-supplied identity or scopes.
+
+### Serving-relation and policy-definition checks
+
+The PostgreSQL serving adapter pins `public.documents` and the transaction-local search path. Startup requires the exact restrictive `FOR ALL TO PUBLIC` tenant predicate for both USING and WITH CHECK, forced RLS, and a restricted direct login with no explicit role memberships, owner membership, database creation, role creation, replication, schema creation, or table/column mutation privileges. The ordinary relation must not participate in inheritance or partitioning. The policy expression comparison is deliberately conservative and depends on the supported PostgreSQL deparser; deployment-specific schemas and group-based grants require explicit review. A disposable CI mutation retains the policy name and restrictive flag while replacing its predicates with true, observes the loss of database isolation, requires startup rejection, and restores the predicate before subsequent authorization tests. Explicit query-level tenant filtering remains separate defense in depth. This is startup validation, not protection against a malicious DBA or a guarantee against later catalog drift.

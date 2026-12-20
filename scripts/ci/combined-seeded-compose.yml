@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Disposable CI overlay only. Never apply to a retained or production database.
+services:
+  postgres:
+    image: pgvector/pgvector:pg15
+  retrieval-gateway:
+    environment:
+      - RETRIEVAL_POSTGRES_URL=postgres://pf_retrieval_runtime:${PF_RETRIEVAL_RUNTIME_PASSWORD:?required disposable password}@postgres:5432/sentinelops?sslmode=disable

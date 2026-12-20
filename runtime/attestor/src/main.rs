@@ -1,5 +1,5 @@
 use axum::{
-    extract::Path,
+    extract::{DefaultBodyLimit, Path},
     http::StatusCode,
     response::Json,
     routing::{get, post},
@@ -8,36 +8,33 @@ use axum::{
 use crate::utc_timestamp::UtcTimestamp;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use tracing::{info, warn};
 
 mod attest;
 mod nitro;
 mod sev;
 mod utc_timestamp;
+#[path = "../../shared/heartbeat.rs"]
+mod heartbeat;
+use heartbeat::{decode_key, valid_capsule, Kind, Signal};
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Heartbeat {
-    pub capsule_hash: String,
-    pub timestamp: i64,
-    pub metrics: HeartbeatMetrics,
-}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapsuleKey { capsule_hash: String, key: String }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct HeartbeatMetrics {
-    pub total_actions: u64,
-    pub violations: u64,
-    pub assumption_violations: u64,
-    pub running_spend: f64,
-    pub budget_limit: f64,
-    pub spam_score_limit: f64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TerminateFrame {
-    pub capsule_hash: String,
-    pub timestamp: i64,
-    pub reason: String,
+fn parse_keys(raw: &str) -> anyhow::Result<HashMap<String,[u8;32]>> {
+    anyhow::ensure!(raw.len() <= 262_144, "oversized liveness key registry");
+    let rows: Vec<CapsuleKey> = serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("invalid liveness key registry"))?;
+    anyhow::ensure!(rows.len() <= 1024, "too many liveness keys");
+    let mut keys = HashMap::new();
+    for row in rows {
+        let key = decode_key(&row.key).ok_or_else(|| anyhow::anyhow!("invalid liveness key"))?;
+        anyhow::ensure!(valid_capsule(&row.capsule_hash) && !keys.contains_key(&row.capsule_hash)
+                        && !keys.values().any(|existing| existing == &key), "duplicate or invalid liveness identity");
+        keys.insert(row.capsule_hash,key);
+    }
+    Ok(keys)
 }
 
 #[derive(Debug, Serialize)]
@@ -75,6 +72,7 @@ fn heartbeat_liveness(timestamp: i64, now: UtcTimestamp) -> LivenessResponse {
 
 struct AppState {
     redis_client: redis::Client,
+    keys: HashMap<String,[u8;32]>,
 }
 
 #[tokio::main]
@@ -91,7 +89,12 @@ async fn main() -> anyhow::Result<()> {
     redis::cmd("PING").query_async::<String>(&mut conn).await?;
     info!("Connected to Redis");
 
-    let state = Arc::new(AppState { redis_client });
+    let keys = match std::env::var("PF_ATTESTOR_CAPSULE_KEYS") {
+        Ok(raw) => parse_keys(&raw)?,
+        Err(std::env::VarError::NotPresent) => HashMap::new(),
+        Err(_) => anyhow::bail!("invalid liveness key configuration"),
+    };
+    let state = Arc::new(AppState { redis_client, keys });
 
     // Build application with routes
     let app = Router::new()
@@ -99,6 +102,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/heartbeat", post(handle_heartbeat))
         .route("/terminate", post(handle_terminate))
         .route("/liveness/:hash", get(handle_liveness))
+        .layer(DefaultBodyLimit::max(4096))
         .with_state(state);
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 8080));
@@ -114,61 +118,59 @@ async fn health() -> StatusCode {
     StatusCode::OK
 }
 
-async fn handle_heartbeat(
-    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    Json(heartbeat): Json<Heartbeat>,
-) -> StatusCode {
-    // Reject invalid or future claims before they can replace stored evidence.
-    let now = UtcTimestamp::now();
-    match UtcTimestamp::from_timestamp(heartbeat.timestamp, 0) {
-        Some(timestamp) if timestamp <= now => {}
-        _ => return StatusCode::BAD_REQUEST,
-    }
+// Monotonic atomic write. Exact replay does not refresh the TTL.
+// Redis administration and server clock remain trusted.
+const COMMIT_SIGNAL: &str = r#"
+local old = redis.call('GET', KEYS[1])
+if old then
+  local ok, prior = pcall(cjson.decode, old)
+  if not ok or type(prior) ~= 'table' or type(prior.timestamp) ~= 'number' then return -1 end
+  local current = tonumber(ARGV[1])
+  if prior.timestamp > current then return -2 end
+  if prior.timestamp == current then
+    if old == ARGV[2] then return 0 else return -2 end
+  end
+end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+return 1
+"#;
 
+fn authenticated(state: &AppState, signal: &Signal, expected: Kind) -> bool {
+    signal.kind == expected && state.keys.get(&signal.capsule_hash)
+        .is_some_and(|key| signal.verify(key))
+}
+
+async fn commit_signal(state: Arc<AppState>, signal: Signal, kind: Kind) -> StatusCode {
+    if !authenticated(&state,&signal,kind) { return StatusCode::UNAUTHORIZED; }
+    if !heartbeat_liveness(signal.timestamp,UtcTimestamp::now()).alive { return StatusCode::BAD_REQUEST; }
     let mut conn = match state.redis_client.get_multiplexed_async_connection().await {
         Ok(conn) => conn,
-        Err(e) => {
-            warn!("Failed to get Redis connection: {}", e);
-            return StatusCode::INTERNAL_SERVER_ERROR;
-        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE,
     };
-
-    // Store heartbeat in Redis with TTL
-    let key = format!("heartbeat:{}", heartbeat.capsule_hash);
-    let value = serde_json::to_string(&heartbeat).unwrap();
-    
-    if let Err(e) = conn.set_ex::<_, _, ()>(&key, value, 30u64).await {
-        warn!("Failed to store heartbeat: {}", e);
-        return StatusCode::INTERNAL_SERVER_ERROR;
+    let prefix = match kind { Kind::Heartbeat => "heartbeat:v1:", Kind::Terminate => "terminate:v1:" };
+    let key = format!("{prefix}{}",signal.capsule_hash);
+    let Ok(value) = serde_json::to_string(&signal) else { return StatusCode::INTERNAL_SERVER_ERROR; };
+    let ttl = if kind == Kind::Heartbeat { 30 } else { 3600 };
+    let result: redis::RedisResult<i32> = redis::cmd("EVAL").arg(COMMIT_SIGNAL).arg(1)
+        .arg(key).arg(signal.timestamp).arg(value).arg(ttl).query_async(&mut conn).await;
+    match result {
+        Ok(0 | 1) => StatusCode::OK,
+        Ok(-2) => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
     }
-
-    info!("Received heartbeat from {}", heartbeat.capsule_hash);
-    StatusCode::OK
 }
+
+async fn handle_heartbeat(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    Json(signal): Json<Signal>,
+) -> StatusCode { commit_signal(state,signal,Kind::Heartbeat).await }
 
 async fn handle_terminate(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    Json(terminate): Json<TerminateFrame>,
+    Json(signal): Json<Signal>,
 ) -> StatusCode {
-    let mut conn = match state.redis_client.get_multiplexed_async_connection().await {
-        Ok(conn) => conn,
-        Err(e) => {
-            warn!("Failed to get Redis connection: {}", e);
-            return StatusCode::INTERNAL_SERVER_ERROR;
-        }
-    };
-
-    // Store termination event
-    let key = format!("terminate:{}", terminate.capsule_hash);
-    let value = serde_json::to_string(&terminate).unwrap();
-    
-    if let Err(e) = conn.set_ex::<_, _, ()>(&key, value, 3600u64).await {
-        warn!("Failed to store termination: {}", e);
-        return StatusCode::INTERNAL_SERVER_ERROR;
-    }
-
-    info!("Received termination from {}: {}", terminate.capsule_hash, terminate.reason);
-    StatusCode::OK
+    // Authenticated termination metadata, not a kill operation.
+    commit_signal(state,signal,Kind::Terminate).await
 }
 
 async fn handle_liveness(
@@ -187,13 +189,16 @@ async fn handle_liveness(
         }
     };
 
-    let key = format!("heartbeat:{}", hash);
+    if !valid_capsule(&hash) || !state.keys.contains_key(&hash) {
+        return Json(LivenessResponse::unavailable());
+    }
+    let key = format!("heartbeat:v1:{}", hash);
     let heartbeat_data: Option<String> = conn.get(&key).await.unwrap_or(None);
 
     let result = heartbeat_data
         .as_deref()
-        .and_then(|data| serde_json::from_str::<Heartbeat>(data).ok())
-        .filter(|heartbeat| heartbeat.capsule_hash == hash)
+        .and_then(|data| serde_json::from_str::<Signal>(data).ok())
+        .filter(|heartbeat| heartbeat.capsule_hash == hash && authenticated(&state,heartbeat,Kind::Heartbeat))
         .map(|heartbeat| heartbeat_liveness(heartbeat.timestamp, UtcTimestamp::now()))
         .unwrap_or_else(LivenessResponse::unavailable);
     Json(result)
@@ -248,10 +253,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn key_registry_rejects_ambiguity_and_missing_key() {
+        let a = serde_json::json!({"capsule_hash":"a","key":"17".repeat(32)});
+        let b = serde_json::json!({"capsule_hash":"b","key":"17".repeat(32)});
+        assert!(parse_keys(&serde_json::json!([a.clone()]).to_string()).is_ok());
+        assert!(parse_keys(&serde_json::json!([a.clone(),a.clone()]).to_string()).is_err());
+        assert!(parse_keys(&serde_json::json!([a,b]).to_string()).is_err());
+        assert!(parse_keys(r#"[{"capsule_hash":"a"}]"#).is_err());
+    }
+
     #[tokio::test]
     async fn test_health_endpoint() {
         let state = Arc::new(AppState {
             redis_client: redis::Client::open("redis://localhost:6379").unwrap(),
+            keys: HashMap::new(),
         });
 
         let app = Router::new()

@@ -244,12 +244,23 @@ func testEvidenceHTTPAccess(t *testing.T, db, admin *sql.DB) {
 		if err := db.QueryRow("SELECT COUNT(*) FROM certificates").Scan(&count); err != nil || count != 0 {
 			t.Fatalf("tenant escaped transaction into pooled connection: count=%d err=%v", count, err)
 		}
-		if _, err := admin.Exec("UPDATE certificates SET cert_data = jsonb_set(cert_data, '{tenant_id}', to_jsonb($1::text)) WHERE tenant_id = $2", tenantB, tenantA); err != nil {
-			t.Fatal(err)
+		for _, mutation := range []struct{ field, bad, good string }{
+			{"tenant_id", tenantB, tenantA},
+			{"session_id", "wrong-session", "shared-session"},
+			{"policy_hash", "wrong-policy", "policy"},
+			{"ni_monitor", "deny", "inapplicable"},
+		} {
+			if _, err := admin.Exec("UPDATE public.certificates SET cert_data = jsonb_set(cert_data, ARRAY[$1::text], to_jsonb($2::text)) WHERE tenant_id = $3", mutation.field, mutation.bad, tenantA); err != nil {
+				t.Fatal(err)
+			}
+			call("POST", "/search", tokenA, empty, 500)
+			call("GET", "/cert/shared-session", tokenA, nil, 500)
+			call("POST", "/packet", tokenA, empty, 500)
+			if _, err := admin.Exec("UPDATE public.certificates SET cert_data = jsonb_set(cert_data, ARRAY[$1::text], to_jsonb($2::text)) WHERE tenant_id = $3", mutation.field, mutation.good, tenantA); err != nil {
+				t.Fatal(err)
+			}
+			call("POST", "/search", tokenA, empty, 200)
 		}
-		call("POST", "/search", tokenA, empty, 500)
-		call("GET", "/cert/shared-session", tokenA, nil, 500)
-		call("POST", "/packet", tokenA, empty, 500)
 	}
 	service.signer = controlledSigner{}
 	call("POST", "/cert", tokenA, cert(tenantA), 503)

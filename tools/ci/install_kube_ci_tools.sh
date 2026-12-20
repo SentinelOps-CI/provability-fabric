@@ -23,17 +23,8 @@ d="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pf-clis.XXXXXX")"
 trap 'rm -rf "$d"' EXIT
 cd "$d"
 fetch() {
-  # Log only the original public versioned URL, never a redirected URL
-  # containing a signed short-lived release-asset credential.
-  printf 'Downloading %s from %s\n' "$2" "$1"
-  # Nonstandard upstream HTTP errors (observed 618) are not covered by
-  # curl's default retry status set. Bound retries of all failures, then
-  # fail closed; no unverified alternate download or cached binary.
-  curl --fail --location --silent --show-error \
-    --retry 2 --retry-all-errors --retry-max-time 120 \
-    --connect-timeout 15 --max-time 60 \
-    --proto '=https' --proto-redir '=https' --output "$2.partial" "$1"
-  mv -- "$2.partial" "$2"
+  curl --fail --location --silent --show-error --retry 3 --max-time 120 \
+    --proto '=https' --proto-redir '=https' --output "$2" "$1"
 }
 verify_checksum() {
   python3 - "$1" "$2" <<'PY'

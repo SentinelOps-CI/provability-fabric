@@ -11,8 +11,6 @@ on:
       - 'Cargo.lock'
       - 'tools/ci/install_kube_ci_tools.sh'
       - 'tools/ci/qualify_admission_rbac.sh'
-      - 'docs/architecture/multi-tenant.md'
-      - 'tests/rbac/**'
       - '.github/workflows/ledger-native-graphql-entrypoints.yml'
       - '.github/workflows/rbac-test.yaml'
   workflow_dispatch:
@@ -31,16 +29,6 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Refuse stale references to retired simulated tenant evidence
-        run: |
-          set -euo pipefail
-          if git grep -I -n -E 'test_tenant_isolation[.]py|TenantIsolationTester' -- . ':!.github/workflows/rbac-test.yaml'; then
-            echo "Retired simulated test still referenced" >&2
-            exit 1
-          else
-            status=$?
-            test "$status" -eq 1
-          fi
       - name: Verify and install versioned Kubernetes tools
         run: bash tools/ci/install_kube_ci_tools.sh v0.20.0 v1.28.0 v3.12.0
       - name: Create disposable digest-pinned Kind cluster

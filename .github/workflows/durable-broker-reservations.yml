@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Durable broker reservation (candidate)
+on:
+  pull_request:
+    branches: [security/main-rust-consolidation-20261129, security/snapshot-durable-pre-effect-20261202, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'runtime/tool-broker/src/**'
+      - 'core/policy-kernel/**'
+      - 'core/crypto/dsse-rs/**'
+      - '.github/workflows/durable-broker-reservations.yml'
+permissions:
+  contents: read
+jobs:
+  reservation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/policy-kernel/go.mod
+          cache-dependency-path: core/policy-kernel/go.sum
+      - name: Verify native Go checksum stability in isolated candidate
+        env:
+          GOWORK: "off"
+          GOPROXY: "https://proxy.golang.org"
+          GOSUMDB: "sum.golang.org"
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/kernel-native-resolution"
+          mkdir -p "$out"
+          git rev-parse HEAD > "$out/source.txt"
+          git archive HEAD core/policy-kernel core/crypto/dsse | tar -x -C "$out"
+          cd "$out/core/policy-kernel"
+          cp go.mod "$out/before.mod"
+          cp go.sum "$out/before.sum"
+          go version > "$out/go-version.txt"
+          go env GOPROXY GOSUMDB > "$out/resolver.txt"
+          go mod download all 2>&1 | tee "$out/download.txt"
+          cmp go.mod "$out/before.mod"
+          python3 - "$out/before.sum" go.sum <<'PY'
+          import sys
+          from pathlib import Path
+          before, after = (set(Path(p).read_text().splitlines()) for p in sys.argv[1:])
+          assert before == after, "tracked checksum graph drift"
+          print("locked checksum population", len(after))
+          PY
+          cmp go.sum "$out/before.sum"
+          go mod verify | tee "$out/verify.txt"
+          go list -mod=readonly -m all > "$out/modules.txt"
+          cp go.mod go.sum "$out/"
+          (cd "$out" && sha256sum go.mod go.sum > SHA256SUMS)
+          mkdir -m 700 "$out/fixture"
+          PF_GO_APPROVAL_FIXTURE="$out/fixture" go test -mod=readonly -count=1 -run '^TestBoundApprovalActualKernel$' -v . 2>&1 | tee "$out/go-test.txt"
+          grep -F -- '--- PASS: TestBoundApprovalActualKernel' "$out/go-test.txt"
+          cmp go.sum "$out/go.sum"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: kernel-native-resolution-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/kernel-native-resolution/*.txt
+            ${{ runner.temp }}/kernel-native-resolution/before.mod
+            ${{ runner.temp }}/kernel-native-resolution/before.sum
+            ${{ runner.temp }}/kernel-native-resolution/go.mod
+            ${{ runner.temp }}/kernel-native-resolution/go.sum
+            ${{ runner.temp }}/kernel-native-resolution/SHA256SUMS
+            ${{ runner.temp }}/kernel-native-resolution/fixture/
+          if-no-files-found: error
+      - name: Actual uncached Go kernel to strict Rust approval consumer
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          export PF_GO_APPROVAL_FIXTURE="$RUNNER_TEMP/go-kernel-approval"
+          mkdir -m 700 "$PF_GO_APPROVAL_FIXTURE"
+          (cd core/policy-kernel && go test -mod=readonly -count=1 -run '^TestBoundApprovalActualKernel$' -v .) | tee "$PF_GO_APPROVAL_FIXTURE/go-test.txt"
+          grep -F -- '--- PASS: TestBoundApprovalActualKernel' "$PF_GO_APPROVAL_FIXTURE/go-test.txt"
+          cargo test --locked -p tool-broker signed_approval::tests::actual_go_kernel_approval_interoperability -- --exact --ignored --nocapture | tee "$PF_GO_APPROVAL_FIXTURE/rust-test.txt"
+          grep -F '1 passed; 0 failed' "$PF_GO_APPROVAL_FIXTURE/rust-test.txt"
+          git diff --exit-code -- Cargo.lock core/policy-kernel/go.mod core/policy-kernel/go.sum
+      - name: Build and test provisioned issuer executable
+        working-directory: core/policy-kernel
+        env:
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -count=1 -v ./cmd/pf-bound-issuer | tee "$RUNNER_TEMP/issuer-host.txt"
+          for case in ReadOwnedRejectsUnsafeFiles SignerRequiresPinnedEd25519Key ConfigRejectsAmbiguousFields SocketRefusesExistingPath; do
+            grep -F -- "--- PASS: Test$case" "$RUNNER_TEMP/issuer-host.txt"
+          done
+          go build -mod=readonly -o "$RUNNER_TEMP/pf-bound-issuer" ./cmd/pf-bound-issuer
+          sha256sum "$RUNNER_TEMP/pf-bound-issuer" >> "$RUNNER_TEMP/issuer-host.txt"
+          git diff --exit-code -- go.mod go.sum
+      - name: Verify restricted issuer service lifecycle
+        env:
+          GOWORK: "off"
+        run: |
+          set -euo pipefail
+          (cd core/policy-kernel && go test -mod=readonly -count=1 -run '^TestBoundApprovalService' -v .) | tee "$RUNNER_TEMP/issuer-service.txt"
+          for case in RejectsSameUID Lifecycle CancellationAndAttemptLimit; do
+            grep -F -- "--- PASS: TestBoundApprovalService$case" "$RUNNER_TEMP/issuer-service.txt"
+          done
+          git diff --exit-code -- core/policy-kernel/go.mod core/policy-kernel/go.sum
+      - name: Actual Go issuer to Rust broker framed socket exchange
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          cargo test --locked -p tool-broker --no-run
+          out=$(mktemp -d /tmp/pf-approval-socket.XXXXXX)
+          export PF_GO_APPROVAL_FIXTURE="$out"
+          export PF_GO_APPROVAL_SOCKET_FIXTURE="$out/approval.sock"
+          export PF_KERNEL_APPROVAL_SOCKET="$PF_GO_APPROVAL_SOCKET_FIXTURE"
+          export PF_KERNEL_APPROVAL_UID="$(id -u)"
+          test "$PF_KERNEL_APPROVAL_UID" -ne 0
+          (cd core/policy-kernel && go test -mod=readonly -count=1 -run '^TestBoundApprovalActualKernel$' -v .) > "$RUNNER_TEMP/kernel-socket-go.txt" 2>&1 &
+          issuer_pid=$!
+          trap 'kill "$issuer_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 100); do
+            if test -S "$PF_KERNEL_APPROVAL_SOCKET"; then break; fi
+            kill -0 "$issuer_pid"
+            sleep 0.1
+          done
+          test -S "$PF_KERNEL_APPROVAL_SOCKET"
+          cargo test --locked -p tool-broker approval_transport::tests::actual_go_issuer_broker_transport -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/kernel-socket-broker.txt"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/kernel-socket-broker.txt"
+          wait "$issuer_pid"
+          grep -F -- '--- PASS: TestBoundApprovalActualKernel' "$RUNNER_TEMP/kernel-socket-go.txt"
+          git diff --exit-code -- Cargo.lock core/policy-kernel/go.mod core/policy-kernel/go.sum
+      - name: Native durable replay and abrupt-process recovery controls
+        run: |
+          set -euo pipefail
+          cargo test --locked -p tool-broker durable_plan_ids::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/reservation.txt"
+          grep -F '6 passed; 0 failed; 1 ignored' "$RUNNER_TEMP/reservation.txt"
+          cargo test --locked -p tool-broker signed_approval::tests:: -- --test-threads=1 | tee "$RUNNER_TEMP/signed-approval.txt"
+          grep -F '2 passed; 0 failed; 1 ignored' "$RUNNER_TEMP/signed-approval.txt"
+          cargo test --locked -p tool-broker -- --test-threads=1
+          cargo test --locked -p tool-broker
+          cargo check --locked -p tool-broker
+          git diff --exit-code -- Cargo.lock
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: durable-broker-reservation-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/reservation.txt
+            ${{ runner.temp }}/signed-approval.txt
+            ${{ runner.temp }}/go-kernel-approval/
+            ${{ runner.temp }}/kernel-socket-broker.txt
+            ${{ runner.temp }}/kernel-socket-go.txt
+            ${{ runner.temp }}/issuer-service.txt
+            ${{ runner.temp }}/issuer-host.txt
+          if-no-files-found: error

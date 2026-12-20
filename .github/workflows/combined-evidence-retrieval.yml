@@ -2,7 +2,7 @@
 name: Combined evidence and retrieval Compose qualification
 on:
   pull_request:
-    branches: [main, security/evidence-tenant-access-20261125]
+    branches: [main, security/evidence-tenant-access-20261125, security/combined-rust-ledger-qualification-20261129]
     paths:
       - 'docker-compose.yml'
       - 'services/evidence-service/**'

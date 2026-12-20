@@ -2,11 +2,14 @@
 name: FIFO independent runner repeatability
 on:
   pull_request:
-    branches: [main]
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
     paths:
       - 'runtime/sidecar-watcher/**'
       - 'Cargo.lock'
       - '.github/workflows/fifo-repeatability.yml'
+      - 'tools/ci/fifo_repeatability_evidence.py'
+      - 'tools/ci/fifo_matched_revision_comparison.py'
+      - 'tests/test_fifo_repeatability_evidence.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,6 +33,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/fifo-repeat"
           {
             git rev-parse HEAD
+            git rev-parse 'HEAD^{tree}'
+            sha256sum Cargo.lock rust-toolchain.toml
+            printf 'run=%s attempt=%s replica=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${{ matrix.replica }}"
             rustc --version --verbose
             cargo --version
             uname -a
@@ -68,6 +74,16 @@ jobs:
         run: |
           set -euo pipefail
           cargo run --locked --release -p sidecar-watcher --example queue_performance_diagnostic | tee "$RUNNER_TEMP/fifo-repeat/paired.csv"
+      - name: Independently adjudicate complete gate and diagnostic evidence
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p test_fifo_repeatability_evidence.py -v
+          python3 tools/ci/fifo_repeatability_evidence.py "$RUNNER_TEMP/fifo-repeat" \
+            --source "${{ github.event.pull_request.head.sha || github.sha }}" \
+            --tree "$(git rev-parse 'HEAD^{tree}')" --run "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" --replica "${{ matrix.replica }}" \
+            > "$RUNNER_TEMP/fifo-repeat/adjudication.json"
       - name: Retain all trials, never select a passing subset
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -75,3 +91,44 @@ jobs:
           name: fifo-repeatability-${{ matrix.replica }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fifo-repeat/
           if-no-files-found: error
+
+  matched-revision-comparison:
+    name: Same-host pinned FIFO revision comparison (diagnostic only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5c154b925ff76d5d972d23dc91bc9d4a006d198c
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a1c3bc03545367826c09d9cacc1220267cd26d33
+          path: mutex
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: crossbeam
+          persist-credentials: false
+      - name: Measure unchanged source implementations with identical harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile crossbeam/tools/ci/fifo_matched_revision_comparison.py
+          python3 crossbeam/tools/ci/fifo_matched_revision_comparison.py \
+            --baseline "$GITHUB_WORKSPACE/baseline" \
+            --baseline-sha 5c154b925ff76d5d972d23dc91bc9d4a006d198c \
+            --mutex "$GITHUB_WORKSPACE/mutex" \
+            --mutex-sha a1c3bc03545367826c09d9cacc1220267cd26d33 \
+            --crossbeam "$GITHUB_WORKSPACE/crossbeam" \
+            --crossbeam-sha "${{ github.event.pull_request.head.sha || github.sha }}" \
+            --output "$RUNNER_TEMP/fifo-revisions"
+      - name: Preserve build logs, all trial outcomes, and source identities
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fifo-pinned-revisions-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fifo-revisions/
+          if-no-files-found: warn

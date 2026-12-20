@@ -15,6 +15,9 @@ on:
       - "scripts/db/**"
       - "scripts/docker-compose-smoke.sh"
       - "tests/test_compose_receipt_key.py"
+      - "tests/test_broker_wiring.py"
+      - "scripts/check_wiring.py"
+      - "schemas/pf-env.schema.json"
       - "scripts/retrieval_auth_smoke.py"
       - "tests/test_retrieval_auth_smoke.py"
       - "charts/**"
@@ -28,34 +31,16 @@ on:
       - "scripts/db/**"
       - "scripts/docker-compose-smoke.sh"
       - "tests/test_compose_receipt_key.py"
+      - "tests/test_broker_wiring.py"
+      - "scripts/check_wiring.py"
+      - "schemas/pf-env.schema.json"
       - "scripts/retrieval_auth_smoke.py"
       - "tests/test_retrieval_auth_smoke.py"
       - "charts/**"
 
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      kind: ${{ steps.filter.outputs.kind }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Path filter (Kind / admission)
-        uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            kind:
-              - 'runtime/admission-controller/**'
-              - 'charts/**'
-              - 'tests/integration/test_happy_path.py'
-              - 'tests/integration/test_violation_path.py'
-              - 'scripts/test_admission_parity.sh'
-
   integration:
     runs-on: ubuntu-latest
-    needs: changes
     timeout-minutes: 30
 
     steps:
@@ -76,33 +61,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # Kind/Helm only when admission/helm paths change; compose-smoke is the default signal.
-      - name: Install Kind
-        if: needs.changes.outputs.kind == 'true'
-        run: |
-          set -euo pipefail
-          curl -Lo ./kind "https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64"
-          chmod +x ./kind
-          sudo mv ./kind /usr/local/bin/kind
-          kind version
-
-      - name: Set up Helm
-        if: needs.changes.outputs.kind == 'true'
-        uses: azure/setup-helm@v3
-        with:
-          version: v3.12.0
-
-      - name: Cache Kind images
-        if: needs.changes.outputs.kind == 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.kind
-            /tmp/kind
-          key: ${{ runner.os }}-kind-${{ hashFiles('**/Dockerfile') }}
-          restore-keys: |
-            ${{ runner.os }}-kind-
-
+      # Compose-only integration: Kubernetes admission has separate native gates.
       - name: Run integration tests (compose/F06; no Kind required)
         env:
           PF_SHADOW_MODE: "1"
@@ -125,16 +84,15 @@ jobs:
       - name: Test disposable Ed25519 JWT smoke contract
         run: python -m unittest discover -s tests -p 'test_retrieval_auth_smoke.py' -v
 
+      - name: Verify broker deployment containment and wiring regressions
+        run: |
+          python -m unittest discover -s tests -p 'test_broker_wiring.py' -v
+          python scripts/check_wiring.py
+
       - name: Docker Compose smoke (F21)
         run: |
           chmod +x scripts/docker-compose-smoke.sh
           bash scripts/docker-compose-smoke.sh full
-
-      - name: Cleanup Kind cluster
-        if: always() && needs.changes.outputs.kind == 'true'
-        run: |
-          # ci-honesty: justified F06 optional Kind teardown when cluster may not exist
-          kind delete cluster --name provability-fabric-test || true
 
       - name: Prune Docker images
         if: always()

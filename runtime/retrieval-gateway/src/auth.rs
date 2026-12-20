@@ -109,10 +109,16 @@ impl TokenVerifier {
             if !valid_identifier(&kid, 128) {
                 bail!("Invalid verifier key ID");
             }
+            if key_b64.len() != 43 {
+                bail!("Verifier keys must be canonical 32-byte encodings");
+            }
             let raw = URL_SAFE_NO_PAD.decode(key_b64.as_bytes())
                 .context("Invalid base64url verifier key")?;
             let bytes: [u8; 32] = raw.try_into()
                 .map_err(|_| anyhow::anyhow!("Verifier keys must be 32 bytes"))?;
+            if URL_SAFE_NO_PAD.encode(bytes) != key_b64 {
+                bail!("Noncanonical verifier key encoding");
+            }
             keys.insert(
                 kid,
                 VerifyingKey::from_bytes(&bytes).context("Invalid Ed25519 public key")?,
@@ -395,6 +401,7 @@ mod tests {
             format!(r#"{{"a":"{public}","a":"{second}"}}"#),
             format!(r#"{{"a":"{public}","\u0061":"{second}"}}"#),
             format!(r#"{{"a":"{public}","b":"{public}"}}"#),
+            format!(r#"{{"a":"{public}="}}"#),
             format!(r#"{{" a":"{public}"}}"#),
             format!(r#"{{"{}":"{public}"}}"#, "k".repeat(129)),
             format!(r#"{{"a":"{public}"}} null"#),

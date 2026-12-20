@@ -36,7 +36,14 @@ func (s *EvidenceService) validateRuntimeDatabase() error {
 	defer cancel()
 	var safe bool
 	err := s.db.QueryRowContext(ctx, `
-		SELECT NOT r.rolsuper AND NOT r.rolbypassrls
+		SELECT current_user = session_user AND r.rolcanlogin
+			AND NOT r.rolsuper AND NOT r.rolbypassrls
+			AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication
+			AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
+			AND NOT EXISTS (SELECT 1 FROM pg_database d WHERE d.datname = current_database()
+				AND pg_has_role(current_user, d.datdba, 'MEMBER'))
+			AND c.relkind = 'r' AND NOT c.relispartition
+			AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid OR i.inhrelid = c.oid)
 			AND NOT pg_has_role(current_user, c.relowner, 'MEMBER')
 			AND row_security_active(c.oid)
 			AND has_table_privilege(c.oid, 'SELECT')
@@ -47,7 +54,7 @@ func (s *EvidenceService) validateRuntimeDatabase() error {
 			AND NOT has_table_privilege(c.oid, 'TRIGGER')
 			AND NOT has_schema_privilege(c.relnamespace, 'CREATE')
 		FROM pg_class c, pg_roles r
-		WHERE c.oid = to_regclass('certificates') AND r.rolname = current_user
+		WHERE c.oid = to_regclass('public.certificates') AND r.rolname = current_user
 	`).Scan(&safe)
 	if err != nil {
 		return fmt.Errorf("inspect runtime database privileges: %w", err)
@@ -68,7 +75,7 @@ func (s *EvidenceService) validateRuntimeDatabase() error {
 			AND pg_get_expr(polwithcheck, polrelid) =
 				'((tenant_id)::text = current_setting(''app.current_tenant''::text, true))'
 		)
-		FROM pg_policy WHERE polrelid = to_regclass('certificates')
+		FROM pg_policy WHERE polrelid = to_regclass('public.certificates')
 	`).Scan(&count, &expected)
 	if err != nil {
 		return fmt.Errorf("inspect runtime tenant policy: %w", err)

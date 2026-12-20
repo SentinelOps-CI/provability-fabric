@@ -19,3 +19,7 @@ No advisory is suppressed. This candidate does not claim that npm findings
 have been fixed: exact advisory paths, reachable affected code and compatible
 updates must be assessed from the fresh audit records. A successful dev-profile
 RBAC experiment is not production identity-provider qualification.
+
+### Integrated audit availability failure
+
+Run 47084400398 passed the image and compatibility jobs and recorded zero findings for standalone-production, then rejected the standalone-all report as invalid or unavailable. The raw response is retained in artifact 15707704369; its contents were not recovered, so the cause is not established. The collector now attempts all four existing scopes independently, retains raw stdout/stderr plus their hashes, process status and pre/post lock identities, and records an explicit invalid state. No summary is emitted if any case is invalid; the original high/critical production threshold and exact report gate remain unchanged. Fresh qualification required. The workflow now explicitly checks out the PR head and labels audit artifacts by source and attempt.

@@ -21,7 +21,13 @@ func (s *EvidenceService) beginTenantTx(ctx context.Context, tenant string, read
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, "SELECT set_config('app.current_tenant', $1, true)", tenant); err != nil {
+	// Bind built-in function resolution for this transaction, independently of
+	// connection defaults. All serving table references are schema-qualified.
+	if _, err := tx.ExecContext(ctx, "SET LOCAL search_path = pg_catalog, public"); err != nil {
+		_ = tx.Rollback()
+		return nil, fmt.Errorf("bind database search path: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "SELECT pg_catalog.set_config('app.current_tenant', $1, true)", tenant); err != nil {
 		_ = tx.Rollback()
 		return nil, fmt.Errorf("bind database tenant: %w", err)
 	}

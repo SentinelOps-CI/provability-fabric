@@ -1,0 +1,5 @@
+# Wasmtime native resolution provenance
+
+The isolated experiment at revision `7ee9940f0dbe002b24be9bd610ae2e89f8ab7ab4` (run 47509502266, job 145641310320, artifact 15928696201) passed the locked native package tests (9/9), existing native security regression, actual production image guest checks, and unchanged workspace Cargo deny (advisories, bans, licenses, sources).
+
+Downloaded archive SHA-256: `a4c1776a9103415cb62b6fedd057f42f8ef86507bc8484e35aaa92ec545280d8`. ZIP CRC and retained SHA256SUMS independently verified. Exactly 26 crate versions/checksums change, with unchanged dependency edges. The two exact Wasmtime pins change from 36.0.22 to 36.0.24. Source archive and experiment remain available at the original revision. Imported blob identities: Cargo.lock `7131ac6ef21c96becf5ad8e823d28ba57275ba5b`, sandbox manifest `fce73b0e7451ebc59ca4e80481de0f39eb69f54f`. The current workflow verifies the exact imported hashes before executing the same tests and unchanged policy. No claim of full integrated qualification before the new campaign completes.

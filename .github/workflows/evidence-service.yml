@@ -2,7 +2,7 @@ name: Evidence Service Build and HTTP Smoke
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
     paths:
       - "services/evidence-service/**"
       - ".github/workflows/evidence-service.yml"
@@ -51,6 +51,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Set up module-compatible Go
         uses: actions/setup-go@v5

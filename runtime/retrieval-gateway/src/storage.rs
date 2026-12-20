@@ -289,22 +289,38 @@ impl PostgresVectorAdapter {
         Ok(Self { pool })
     }
 
-    /// Reject obviously privileged or unprepared serving identities. The
-    /// operator must separately verify the actual RLS policy semantics.
+    /// Require a restricted login and exact restrictive tenant predicate
+    /// on the intended relation. This startup check assumes a trusted DBA.
     pub async fn validate_runtime_role(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await.context("begin runtime role inspection")?;
+        sqlx::query("SET LOCAL search_path = pg_catalog, public")
+            .execute(&mut *tx).await.context("pin inspection search path")?;
         let allowed: bool = sqlx::query_scalar(
-            r#"SELECT NOT r.rolsuper AND NOT r.rolbypassrls
+            r#"SELECT r.rolcanlogin AND current_user = session_user
+                AND NOT r.rolsuper AND NOT r.rolbypassrls
+                AND NOT r.rolcreaterole AND NOT r.rolcreatedb AND NOT r.rolreplication
+                AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)
+                AND NOT EXISTS (SELECT 1 FROM pg_database d WHERE d.datname = current_database()
+                    AND pg_has_role(current_user, d.datdba, 'MEMBER'))
+                AND c.relkind = 'r' AND NOT c.relispartition
+                AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid OR i.inhrelid = c.oid)
+                AND NOT has_schema_privilege(current_user, c.relnamespace, 'CREATE')
                 AND c.relrowsecurity AND c.relforcerowsecurity
                 AND NOT pg_has_role(current_user, c.relowner, 'MEMBER')
                 AND has_table_privilege(current_user, c.oid, 'SELECT')
                 AND NOT has_table_privilege(current_user, c.oid,
                     'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                AND NOT has_any_column_privilege(current_user, c.oid, 'INSERT,UPDATE,REFERENCES')
                 AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid
-                    AND p.polname = 'pf_tenant_guard' AND NOT p.polpermissive)
+                    AND p.polname = 'pf_tenant_guard' AND NOT p.polpermissive
+                    AND p.polcmd = '*' AND p.polroles = ARRAY[0::oid]
+                    AND pg_get_expr(p.polqual, p.polrelid) = '(tenant = current_setting(''app.current_tenant''::text, true))'
+                    AND pg_get_expr(p.polwithcheck, p.polrelid) = '(tenant = current_setting(''app.current_tenant''::text, true))')
                 FROM pg_roles r CROSS JOIN pg_class c
                 WHERE r.rolname = current_user
-                    AND c.oid = to_regclass('documents')"#,
-        ).fetch_one(&self.pool).await.context("inspect retrieval runtime database role")?;
+                    AND c.oid = to_regclass('public.documents')"#,
+        ).fetch_one(&mut *tx).await.context("inspect retrieval runtime database role")?;
+        tx.commit().await.context("finish runtime role inspection")?;
         anyhow::ensure!(allowed, "retrieval requires a non-owner, restricted SELECT role and forced RLS");
         Ok(())
     }
@@ -312,10 +328,12 @@ impl PostgresVectorAdapter {
     /// Run privileged, idempotent migrations; runtime roles have only SELECT.
     pub async fn init_schema(&self) -> Result<()> {
         let mut tx = self.pool.begin().await.context("begin schema transaction")?;
-        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        sqlx::query("SET LOCAL search_path = pg_catalog, public")
+            .execute(&mut *tx).await.context("pin migration search path")?;
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
             .execute(&mut *tx).await.context("enable vector extension")?;
         sqlx::query(
-            r#"CREATE TABLE IF NOT EXISTS documents (
+            r#"CREATE TABLE IF NOT EXISTS public.documents (
                 id TEXT PRIMARY KEY,
                 tenant TEXT NOT NULL,
                 content TEXT NOT NULL,
@@ -328,11 +346,11 @@ impl PostgresVectorAdapter {
         ).execute(&mut *tx).await.context("create documents table")?;
 
         for ddl in [
-            "CREATE INDEX IF NOT EXISTS idx_documents_tenant ON documents (tenant)",
-            "CREATE INDEX IF NOT EXISTS idx_documents_labels ON documents USING GIN (labels)",
-            "CREATE INDEX IF NOT EXISTS idx_documents_embedding ON documents USING ivfflat (embedding vector_cosine_ops)",
-            "ALTER TABLE documents ENABLE ROW LEVEL SECURITY",
-            "ALTER TABLE documents FORCE ROW LEVEL SECURITY",
+            "CREATE INDEX IF NOT EXISTS idx_documents_tenant ON public.documents (tenant)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_labels ON public.documents USING GIN (labels)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_embedding ON public.documents USING ivfflat (embedding vector_cosine_ops)",
+            "ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE public.documents FORCE ROW LEVEL SECURITY",
         ] {
             sqlx::query(ddl).execute(&mut *tx).await.context("initialize document indices and RLS")?;
         }
@@ -344,20 +362,20 @@ impl PostgresVectorAdapter {
             BEGIN
                 IF NOT EXISTS (
                     SELECT 1 FROM pg_policies
-                    WHERE schemaname = current_schema() AND tablename = 'documents'
+                    WHERE schemaname = 'public' AND tablename = 'documents'
                       AND policyname = 'pf_tenant_allow'
                 ) THEN
-                    CREATE POLICY pf_tenant_allow ON documents
+                    CREATE POLICY pf_tenant_allow ON public.documents
                         AS PERMISSIVE FOR ALL
                         USING (tenant = current_setting('app.current_tenant', true))
                         WITH CHECK (tenant = current_setting('app.current_tenant', true));
                 END IF;
                 IF NOT EXISTS (
                     SELECT 1 FROM pg_policies
-                    WHERE schemaname = current_schema() AND tablename = 'documents'
+                    WHERE schemaname = 'public' AND tablename = 'documents'
                       AND policyname = 'pf_tenant_guard'
                 ) THEN
-                    CREATE POLICY pf_tenant_guard ON documents
+                    CREATE POLICY pf_tenant_guard ON public.documents
                         AS RESTRICTIVE FOR ALL
                         USING (tenant = current_setting('app.current_tenant', true))
                         WITH CHECK (tenant = current_setting('app.current_tenant', true));
@@ -373,7 +391,9 @@ impl PostgresVectorAdapter {
     async fn tenant_transaction(&self, tenant: &str) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
         anyhow::ensure!(!tenant.is_empty(), "tenant must be nonempty");
         let mut tx = self.pool.begin().await.context("begin tenant transaction")?;
-        sqlx::query("SELECT set_config('app.current_tenant', $1, true)")
+        sqlx::query("SET LOCAL search_path = pg_catalog, public")
+            .execute(&mut *tx).await.context("pin tenant transaction search path")?;
+        sqlx::query("SELECT pg_catalog.set_config('app.current_tenant', $1, true)")
             .bind(tenant)
             .execute(&mut *tx).await.context("set local tenant context")?;
         Ok(tx)
@@ -423,9 +443,9 @@ impl StorageAdapter for PostgresVectorAdapter {
         // Full label containment rejects mixed classifications and any
         // unclassified record. Empty grants return no search results.
         let rows = sqlx::query(
-            r#"SELECT id, content, labels, metadata,
+            r#"SELECT id, tenant, content, labels, metadata,
                       (embedding <=> ($1::text)::vector)::double precision AS distance
-               FROM documents
+               FROM public.documents
                WHERE tenant = $2 AND cardinality(labels) > 0
                  AND labels <@ $3::text[] AND embedding IS NOT NULL
                ORDER BY embedding <=> ($1::text)::vector, id
@@ -440,6 +460,8 @@ impl StorageAdapter for PostgresVectorAdapter {
         tx.commit().await.context("finish tenant-scoped vector search")?;
 
         rows.into_iter().map(|row| {
+            let stored_tenant: String = row.try_get("tenant")?;
+            anyhow::ensure!(stored_tenant == tenant, "retrieval returned mismatched tenant");
             let distance: f64 = row.try_get("distance")?;
             anyhow::ensure!(distance.is_finite(), "nonfinite vector distance");
             let content: String = row.try_get("content")?;
@@ -460,7 +482,7 @@ impl StorageAdapter for PostgresVectorAdapter {
         let row = sqlx::query(
             r#"SELECT id, tenant, content, labels, metadata,
                       embedding::text AS embedding_text, created_at, updated_at
-               FROM documents WHERE id = $1 AND tenant = $2
+               FROM public.documents WHERE id = $1 AND tenant = $2
                  AND cardinality(labels) > 0 AND labels <@ $3::text[]"#,
         )
         .bind(doc_id).bind(tenant).bind(labels_filter)
@@ -495,7 +517,7 @@ impl StorageAdapter for PostgresVectorAdapter {
             r#"SELECT COUNT(*) AS document_count,
                       COALESCE(SUM(OCTET_LENGTH(content)), 0)::bigint AS total_size_bytes,
                       COALESCE(MAX(updated_at), 0)::bigint AS last_updated
-               FROM documents WHERE tenant = $1"#,
+               FROM public.documents WHERE tenant = $1"#,
         )
         .bind(tenant)
         .fetch_one(&mut *tx).await.context("fetch tenant-scoped statistics")?;
@@ -775,6 +797,7 @@ mod postgres_rls_tests {
             "SELECT rolbypassrls, rolsuper FROM pg_roles WHERE rolname = current_user",
         ).fetch_one(&storage.pool).await.unwrap();
         assert_eq!(role, (false, false));
+        storage.validate_runtime_role().await.expect("prepared restricted serving role");
 
         // A deliberately over-broad permissive policy must not defeat the
         // restrictive tenant guard. This is installed only in disposable CI.
@@ -787,6 +810,23 @@ mod postgres_rls_tests {
         let direct: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM documents")
             .fetch_one(&storage.pool).await.unwrap();
         assert_eq!(direct.0, 0);
+        storage.validate_runtime_role().await.expect("restrictive guard remains exact");
+
+        // Preserve the policy name and restrictive flag, but remove its predicate.
+        // This mutation is deliberately restricted to the disposable CI database.
+        sqlx::query("ALTER POLICY pf_tenant_guard ON public.documents USING (true) WITH CHECK (true)")
+            .execute(&admin.pool).await.unwrap();
+        let rejected = storage.validate_runtime_role().await.is_err();
+        let unguarded: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM public.documents")
+            .fetch_one(&storage.pool).await.unwrap();
+        sqlx::query("ALTER POLICY pf_tenant_guard ON public.documents USING (tenant = current_setting('app.current_tenant', true)) WITH CHECK (tenant = current_setting('app.current_tenant', true))")
+            .execute(&admin.pool).await.unwrap();
+        assert!(rejected, "named but weakened guard must fail startup");
+        assert_eq!(unguarded.0, 5, "mutation must expose the loss of DB-layer isolation");
+        storage.validate_runtime_role().await.expect("restored exact guard");
+        let restored: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM public.documents")
+            .fetch_one(&storage.pool).await.unwrap();
+        assert_eq!(restored.0, 0);
 
         let public = vec!["public".to_string()];
         let full = vec!["public".to_string(), "secret".to_string()];

@@ -18,6 +18,7 @@ SNAPSHOT_GRANT = b"pf-reference-snapshot-grant-v1"
 SNAPSHOT_RECEIPT = b"pf-reference-snapshot-receipt-v1"
 SNAPSHOT_LEDGER_ACK = b"pf-reference-snapshot-ledger-ack-v1"
 SNAPSHOT_OBSERVATION = b"pf-reference-snapshot-observation-v1"
+SNAPSHOT_MONITOR_REFUSAL = b"pf-reference-snapshot-monitor-refusal-v1"
 
 
 def openssl(args):
@@ -52,7 +53,7 @@ def binding(deployment, grant_public, receipt_public):
 
 
 def signed_bytes(domain, payload):
-    if domain not in (GRANT, RECEIPT, SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, SNAPSHOT_LEDGER_ACK, SNAPSHOT_OBSERVATION):
+    if domain not in (GRANT, RECEIPT, SNAPSHOT_GRANT, SNAPSHOT_RECEIPT, SNAPSHOT_LEDGER_ACK, SNAPSHOT_OBSERVATION, SNAPSHOT_MONITOR_REFUSAL):
         raise ValueError("invalid signature domain")
     data = domain + b"\0" + canonical(payload)
     if len(data) > MAX_MESSAGE:

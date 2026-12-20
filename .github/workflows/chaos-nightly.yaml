@@ -71,6 +71,12 @@ jobs:
             --set auth.enabled=false \
             --set architecture=standalone
 
+          # Disposable, separately mounted liveness credentials.
+          key="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$key"
+          keys="$(printf '[{"capsule_hash":"test-capsule-hash","key":"%s"}]' "$key")"
+          kubectl create secret generic heartbeat-attestor-keys --from-literal=keys="$keys"
+          kubectl create secret generic heartbeat-sidecar-key --from-literal=key="$key"
           # Deploy attestor service
           kubectl apply -f - <<EOF
           apiVersion: apps/v1
@@ -95,6 +101,11 @@ jobs:
                   env:
                   - name: REDIS_URL
                     value: "redis://redis-master:6379"
+                  - name: PF_ATTESTOR_CAPSULE_KEYS
+                    valueFrom:
+                      secretKeyRef:
+                        name: heartbeat-attestor-keys
+                        key: keys
           ---
           apiVersion: v1
           kind: Service
@@ -138,6 +149,11 @@ jobs:
                     value: "test-capsule-hash"
                   - name: ENABLE_HEARTBEAT
                     value: "true"
+                  - name: PF_HEARTBEAT_KEY
+                    valueFrom:
+                      secretKeyRef:
+                        name: heartbeat-sidecar-key
+                        key: key
                   - name: BUDGET_LIMIT
                     value: "100.0"
                   - name: SPAM_SCORE_LIMIT

@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'runtime/attestor/**'
+      - 'runtime/shared/heartbeat.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -12,6 +13,7 @@ on:
     branches: [main]
     paths:
       - 'runtime/attestor/**'
+      - 'runtime/shared/heartbeat.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -36,6 +38,9 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - name: Compile and execute locked native tests
         run: |
           cargo test --locked -p attestor
@@ -58,6 +63,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export PF_ATTESTOR_CAPSULE_KEYS="$(python3 -c 'import json,secrets; print(json.dumps([{"capsule_hash":name,"key":secrets.token_hex(32)} for name in ("valid","other","stale","direct-valid","future","overflow","underflow","wrong","malformed","forged","legacy","termination")]))')"
           target/debug/attestor > "$RUNNER_TEMP/attestor.log" 2>&1 &
           pid=$!
           cleanup() {
@@ -88,14 +94,18 @@ jobs:
           }
           trap cleanup EXIT
           python3 - <<'PY'
+          import hashlib
+          import hmac
           import json
           import os
+          import struct
           import subprocess
           import time
           import urllib.error
           import urllib.request
 
           base = "http://127.0.0.1:8080"
+          keys = {row["capsule_hash"]:bytes.fromhex(row["key"]) for row in json.loads(os.environ["PF_ATTESTOR_CAPSULE_KEYS"])}
 
           def request(path, body=None):
               data = None if body is None else json.dumps(body).encode()
@@ -107,26 +117,30 @@ jobs:
               except urllib.error.HTTPError as error:
                   return error.code, error.read()
 
-          def heartbeat(name, stamp):
-              return {"capsule_hash": name, "timestamp": stamp, "metrics": {
-                  "total_actions": 0, "violations": 0, "assumption_violations": 0,
-                  "running_spend": 0.0, "budget_limit": 1.0, "spam_score_limit": 1.0}}
+          def signal(name, stamp, *, kind="heartbeat", reason=None, signer=None):
+              identity = name.encode()
+              reason_bytes = (reason or "").encode()
+              raw = b"pf-liveness-v1\0" + bytes([kind=="terminate"]) + struct.pack(">H",len(identity)) + identity
+              raw += struct.pack(">qH",stamp,len(reason_bytes)) + reason_bytes
+              body = {"contract":"pf-liveness-v1","kind":kind,"capsule_hash":name,"timestamp":stamp,
+                      "mac":hmac.digest(keys[signer or name],raw,"sha256").hex()}
+              if reason is not None:
+                  body["reason"]=reason
+              return body
 
           def read(name):
               status, data = request("/liveness/" + name)
               assert status == 200, status
               return json.loads(data)
 
-          def inject(name, data):
-              command = ["docker", "exec", os.environ["REDIS_CONTAINER"], "redis-cli"]
-              key = "heartbeat:" + name
-              encoded = json.dumps(data)
-              result = subprocess.run(command + ["SETEX", key, "30", encoded],
-                                      check=True, capture_output=True, text=True)
-              assert result.stdout.strip() == "OK", result.stdout
-              stored = subprocess.run(command + ["--raw", "GET", key],
-                                      check=True, capture_output=True, text=True)
-              assert json.loads(stored.stdout) == data, stored.stdout
+          def redis(*args):
+              command = ["docker","exec",os.environ["REDIS_CONTAINER"],"redis-cli","--raw"]
+              return subprocess.run(command+list(args),check=True,capture_output=True,text=True).stdout.strip()
+
+          def inject(name, data, prefix="heartbeat:v1:"):
+              key=prefix+name
+              assert redis("SETEX",key,"30",json.dumps(data))=="OK"
+              assert json.loads(redis("GET",key))==data
 
           for attempt in range(40):
               try:
@@ -138,30 +152,50 @@ jobs:
           else:
               raise RuntimeError("attestor did not become healthy")
 
-          now = int(time.time())
-          assert request("/heartbeat", heartbeat("valid", now))[0] == 200
-          original = read("valid")
-          assert original["alive"] is True, original
-          for stamp in [now + 3600, -(2**63), 2**63 - 1]:
-              assert request("/heartbeat", heartbeat("valid", stamp))[0] == 400
-              current = read("valid")
-              assert current["last_heartbeat"] == original["last_heartbeat"], current
-          assert request("/heartbeat", heartbeat("stale", now - 60))[0] == 200
+          now=int(time.time())
+          valid=signal("valid",now)
+          assert request("/heartbeat",valid)[0]==200
+          original=read("valid")
+          assert original["alive"] is True
+          assert json.loads(redis("GET","heartbeat:v1:valid"))==valid
+          before=int(redis("PTTL","heartbeat:v1:valid"))
+          time.sleep(1.1)
+          assert request("/heartbeat",valid)[0]==200
+          after=int(redis("PTTL","heartbeat:v1:valid"))
+          assert 0<after<before-500, (before,after)
+          assert request("/heartbeat",signal("valid",now-1))[0]==409
+          for forged in (signal("valid",now,signer="other"),dict(valid,mac="0"*64),dict(valid,timestamp=now+1)):
+              assert request("/heartbeat",forged)[0]==401
+          assert request("/heartbeat",dict(valid,metrics={"violations":0}))[0]==422
+          for stamp in (now+3600,-(2**63),2**63-1):
+              assert request("/heartbeat",signal("valid",stamp))[0]==400
+          assert json.loads(redis("GET","heartbeat:v1:valid"))==valid
+          assert read("valid")["last_heartbeat"]==original["last_heartbeat"]
+          assert request("/heartbeat",signal("stale",now-60))[0]==400
           assert read("stale")["alive"] is False
           assert read("missing")["alive"] is False
+          assert request("/heartbeat",signal("other",int(time.time())))[0]==200
+          assert read("other")["alive"] is True
 
-          # Exercise the read-side guard independently of HTTP ingress.
-          inject("direct-valid", heartbeat("direct-valid", int(time.time())))
+          inject("direct-valid",signal("direct-valid",int(time.time())))
           assert read("direct-valid")["alive"] is True
-          for name, data in [
-              ("future", heartbeat("future", now + 3600)),
-              ("overflow", heartbeat("overflow", 2**63 - 1)),
-              ("underflow", heartbeat("underflow", -(2**63))),
-              ("wrong", heartbeat("different", now)),
-              ("malformed", {"timestamp": now}),
+          for name,data in [
+              ("future",signal("future",now+3600)),
+              ("overflow",signal("overflow",2**63-1)),
+              ("underflow",signal("underflow",-(2**63))),
+              ("wrong",signal("other",now)),
+              ("malformed",{"timestamp":now}),
+              ("forged",dict(signal("forged",now),mac="0"*64)),
           ]:
-              inject(name, data)
-              result = read(name)
-              assert result["alive"] is False, (name, result)
-          print("Redis-backed HTTP heartbeat positive and negative controls passed")
+              inject(name,data)
+              assert read(name)["alive"] is False,name
+          inject("legacy",{"capsule_hash":"legacy","timestamp":now,"metrics":{"violations":0}},prefix="heartbeat:")
+          assert read("legacy")["alive"] is False
+          termination=signal("termination",int(time.time()),kind="terminate",reason="fixture stop")
+          assert request("/terminate",dict(termination,reason="changed"))[0]==401
+          assert request("/heartbeat",termination)[0]==401
+          assert request("/terminate",termination)[0]==200
+          assert json.loads(redis("GET","terminate:v1:termination"))==termination
+          assert read("termination")["alive"] is False
+          print("PASS: authenticated versioned liveness, no fabricated metrics, Redis replay/overwrite refusal, independent stored signature verification")
           PY

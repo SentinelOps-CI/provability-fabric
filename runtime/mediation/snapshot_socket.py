@@ -12,7 +12,8 @@ import subprocess
 import sys
 import time
 
-from .bound_snapshot import MAX_CONTENT, actuate
+from .bound_snapshot import MAX_CONTENT, actuate, transaction
+from .kernel_approval import validate_binding
 from .effect_protocol import canonical, decode, MAX_MESSAGE
 from .signed_socket import HEADER, PEER, read_exact
 
@@ -51,9 +52,13 @@ def exchange(path, actuator_uid, envelope):
 
 
 def serve(path, coordinator_uid, store, authority, allowed, receipt_private,
-          resources, binary, root, registry_binary, registry_path, policy, monitor_transport=None):
+          resources, binary, root, registry_binary, registry_path, policy, monitor_transport=None,
+          kernel_approval=None):
     if not authority.get("registry_sha256") or not authority.get("policy_digest"):
         raise ValueError("isolated snapshot requires pinned registry and policy")
+    validate_binding(authority, kernel_approval)
+    with transaction(store, authority, "actuator"):
+        pass
     if os.getuid() == coordinator_uid:
         raise ValueError("distinct snapshot roles required")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
@@ -69,7 +74,8 @@ def serve(path, coordinator_uid, store, authority, allowed, receipt_private,
                     content, receipt = actuate(store, authority, allowed, receipt_private,
                                                resources, binary, root, envelope,
                                                registry_binary=registry_binary,
-                                               registry_path=registry_path, policy=policy, monitor_transport=monitor_transport)
+                                               registry_path=registry_path, policy=policy, monitor_transport=monitor_transport,
+                                               kernel_approval=kernel_approval)
                     write_frame(peer, canonical(receipt), MAX_MESSAGE)
                     write_frame(peer, content, MAX_CONTENT, allow_empty=True)
                 except (OSError, ValueError, TypeError, KeyError, RecursionError,
@@ -91,7 +97,8 @@ def main():
     serve(Path(cfg["socket"]), cfg["coordinator_uid"], Path(cfg["store"]),
           cfg["authority"], tuple(map(tuple, cfg["allowed"])), Path(cfg["receipt_private"]),
           cfg["resources"], Path(cfg["binary"]), Path(cfg["root"]),
-          Path(cfg["registry_binary"]), Path(cfg["registry_path"]), cfg["policy"], monitor_transport)
+          Path(cfg["registry_binary"]), Path(cfg["registry_path"]), cfg["policy"], monitor_transport,
+          cfg.get("kernel_approval"))
     return 0
 
 

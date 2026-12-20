@@ -5,7 +5,7 @@ name: WASM Sandbox Locked Production Image
 
 on:
   pull_request:
-    branches: [main, security/kms-authority-consolidated-20261127]
+    branches: [main, security/kms-authority-consolidated-20261127, security/combined-rust-ledger-qualification-20261129]
     paths:
       - "runtime/wasm-sandbox/**"
       - "tests/test_wasm_sandbox_cli.py"
