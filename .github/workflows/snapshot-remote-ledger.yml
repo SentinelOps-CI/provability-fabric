@@ -2,7 +2,7 @@
 name: Independent snapshot PostgreSQL ledger (reference only)
 on:
   pull_request:
-    branches: [main, security/combined-rust-ledger-qualification-20261129, security/authenticated-snapshot-ingress-20261201, security/snapshot-durable-pre-effect-20261202]
+    branches: [main, security/consolidated-authority-integration-20261202, security/combined-rust-ledger-qualification-20261129, security/authenticated-snapshot-ingress-20261201, security/snapshot-durable-pre-effect-20261202]
     paths:
       - 'runtime/mediation/**'
       - 'adapters/**'
