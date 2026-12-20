@@ -16,7 +16,6 @@
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
-use crossbeam_queue::ArrayQueue;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,59 +24,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bounded concurrent FIFO using the workspace's pinned Crossbeam queue.
-///
-/// Preserve the historical rounded slot count, reserved slot, and ownership
-/// transfer on acceptance, rejection and consumption. Zero usable slots
-/// are represented explicitly instead of constructing an invalid ArrayQueue.
-pub struct LockFreeRingBuffer<T> {
-    buffer: Option<ArrayQueue<T>>,
-    capacity: usize,
-}
-
-impl<T: Default + Clone> LockFreeRingBuffer<T> {
-    pub fn new(capacity: usize) -> Self {
-        let actual_capacity = capacity.next_power_of_two();
-        let usable = actual_capacity - 1;
-        Self {
-            buffer: (usable != 0).then(|| ArrayQueue::new(usable)),
-            capacity: actual_capacity,
-        }
-    }
-
-    pub fn slot_capacity(&self) -> usize {
-        self.capacity
-    }
-
-    #[inline(always)]
-    pub fn push(&self, item: T) -> Result<(), T> {
-        match &self.buffer {
-            Some(buffer) => buffer.push(item),
-            None => Err(item),
-        }
-    }
-
-    #[inline(always)]
-    pub fn pop(&self) -> Option<T> {
-        self.buffer.as_ref().and_then(ArrayQueue::pop)
-    }
-
-    /// Sample the occupied slots; this does not reserve a subsequent operation.
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.buffer.as_ref().map_or(0, ArrayQueue::len)
-    }
-
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[inline(always)]
-    pub fn is_full(&self) -> bool {
-        self.len() == self.capacity - 1
-    }
-}
+#[path = "fifo.rs"]
+mod fifo;
+pub use fifo::LockFreeRingBuffer;
 
 /// Event ingress using a bounded concurrent FIFO.
 pub struct EventIngress<T> {

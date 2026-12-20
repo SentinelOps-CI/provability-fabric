@@ -42,6 +42,12 @@ jobs:
               fi
             done
           } | tee "$RUNNER_TEMP/fifo-repeat/environment.txt"
+      - name: Check production ring in isolation with debug assertions
+        run: |
+          set -euo pipefail
+          rustc --edition 2021 --test runtime/sidecar-watcher/src/fifo.rs -o "$RUNNER_TEMP/ring-tests"
+          "$RUNNER_TEMP/ring-tests" --test-threads=1 | tee "$RUNNER_TEMP/fifo-repeat/isolated.txt"
+          grep -F '4 passed; 0 failed' "$RUNNER_TEMP/fifo-repeat/isolated.txt"
       - name: Run five original release gates and retain every outcome
         run: |
           set -euo pipefail
@@ -63,6 +69,15 @@ jobs:
           done
           git diff --exit-code -- Cargo.lock
           test "$failures" -eq 0
+      - name: Check optimized ownership, sequential traces and concurrent histories
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p sidecar-watcher --lib -- \
+            concurrency::fifo::tests:: concurrency::tests::test_ring_buffer \
+            concurrency::tests::test_concurrent_ring_buffer concurrency::tests::test_lock_free_ring_buffer \
+            --test-threads=1 | tee "$RUNNER_TEMP/fifo-repeat/correctness.txt"
+          grep -F '8 passed; 0 failed' "$RUNNER_TEMP/fifo-repeat/correctness.txt"
       - name: Collect paired implementation diagnostics
         if: ${{ !cancelled() }}
         run: |
