@@ -3,9 +3,11 @@
  * Copyright 2025 Provability-Fabric Contributors
  */
 
+import assert from 'node:assert/strict';
+import { beforeEach, describe, it } from 'node:test';
 import winston from 'winston';
-import { SlidingWindowRateLimiter } from './sliding-window-rate-limiter';
-import { JCSValidator } from './jcs-validator';
+import { SlidingWindowRateLimiter } from './sliding-window-rate-limiter.js';
+import { JCSValidator } from './jcs-validator.js';
 
 function silentLogger(): winston.Logger {
   return winston.createLogger({
@@ -15,97 +17,93 @@ function silentLogger(): winston.Logger {
 }
 
 describe('SlidingWindowRateLimiter', () => {
+  let now: number;
   beforeEach(() => {
-    jest.useFakeTimers();
-    jest.setSystemTime(new Date('2026-07-22T12:00:00.000Z'));
-  });
-
-  afterEach(() => {
-    jest.useRealTimers();
+    now = Date.parse('2026-07-22T12:00:00.000Z');
   });
 
   it('denies after N acquisitions in the same window', () => {
-    const limiter = new SlidingWindowRateLimiter(() => Date.now());
+    const limiter = new SlidingWindowRateLimiter(() => now);
     const key = 'tenant-a:tools/list';
     const limit = { requests: 3, windowMs: 60_000 };
 
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    expect(limiter.tryAcquire(key, limit)).toBe(false);
-    expect(limiter.currentCount(key, limit.windowMs)).toBe(3);
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    assert.strictEqual(limiter.tryAcquire(key, limit), false);
+    assert.strictEqual(limiter.currentCount(key, limit.windowMs), 3);
   });
 
   it('isolates keys by tenant:method', () => {
-    const limiter = new SlidingWindowRateLimiter(() => Date.now());
+    const limiter = new SlidingWindowRateLimiter(() => now);
     const limit = { requests: 1, windowMs: 60_000 };
 
-    expect(limiter.tryAcquire('tenant-a:tools/list', limit)).toBe(true);
-    expect(limiter.tryAcquire('tenant-a:tools/list', limit)).toBe(false);
-    expect(limiter.tryAcquire('tenant-b:tools/list', limit)).toBe(true);
-    expect(limiter.tryAcquire('tenant-a:tools/call', limit)).toBe(true);
+    assert.strictEqual(limiter.tryAcquire('tenant-a:tools/list', limit), true);
+    assert.strictEqual(limiter.tryAcquire('tenant-a:tools/list', limit), false);
+    assert.strictEqual(limiter.tryAcquire('tenant-b:tools/list', limit), true);
+    assert.strictEqual(limiter.tryAcquire('tenant-a:tools/call', limit), true);
   });
 
   it('allows new acquisitions after sliding-window rollover', () => {
-    const limiter = new SlidingWindowRateLimiter(() => Date.now());
+    const limiter = new SlidingWindowRateLimiter(() => now);
     const key = 'tenant-a:tools/list';
     const limit = { requests: 2, windowMs: 60_000 };
 
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    expect(limiter.tryAcquire(key, limit)).toBe(false);
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    assert.strictEqual(limiter.tryAcquire(key, limit), false);
 
-    jest.advanceTimersByTime(60_001);
+    now += 60_001;
 
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    expect(limiter.tryAcquire(key, limit)).toBe(false);
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    assert.strictEqual(limiter.tryAcquire(key, limit), false);
   });
 
   it('prunes only timestamps that fall outside the window', () => {
-    const limiter = new SlidingWindowRateLimiter(() => Date.now());
+    const limiter = new SlidingWindowRateLimiter(() => now);
     const key = 'tenant-a:resources/read';
     const limit = { requests: 2, windowMs: 10_000 };
 
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    jest.advanceTimersByTime(5_000);
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    expect(limiter.tryAcquire(key, limit)).toBe(false);
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    now += 5_000;
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    assert.strictEqual(limiter.tryAcquire(key, limit), false);
 
-    jest.advanceTimersByTime(5_001);
-    expect(limiter.currentCount(key, limit.windowMs)).toBe(1);
-    expect(limiter.tryAcquire(key, limit)).toBe(true);
-    expect(limiter.tryAcquire(key, limit)).toBe(false);
+    now += 5_001;
+    assert.strictEqual(limiter.currentCount(key, limit.windowMs), 1);
+    assert.strictEqual(limiter.tryAcquire(key, limit), true);
+    assert.strictEqual(limiter.tryAcquire(key, limit), false);
   });
 });
 
 describe('JCSValidator cache hit rate', () => {
   it('reports zero hit rate before validation', () => {
     const validator = new JCSValidator(silentLogger());
-    expect(validator.getStats().cacheHitRate).toBe(0);
-    expect(validator.getStats().cacheHits).toBe(0);
-    expect(validator.getStats().cacheMisses).toBe(0);
+    assert.strictEqual(validator.getStats().cacheHitRate, 0);
+    assert.strictEqual(validator.getStats().cacheHits, 0);
+    assert.strictEqual(validator.getStats().cacheMisses, 0);
   });
 
   it('computes hit rate after a warm cache', () => {
     const validator = new JCSValidator(silentLogger());
     const schema = validator.getSchema('tool_call');
-    expect(schema).not.toBeNull();
+    assert.notStrictEqual(schema, null);
 
     const input = { name: 'echo', arguments: { text: 'hi' } };
     const first = validator.validateInput(input, schema!);
     const second = validator.validateInput(input, schema!);
     const third = validator.validateInput(input, schema!);
 
-    expect(first.valid).toBe(true);
-    expect(second).toEqual(first);
-    expect(third).toEqual(first);
+    assert.strictEqual(first.valid, true);
+    assert.deepStrictEqual(second, first);
+    assert.deepStrictEqual(third, first);
 
     const stats = validator.getStats();
-    expect(stats.cacheMisses).toBe(1);
-    expect(stats.cacheHits).toBe(2);
-    expect(stats.cacheSize).toBe(1);
-    expect(stats.cacheHitRate).toBeCloseTo(2 / 3);
+    assert.strictEqual(stats.cacheMisses, 1);
+    assert.strictEqual(stats.cacheHits, 2);
+    assert.strictEqual(stats.cacheSize, 1);
+    assert.ok(Math.abs((stats.cacheHitRate) - (2 / 3)) < 0.005);
   });
 
   it('retains hit/miss counters after clearCache', () => {
@@ -118,9 +116,9 @@ describe('JCSValidator cache hit rate', () => {
     validator.clearCache();
 
     const stats = validator.getStats();
-    expect(stats.cacheSize).toBe(0);
-    expect(stats.cacheMisses).toBe(1);
-    expect(stats.cacheHits).toBe(1);
-    expect(stats.cacheHitRate).toBeCloseTo(0.5);
+    assert.strictEqual(stats.cacheSize, 0);
+    assert.strictEqual(stats.cacheMisses, 1);
+    assert.strictEqual(stats.cacheHits, 1);
+    assert.ok(Math.abs((stats.cacheHitRate) - (0.5)) < 0.005);
   });
 });

@@ -2,7 +2,7 @@
 name: Native ws advisory remediation experiment
 on:
   pull_request:
-    branches: [security/combined-rust-ledger-qualification-20261129]
+    branches: [security/combined-rust-ledger-qualification-20261129, security/consolidated-authority-integration-20261202]
     paths:
       - 'scripts/ci/verify_ws_resolution.py'
       - 'package-lock.json'
@@ -18,6 +18,7 @@ jobs:
     timeout-minutes: 40
     env:
       npm_config_engine_strict: 'true'
+      HISTORICAL: cad637a4503745762e6b4c03bd7277c8d3b3799d
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,7 +27,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.23.5'
       - name: Verify exact recovered native patch and lock stability
         run: |
           set -euo pipefail
@@ -37,7 +38,42 @@ jobs:
           npm --version > "$out/npm.txt"
           npm view ws@8.23.0 dist --json > "$out/registry.json"
           npm view cross-spawn@7.1.2 dist --json > "$out/cross-spawn-registry.json"
-          python3 scripts/ci/verify_ws_resolution.py "$out/registry.json" "$out/cross-spawn-registry.json" | tee "$out/graph-check.txt"
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          git merge-base --is-ancestor "$HISTORICAL" HEAD
+          git worktree add --detach "$RUNNER_TEMP/ws-historical" "$HISTORICAL"
+          trap 'git worktree remove --force "$RUNNER_TEMP/ws-historical"' EXIT
+          (cd "$RUNNER_TEMP/ws-historical" && python3 scripts/ci/verify_ws_resolution.py "$out/registry.json" "$out/cross-spawn-registry.json") | tee "$out/graph-check.txt"
+          # Keep the historical exact-delta check separate from current registry identities.
+          python3 - "$out" <<'PY'
+          import json, sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          owners = {
+              "package-lock.json": "runtime/ledger",
+              "runtime/ledger/package-lock.json": "",
+              "demos/verifiable-mcp-fraud/package-lock.json": "",
+          }
+          for name, owner in owners.items():
+              graph = json.loads(Path(name).read_text())["packages"]
+              nodes = [k for k in graph if k.split("/")[-2:] == ["node_modules", "ws"]]
+              assert len(nodes) == 1, (name, nodes)
+              assert graph[owner]["dependencies"]["ws"] == "8.23.0"
+              for key in nodes:
+                  entry = graph[key]
+                  registry = json.loads((evidence / "registry.json").read_text())
+                  assert entry["version"] == "8.23.0"
+                  assert entry["integrity"] == registry["integrity"] and entry["resolved"] == registry["tarball"]
+          for name in (*owners, "core/sdk/typescript/package-lock.json"):
+              graph = json.loads(Path(name).read_text())["packages"]
+              assert not any(k.endswith(("/jest", "/ts-jest", "/@types/jest", "/glob")) for k in graph), name
+              nodes = [v for k,v in graph.items() if k.endswith("/cross-spawn")]
+              assert nodes, name
+              registry = json.loads((evidence / "cross-spawn-registry.json").read_text())
+              for entry in nodes:
+                  assert entry["version"] == "7.1.2"
+                  assert entry["integrity"] == registry["integrity"] and entry["resolved"] == registry["tarball"]
+          print("Current ws and cross-spawn identities, and obsolete test dependency absence, verified")
+          PY
           git diff a02b9689dbfc0cc2f659e6828753d3300ed165b8 -- package-lock.json runtime/ledger/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/candidate.patch"
           sha256sum package-lock.json runtime/ledger/package{,-lock}.json core/sdk/typescript/package{,-lock}.json demos/verifiable-mcp-fraud/package{,-lock}.json > "$out/SHA256SUMS"
           mkdir -p "$RUNNER_TEMP/ws-ledger"
