@@ -72,6 +72,16 @@ migration. Signature verification does not establish proof validity.
 
 ## Local root Compose migration
 
+Set `PF_LOCAL_POSTGRES_PASSWORD` to an independently generated 64-character
+hex value (`openssl rand -hex 32`) ahead of starting the local database.
+Store it outside the checkout and reuse it for the same volume. PostgreSQL
+rejects an empty password on first initialization. Existing volumes retain
+their original credentials. Rotate the administrator password interactively
+with `\password sentinelops` in an authorized psql session and update local
+clients together. Changing the environment alone does not rotate a database
+password. The local ledger and migration jobs share this administrator.
+Keep the evidence runtime password distinct.
+
 The root Compose configuration is intended for isolated development, not
 production. It runs the evidence image in migration-only mode, provisions
 a restricted `pf_evidence_runtime` login, then starts the service with that

@@ -24,7 +24,7 @@ services:
     environment:
       POSTGRES_DB: sentinelops
       POSTGRES_USER: sentinelops
-      POSTGRES_PASSWORD: sentinelops_password
+      POSTGRES_PASSWORD: ${PF_LOCAL_POSTGRES_PASSWORD:-}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./scripts/db/init.sql:/docker-entrypoint-initdb.d/init.sql
@@ -142,7 +142,7 @@ services:
     entrypoint: ["/root/main"]
     command: ["--migrate"]
     environment:
-      - EVIDENCE_MIGRATION_DATABASE_URL=postgres://sentinelops:sentinelops_password@postgres:5432/sentinelops?sslmode=disable
+      - EVIDENCE_MIGRATION_DATABASE_URL=postgres://sentinelops:${PF_LOCAL_POSTGRES_PASSWORD:-}@postgres:5432/sentinelops?sslmode=disable
     depends_on:
       postgres:
         condition: service_healthy
@@ -154,7 +154,7 @@ services:
       PGHOST: postgres
       PGUSER: sentinelops
       PGDATABASE: sentinelops
-      PGPASSWORD: sentinelops_password
+      PGPASSWORD: ${PF_LOCAL_POSTGRES_PASSWORD:-}
       PF_EVIDENCE_RUNTIME_PASSWORD: ${PF_EVIDENCE_RUNTIME_PASSWORD:-}
     volumes:
       - ./scripts/db/provision-evidence-role.sh:/provision-evidence-role.sh:ro
@@ -246,7 +246,7 @@ services:
       - PORT=4000
       - PF_ENFORCE_DSSE=1
       - PF_ENABLED_TOOLS=
-      - DATABASE_URL=postgresql://sentinelops:sentinelops_password@postgres:5432/ledger?schema=public
+      - DATABASE_URL=postgresql://sentinelops:${PF_LOCAL_POSTGRES_PASSWORD:-}@postgres:5432/ledger?schema=public
       - SIDECAR_URL=http://runtime-sidecar:8006
     depends_on:
       postgres:
