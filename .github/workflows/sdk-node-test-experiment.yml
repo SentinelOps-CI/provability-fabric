@@ -70,23 +70,6 @@ jobs:
           done
           sha256sum -c "$d/evidence/SHA256SUMS"
           git -C "$GITHUB_WORKSPACE" diff --exit-code
-      - name: Require unchanged strict zero-finding policy
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          python3 - "$RUNNER_TEMP/sdk-node-test/evidence" <<'PY'
-          import json, sys
-          from pathlib import Path
-          root = Path(sys.argv[1])
-          for scope in ("all", "production"):
-              report = json.loads((root / (scope + ".json")).read_text())
-              counts = report["metadata"]["vulnerabilities"]
-              print(scope, counts)
-              assert "error" not in report and report["vulnerabilities"] == {}, scope
-              assert (root / (scope + ".exit")).read_text().strip() == "0", scope
-              assert all(type(counts[k]) is int and counts[k] == 0 for k in
-                         ("info", "low", "moderate", "high", "critical", "total")), (scope, counts)
-          PY
       - name: Stage compiled tests and package for independent consumer qualification
         if: ${{ success() && matrix.node == '22.23.5' }}
         run: |
@@ -125,6 +108,23 @@ jobs:
           path: ${{ runner.temp }}/sdk-consumer-bundle/
           include-hidden-files: true
           if-no-files-found: error
+      - name: Require unchanged strict zero-finding policy
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/sdk-node-test/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for scope in ("all", "production"):
+              report = json.loads((root / (scope + ".json")).read_text())
+              counts = report["metadata"]["vulnerabilities"]
+              print(scope, counts)
+              assert "error" not in report and report["vulnerabilities"] == {}, scope
+              assert (root / (scope + ".exit")).read_text().strip() == "0", scope
+              assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                         ("info", "low", "moderate", "high", "critical", "total")), (scope, counts)
+          PY
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
