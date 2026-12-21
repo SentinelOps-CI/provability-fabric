@@ -89,7 +89,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - name: Resolve actual push interval
         id: filter
@@ -131,4 +131,103 @@ jobs:
               assert actual == expected, (name, actual, expected)
               assert os.environ[name + "_MATCH"] == str(bool(expected)).lower()
               print(name, "match count:", len(expected))
+          PY
+  shallow-controls:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        family: [sidecar-watcher, labeler]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Create a shallow repository missing the prior tip
+        id: fixture
+        env:
+          FAMILY: ${{ matrix.family }}
+        run: |
+          set -euo pipefail
+          origin=$(mktemp -d)
+          git init -q "$origin"
+          git -C "$origin" config user.name fixture
+          git -C "$origin" config user.email fixture@example.invalid
+          git -C "$origin" commit -qm base --allow-empty
+          before=$(git -C "$origin" rev-parse HEAD)
+          mkdir -p "$origin/runtime/$FAMILY"
+          touch "$origin/runtime/$FAMILY/"$'first\nsecond'
+          git -C "$origin" add runtime
+          git -C "$origin" commit -qm change
+          git clone --depth=1 "file://$origin" fixture
+          git -C fixture checkout --detach
+          test "$(git -C fixture rev-parse --is-shallow-repository)" = true
+          if git -C fixture cat-file -e "$before^{commit}" 2>/dev/null; then exit 1; fi
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+      - name: Exercise Git fallback with a missing base
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          working-directory: fixture
+          token: ''
+          base: ${{ steps.fixture.outputs.before }}
+          list-files: json
+          filters: |
+            sidecar:
+              - 'runtime/sidecar-watcher/**'
+              - '.github/workflows/paper-conformance.yaml'
+            labeler:
+              - 'runtime/labeler/**'
+              - '.github/workflows/paper-conformance.yaml'
+      - name: Check exact filenames and production suite selection
+        env:
+          FAMILY: ${{ matrix.family }}
+          BEFORE: ${{ steps.fixture.outputs.before }}
+          SIDECAR: ${{ steps.filter.outputs.sidecar }}
+          LABELER: ${{ steps.filter.outputs.labeler }}
+          SIDECAR_FILES: ${{ steps.filter.outputs.sidecar_files }}
+          LABELER_FILES: ${{ steps.filter.outputs.labeler_files }}
+        run: |
+          set -euo pipefail
+          git -C fixture cat-file -e "$BEFORE^{commit}"
+          /usr/bin/python3 - <<'PY'
+          import json, os, subprocess, tempfile, yaml
+          from pathlib import Path
+          workflows = Path(".github/workflows")
+          paper = yaml.safe_load((workflows / "paper-conformance.yaml").read_text())
+          test = yaml.safe_load((workflows / "path-filter-qualification.yml").read_text())
+          steps = {s.get("id"): s for s in paper["jobs"]["resolve-suite"]["steps"]}
+          for job in ("compare-push", "shallow-controls"):
+              action = next(s for s in test["jobs"][job]["steps"] if s.get("id") == "filter")
+              assert action["uses"] == steps["filter"]["uses"]
+              assert action["with"]["filters"] == steps["filter"]["with"]["filters"]
+          family = os.environ["FAMILY"]
+          for key, directory in (("SIDECAR", "sidecar-watcher"), ("LABELER", "labeler")):
+              expected = [f"runtime/{directory}/first\nsecond"] if family == directory else []
+              assert json.loads(os.environ[key + "_FILES"]) == expected
+              assert os.environ[key] == str(bool(expected)).lower()
+
+          def check(event, created, before, sidecar, labeler, expected):
+              with tempfile.NamedTemporaryFile() as output:
+                  env = dict(os.environ, EVENT=event, CREATED=created, BEFORE=before,
+                             SIDECAR=sidecar, LABELER=labeler, GITHUB_OUTPUT=output.name)
+                  result = subprocess.run(["bash", "-c", steps["set"]["run"]], env=env)
+                  lines = output.read().decode().splitlines()
+                  if expected is None:
+                      assert result.returncode != 0 and not lines
+                  else:
+                      result.check_returncode()
+                      assert lines == [f"full_suite={expected[0]}", f"run_sidecar={expected[1]}",
+                                       f"run_labeler={expected[2]}"], lines
+
+          before = os.environ["BEFORE"]
+          s, l = os.environ["SIDECAR"], os.environ["LABELER"]
+          check("push", "false", before, s, l, ("false", s, l))
+          check("push", "true", "0"*40, "", "", ("false", "true", "true"))
+          check("push", "false", "0"*40, "", "", ("false", "true", "true"))
+          check("push", "false", before, "", l, None)
+          check("push", "false", before, s, "invalid", None)
+          for event in ("schedule", "workflow_dispatch"):
+              check(event, "", "", "", "", ("true", "true", "true"))
           PY

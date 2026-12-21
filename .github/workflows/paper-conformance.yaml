@@ -34,11 +34,11 @@ jobs:
       run_labeler: ${{ steps.set.outputs.run_labeler }}
     steps:
       - uses: actions/checkout@v4
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && !github.event.created && github.event.before != '0000000000000000000000000000000000000000'
 
       - name: Paths filter (push)
         id: filter
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && !github.event.created && github.event.before != '0000000000000000000000000000000000000000'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           base: ${{ github.event.before }}
@@ -53,18 +53,32 @@ jobs:
 
       - name: Set suite flags
         id: set
+        env:
+          EVENT: ${{ github.event_name }}
+          CREATED: ${{ github.event.created }}
+          BEFORE: ${{ github.event.before }}
+          SIDECAR: ${{ steps.filter.outputs.sidecar }}
+          LABELER: ${{ steps.filter.outputs.labeler }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "push" ]; then
-            echo "full_suite=false" >> "$GITHUB_OUTPUT"
-            echo "run_sidecar=${{ steps.filter.outputs.sidecar }}" >> "$GITHUB_OUTPUT"
-            echo "run_labeler=${{ steps.filter.outputs.labeler }}" >> "$GITHUB_OUTPUT"
-          else
-            # schedule / workflow_dispatch — full suite
-            echo "full_suite=true" >> "$GITHUB_OUTPUT"
-            echo "run_sidecar=true" >> "$GITHUB_OUTPUT"
-            echo "run_labeler=true" >> "$GITHUB_OUTPUT"
+          full=true
+          sidecar=true
+          labeler=true
+          if [[ "$EVENT" == push ]]; then
+            full=false
+            # A new branch has no prior tip. Run both core shards.
+            if [[ "$CREATED" != true && ! "$BEFORE" =~ ^0{40}$ ]]; then
+              [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]]
+              [[ "$SIDECAR" =~ ^(true|false)$ && "$LABELER" =~ ^(true|false)$ ]]
+              sidecar=$SIDECAR
+              labeler=$LABELER
+            fi
           fi
+          {
+            echo "full_suite=$full"
+            echo "run_sidecar=$sidecar"
+            echo "run_labeler=$labeler"
+          } >> "$GITHUB_OUTPUT"
 
   # Prompt 73: DFA Round-trip Equivalence
   dfa-equivalence:
