@@ -215,6 +215,8 @@ services:
       - PF_ENABLED_TOOLS=
       - DATABASE_URL=postgresql://sentinelops:sentinelops_password@postgres:5432/ledger?schema=public
       - SIDECAR_URL=http://runtime-sidecar:8006
+    # Explicitly local development: the fixture owner both migrates and seeds.
+    command: ["sh", "-ec", "npx prisma migrate deploy && exec node dist/index.js"]
     depends_on:
       postgres:
         condition: service_healthy

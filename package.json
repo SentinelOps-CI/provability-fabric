@@ -7,6 +7,16 @@
     "core/sdk/typescript"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.15.0"
+  },
+  "overrides": {
+    "@apollo/server": {
+      "@graphql-tools/utils": "12.1.0"
+    }
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.5",
+    "eslint": "9.39.5",
+    "typescript-eslint": "8.74.0"
   }
 }

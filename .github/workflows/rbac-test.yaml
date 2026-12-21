@@ -53,9 +53,7 @@ jobs:
         run: |
           # Build ledger image
           cd runtime/ledger
-          npm install
-          rm -rf dist node_modules/.cache/tsbuildinfo
-          npm run build
+          # The Dockerfile owns the locked install, Prisma generation and build.
           docker build -t provability-fabric/ledger:test .
 
           # Load into Kind

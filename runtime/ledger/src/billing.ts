@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 Provability-Fabric Contributors
 
-import { PrismaClient } from '@prisma/client'
+import { PrismaClient, type Prisma } from '@prisma/client'
 import { Request, Response } from 'express'
 import { PDFDocument, rgb, StandardFonts } from 'pdf-lib'
 import { format } from 'date-fns'
@@ -41,7 +41,7 @@ const DEFAULT_RATE_CARD: RateCard = {
 export class BillingService {
   private rateCard: RateCard
 
-  constructor(rateCard?: RateCard) {
+  constructor(rateCard?: RateCard, private readonly db: Prisma.TransactionClient = prisma) {
     this.rateCard = rateCard || DEFAULT_RATE_CARD
   }
 
@@ -55,7 +55,7 @@ export class BillingService {
       throw new Error('Usage event timestamp cannot be in the future')
     }
 
-    await prisma.usageEvent.create({
+    await this.db.usageEvent.create({
       data: {
         tenantId: event.tenantId,
         cpuMs: event.cpuMs,
@@ -87,7 +87,7 @@ export class BillingService {
     endOfDay.setHours(23, 59, 59, 999)
 
     // Aggregate usage events for the day
-    const usageEvents = await prisma.usageEvent.findMany({
+    const usageEvents = await this.db.usageEvent.findMany({
       where: {
         tenantId,
         ts: {
@@ -108,7 +108,7 @@ export class BillingService {
     const costUsd = this.calculateCost(totalCpuMs, totalNetBytes)
 
     // Create or update invoice
-    const invoice = await prisma.tenantInvoice.upsert({
+    const invoice = await this.db.tenantInvoice.upsert({
       where: {
         tenantId_periodStart: {
           tenantId,
@@ -152,7 +152,7 @@ export class BillingService {
     const endOfMonth = new Date(year, month, 0, 23, 59, 59, 999)
 
     // Aggregate usage events for the month
-    const usageEvents = await prisma.usageEvent.findMany({
+    const usageEvents = await this.db.usageEvent.findMany({
       where: {
         tenantId,
         ts: {
@@ -173,7 +173,7 @@ export class BillingService {
     const costUsd = this.calculateCost(totalCpuMs, totalNetBytes)
 
     // Create or update invoice
-    const invoice = await prisma.tenantInvoice.upsert({
+    const invoice = await this.db.tenantInvoice.upsert({
       where: {
         tenantId_periodStart: {
           tenantId,
@@ -216,7 +216,7 @@ export class BillingService {
     const [year, month] = period.split('-').map(Number)
     const invoice = await this.generateMonthlyInvoice(tenantId, year, month)
     
-    const tenant = await prisma.tenant.findUnique({
+    const tenant = await this.db.tenant.findUnique({
       where: { id: tenantId }
     })
 
@@ -317,7 +317,7 @@ export class BillingService {
     const [year, month] = period.split('-').map(Number)
     const invoice = await this.generateMonthlyInvoice(tenantId, year, month)
     
-    const tenant = await prisma.tenant.findUnique({
+    const tenant = await this.db.tenant.findUnique({
       where: { id: tenantId }
     })
 

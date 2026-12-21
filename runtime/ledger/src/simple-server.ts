@@ -3,8 +3,8 @@
 
 import express from 'express'
 import { ApolloServer } from '@apollo/server'
-import { expressMiddleware } from '@apollo/server/express4'
-import { json } from 'body-parser'
+import { expressMiddleware } from '@as-integrations/express4'
+import bodyParser from 'body-parser'
 import cors from 'cors'
 
 const app = express()
@@ -36,7 +36,7 @@ const resolvers = {
 async function startServer() {
   // CORS middleware
   app.use(cors())
-  app.use(json())
+  app.use(bodyParser.json())
 
   // Health check endpoint
   app.get('/health', (req, res) => {
@@ -74,4 +74,7 @@ async function startServer() {
   })
 }
 
-startServer().catch(console.error) 
+startServer().catch(error => {
+  console.error('Simple ledger bootstrap failed:', error)
+  process.exitCode = 1
+})

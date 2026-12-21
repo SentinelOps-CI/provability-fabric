@@ -1,0 +1,299 @@
+# SPDX-License-Identifier: Apache-2.0
+name: SDK and ledger native dependency qualification
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/sdk-native-advisory-resolution.yml'
+      - 'package*.json'
+      - 'eslint.config.mjs'
+      - 'core/sdk/typescript/**'
+      - 'runtime/ledger/**'
+      - 'scripts/ci/qualify_sdk_native_watch.py'
+      - 'scripts/verify_ledger_graphql_resolution.cjs'
+      - 'scripts/ledger_dependency_audit*.mjs'
+      - 'scripts/qualify_ledger_graphql_http.mjs'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      npm_config_engine_strict: 'true'
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.5'
+      - name: Record the exact SDK, ledger and workspace inputs
+        id: identity
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          e="$RUNNER_TEMP/npm-imported/evidence"
+          mkdir -p "$e"
+          printf '%s\n' "$SOURCE" > "$e/source.txt"
+          node --version > "$e/node.txt"
+          npm --version > "$e/npm.txt"
+          sha256sum package*.json runtime/ledger/package*.json core/sdk/typescript/package*.json > "$e/SHA256SUMS"
+          node scripts/check_npm_lockfile_parity.mjs
+          node --test tests/test_npm_lockfile_parity.mjs
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          for (const dir of ['.', 'runtime/ledger', 'core/sdk/typescript']) {
+            const {packages} = require('./' + dir + '/package-lock.json');
+            for (const key of Object.keys(packages)) {
+              assert(!/node_modules\/(jest|ts-jest|@types\/jest)$/.test(key), key);
+            }
+          }
+          JS
+      - name: Prepare isolated locked installation contexts
+        id: contexts
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          mkdir -p "$d/standalone"
+          git archive HEAD core/sdk/typescript runtime/ledger | tar -x -C "$d/standalone"
+          for path in runtime/ledger core/sdk/typescript; do
+            (cd "$d/standalone/$path" && npm install --workspaces=false --package-lock-only --ignore-scripts --no-audit --no-fund)
+            cmp "$path/package-lock.json" "$d/standalone/$path/package-lock.json"
+          done
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          sha256sum -c "$d/evidence/SHA256SUMS"
+      - name: Audit workspace, ledger and SDK locks
+        if: ${{ !cancelled() && steps.contexts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          e="$d/evidence"
+          for location in workspace ledger sdk; do
+            case "$location" in
+              workspace) dir="$GITHUB_WORKSPACE" ;;
+              ledger) dir="$d/standalone/runtime/ledger" ;;
+              sdk) dir="$d/standalone/core/sdk/typescript" ;;
+            esac
+            for scope in all production; do
+              args=()
+              if [[ "$scope" == production ]]; then args+=(--omit=dev); fi
+              code=0
+              (cd "$dir" && npm audit --json --audit-level=low "${args[@]}") > "$e/$location-$scope.json" || code=$?
+              printf '%s\n' "$code" > "$e/$location-$scope.exit"
+            done
+          done
+          python3 - "$e" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for location in ("workspace", "ledger", "sdk"):
+              for scope in ("all", "production"):
+                  name = f"{location}-{scope}"
+                  report = json.loads((root / f"{name}.json").read_text())
+                  counts = report["metadata"]["vulnerabilities"]
+                  assert "error" not in report and report["vulnerabilities"] == {}, name
+                  assert (root / f"{name}.exit").read_text().strip() == "0", name
+                  assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                             ("info", "low", "moderate", "high", "critical", "total")), (name, counts)
+                  print(name, counts)
+          PY
+      - name: Execute locked standalone ledger and SDK including actual watch
+        if: ${{ !cancelled() && steps.contexts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          e="$d/evidence"
+          cd "$d/standalone/runtime/ledger"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run prisma:generate
+          npm run typecheck:server
+          npm run build
+          npm test | tee "$e/ledger-default.txt"
+          npm test -- --runInBand | tee "$e/ledger-serial.txt"
+          cd "$d/standalone/core/sdk/typescript"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run build
+          rc=0
+          npm test -- --unknown-test-flag > "$e/sdk-unknown-flag.txt" 2>&1 || rc=$?
+          test "$rc" = 2
+          npm test | tee "$e/sdk-default.txt"
+          npm test -- --runInBand | tee "$e/sdk-serial.txt"
+          python3 "$GITHUB_WORKSPACE/scripts/ci/qualify_sdk_native_watch.py" "$PWD" "$e"
+          for scope in ledger sdk; do
+            if [[ "$scope" == ledger ]]; then n=21; else n=14; fi
+            for mode in default serial; do
+              grep -Fx "# tests $n" "$e/$scope-$mode.txt"
+              grep -Fx "# pass $n" "$e/$scope-$mode.txt"
+              grep -Fx '# skipped 0' "$e/$scope-$mode.txt"
+            done
+          done
+      - name: Execute actual workspace installation and ledger middleware controls
+        if: ${{ !cancelled() && steps.contexts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          e="$RUNNER_TEMP/npm-imported/evidence"
+          npm ci --no-audit --no-fund
+          # Load the SDK's real flat config and verify TypeScript rule execution.
+          (
+            cd core/sdk/typescript
+            node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { ESLint } from 'eslint';
+          const eslint = new ESLint();
+          const options = {filePath: 'src/lint-control.ts'};
+          const [good] = await eslint.lintText('export const value: number = 1;', options);
+          assert.equal(good.errorCount, 0);
+          const [bad] = await eslint.lintText('export const value: any = 1;', options);
+          assert.ok(bad.messages.some(m => m.ruleId === '@typescript-eslint/no-explicit-any' && m.severity === 2));
+          JS
+          )
+          node scripts/verify_ledger_graphql_resolution.cjs | tee "$e/graphql-resolution.txt"
+          node --test scripts/ledger_dependency_audit.test.mjs
+          node scripts/ledger_dependency_audit.mjs "$e/ledger-audit"
+          node scripts/ledger_dependency_audit.mjs "$e/ledger-audit" --gate
+          npm run prisma:generate -w provability-fabric-ledger
+          npm run typecheck:server -w provability-fabric-ledger
+          npm run build -w provability-fabric-ledger
+          npm run build -w @provability-fabric/core-sdk-typescript
+          npm test -w provability-fabric-ledger -- --runInBand | tee "$e/workspace-ledger.txt"
+          npm test -w @provability-fabric/core-sdk-typescript -- --runInBand | tee "$e/workspace-sdk.txt"
+          grep -Fx '# pass 21' "$e/workspace-ledger.txt"
+          grep -Fx '# pass 14' "$e/workspace-sdk.txt"
+          grep -Fx '# skipped 0' "$e/workspace-ledger.txt"
+          grep -Fx '# skipped 0' "$e/workspace-sdk.txt"
+          (cd runtime/ledger && node --input-type=module < ../../scripts/qualify_ledger_graphql_http.mjs) | tee "$e/ledger-http.txt"
+          docker build -t pf-imported-ledger:ci runtime/ledger
+          docker run --rm --entrypoint node pf-imported-ledger:ci -e 'if (require("ws/package.json").version !== "8.23.0") process.exit(1)'
+      - name: Require exact final source and lock stability
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/npm-imported"
+          sha256sum -c "$d/evidence/SHA256SUMS"
+          for path in runtime/ledger core/sdk/typescript; do
+            cmp "$path/package.json" "$d/standalone/$path/package.json"
+            cmp "$path/package-lock.json" "$d/standalone/$path/package-lock.json"
+          done
+          git diff --exit-code
+      - name: Retain imported source qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-imported-tree-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npm-imported/evidence/
+          if-no-files-found: error
+
+  sdk-build-test-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['18.20.8', '20.19.0', '22.23.5']
+    env:
+      npm_config_engine_strict: 'true'
+      SOURCE: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Verify the complete standalone SDK lock without rewriting it
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          d="$RUNNER_TEMP/sdk-compatibility"
+          mkdir -p "$d/archive" "$d/evidence"
+          git rev-parse HEAD > "$d/evidence/source.txt"
+          node --version > "$d/evidence/node.txt"
+          npm --version > "$d/evidence/npm.txt"
+          git archive HEAD core/sdk/typescript | tar -x -C "$d/archive"
+          cd "$d/archive/core/sdk/typescript"
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          evidence = Path(sys.argv[1])
+          manifest_path, lock_path = Path("package.json"), Path("package-lock.json")
+          manifest = json.loads(manifest_path.read_text())
+          lock = json.loads(lock_path.read_text())
+          root = lock["packages"][""]
+          build = {"@types/node", "typescript", "prettier"}
+          assert set(manifest["devDependencies"]) == build
+          assert root["devDependencies"] == manifest["devDependencies"]
+          assert lock["lockfileVersion"] == 3
+          for name in ("dependencies", "optionalDependencies", "peerDependencies"):
+              assert not manifest.get(name) and not root.get(name), name
+          # Refuse any additional transitive edge instead of silently pruning it.
+          names = build | {"undici-types"}
+          entries = {}
+          for name in sorted(names):
+              key = "node_modules/" + name
+              entry = lock["packages"][key]
+              assert entry.get("dev") is True
+              assert entry.get("integrity", "").startswith("sha512-")
+              assert entry.get("resolved", "").startswith("https://registry.npmjs.org/")
+              assert not entry.get("optionalDependencies") and not entry.get("peerDependencies")
+              expected = {"undici-types": "~6.21.0"} if name == "@types/node" else {}
+              assert entry.get("dependencies", {}) == expected, name
+              entries[key] = entry
+          for name, version in manifest["devDependencies"].items():
+              assert entries["node_modules/" + name]["version"] == version
+          assert entries["node_modules/undici-types"]["version"] == "6.21.0"
+          assert set(lock["packages"]) == {""} | set(entries)
+          (evidence / "package.json").write_bytes(manifest_path.read_bytes())
+          (evidence / "package-lock.json").write_bytes(lock_path.read_bytes())
+          print("Complete locked SDK nodes:", sorted(entries))
+          PY
+      - name: Strict install, audit and native test compatibility
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/sdk-compatibility"
+          cd "$d/archive/core/sdk/typescript"
+          npm ci --workspaces=false --no-audit --no-fund
+          npm run build --workspaces=false
+          for scope in all production; do
+            args=()
+            if [[ "$scope" == production ]]; then args+=(--omit=dev); fi
+            code=0
+            npm audit --workspaces=false --json --audit-level=low "${args[@]}" > "$d/evidence/$scope.json" || code=$?
+            printf '%s\n' "$code" > "$d/evidence/$scope.exit"
+          done
+          python3 - "$d/evidence" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for scope in ("all", "production"):
+              report = json.loads((root / (scope + ".json")).read_text())
+              assert "error" not in report and report["vulnerabilities"] == {}, scope
+              assert (root / (scope + ".exit")).read_text().strip() == "0", scope
+              counts = report["metadata"]["vulnerabilities"]
+              assert all(type(counts[k]) is int and counts[k] == 0 for k in
+                         ("info", "low", "moderate", "high", "critical", "total")), counts
+              print(scope, counts)
+          PY
+          npm test | tee "$d/evidence/default.txt"
+          npm test -- --runInBand | tee "$d/evidence/serial.txt"
+          for name in default serial; do
+            grep -Fx '# tests 14' "$d/evidence/$name.txt"
+            grep -Fx '# pass 14' "$d/evidence/$name.txt"
+            grep -Fx '# fail 0' "$d/evidence/$name.txt"
+            grep -Fx '# skipped 0' "$d/evidence/$name.txt"
+          done
+          python3 "$GITHUB_WORKSPACE/scripts/ci/qualify_sdk_native_watch.py" "$PWD" "$d/evidence"
+          cmp package.json "$d/evidence/package.json"
+          cmp package-lock.json "$d/evidence/package-lock.json"
+          git -C "$GITHUB_WORKSPACE" diff --exit-code
+      - name: Retain full standalone SDK qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-build-test-compatibility-${{ matrix.node }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sdk-compatibility/evidence/
+          if-no-files-found: error
