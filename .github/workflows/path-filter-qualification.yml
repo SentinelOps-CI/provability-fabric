@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Path filter native qualification
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'runtime/sidecar-watcher/**'
+      - 'runtime/labeler/**'
+      - '.github/workflows/paper-conformance.yaml'
+      - '.github/workflows/path-filter-qualification.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/codeql.yaml'
+      - '.github/workflows/integration.yaml'
+      - '.github/workflows/paper-conformance.yaml'
+      - '.github/workflows/path-filter-qualification.yml'
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  compare:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve actual PR paths through API
+        id: api
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          list-files: json
+          filters: |
+            workflows:
+              - '.github/workflows/**'
+            runtime:
+              - 'runtime/**'
+      - name: Resolve actual PR paths through Git fallback
+        id: git
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ''
+          list-files: json
+          filters: |
+            workflows:
+              - '.github/workflows/**'
+            runtime:
+              - 'runtime/**'
+      - name: Compare independent Git oracle and action results
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          API_WORKFLOWS: ${{ steps.api.outputs.workflows_files }}
+          API_RUNTIME: ${{ steps.api.outputs.runtime_files }}
+          GIT_WORKFLOWS: ${{ steps.git.outputs.workflows_files }}
+          GIT_RUNTIME: ${{ steps.git.outputs.runtime_files }}
+          API_MATCH_WORKFLOWS: ${{ steps.api.outputs.workflows }}
+          API_MATCH_RUNTIME: ${{ steps.api.outputs.runtime }}
+          GIT_MATCH_WORKFLOWS: ${{ steps.git.outputs.workflows }}
+          GIT_MATCH_RUNTIME: ${{ steps.git.outputs.runtime }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          python3 - <<'PY'
+          import json, os, subprocess
+          changed = subprocess.check_output(
+              ["git", "diff", "--no-renames", "--name-only", "-z",
+               os.environ["BASE"] + "..." + os.environ["HEAD_SHA"]]
+          ).decode().split("\0")
+          for name, prefix in (("WORKFLOWS", ".github/workflows/"), ("RUNTIME", "runtime/")):
+              expected = sorted(p for p in changed if p.startswith(prefix))
+              for mode in ("API", "GIT"):
+                  actual = sorted(json.loads(os.environ[mode + "_" + name]))
+                  assert actual == expected, (mode, name, actual, expected)
+                  assert os.environ[mode + "_MATCH_" + name] == str(bool(expected)).lower()
+              print(name, "match count:", len(expected))
+          assert any(p.startswith(".github/workflows/") for p in changed)
+          PY
+  compare-push:
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check production selection against a NUL-delimited Git diff
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          CREATED: ${{ github.event.created }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          import os, subprocess, tempfile, yaml
+          from pathlib import Path
+          workflow = ".github/workflows/paper-conformance.yaml"
+          steps = yaml.safe_load(Path(workflow).read_text())["jobs"]["resolve-suite"]["steps"]
+          script = next(s["run"] for s in steps if s.get("id") == "set")
+          with tempfile.NamedTemporaryFile() as output:
+              env = dict(os.environ, EVENT="push", GITHUB_OUTPUT=output.name)
+              subprocess.run(["bash", "-c", script], env=env, check=True)
+              actual = output.read().decode().splitlines()
+          before = os.environ["BEFORE"]
+          if os.environ["CREATED"] == "true" or before == "0"*40:
+              expected = ["true", "true"]
+          else:
+              paths = subprocess.check_output([
+                  "git", "diff", "--no-renames", "--name-only", "-z", before, os.environ["AFTER"]
+              ]).split(b"\0")
+              expected = [str(workflow.encode() in paths or any(p.startswith(prefix) for p in paths)).lower()
+                          for prefix in (b"runtime/sidecar-watcher/", b"runtime/labeler/")]
+          assert actual == ["full_suite=false", "run_sidecar="+expected[0], "run_labeler="+expected[1]], actual
+          PY
+  shallow-controls:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exercise production selection in isolated depth-one clones
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          import os, subprocess, tempfile, yaml
+          from pathlib import Path
+          workflow = ".github/workflows/paper-conformance.yaml"
+          steps = yaml.safe_load(Path(workflow).read_text())["jobs"]["resolve-suite"]["steps"]
+          script = next(s["run"] for s in steps if s.get("id") == "set")
+
+          def git(path, *args):
+              return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
+
+          def check(path, event, created, before, expected):
+              with tempfile.NamedTemporaryFile() as output:
+                  env = dict(os.environ, EVENT=event, CREATED=created, BEFORE=before,
+                             AFTER=git(path, "rev-parse", "HEAD"), GITHUB_OUTPUT=output.name)
+                  result = subprocess.run(["bash", "-c", script], cwd=path, env=env)
+                  lines = output.read().decode().splitlines()
+                  if expected is None:
+                      assert result.returncode != 0 and not lines
+                  else:
+                      result.check_returncode()
+                      assert lines == [f"full_suite={expected[0]}", f"run_sidecar={expected[1]}",
+                                       f"run_labeler={expected[2]}"], lines
+
+          cases = [
+              ("runtime/sidecar-watcher/first\nsecond", "true", "false"),
+              ("runtime/labeler/nested/file", "false", "true"),
+              ("runtime/labeler-other/file", "false", "false"),
+              (workflow, "true", "true"),
+          ]
+          for filename, sidecar, labeler in cases:
+              with tempfile.TemporaryDirectory() as root:
+                  origin, clone = Path(root)/"origin", Path(root)/"clone"
+                  git(root, "init", "-q", str(origin))
+                  git(origin, "config", "user.name", "fixture")
+                  git(origin, "config", "user.email", "fixture@example.invalid")
+                  git(origin, "commit", "-qm", "base", "--allow-empty")
+                  before = git(origin, "rev-parse", "HEAD")
+                  target = origin / filename
+                  target.parent.mkdir(parents=True)
+                  target.touch()
+                  git(origin, "add", ".")
+                  git(origin, "commit", "-qm", "change")
+                  git(root, "clone", "--depth=1", origin.as_uri(), str(clone))
+                  assert git(clone, "rev-parse", "--is-shallow-repository") == "true"
+                  assert before not in git(clone, "rev-list", "--all").splitlines()
+                  check(clone, "push", "false", before, ("false", sidecar, labeler))
+                  git(clone, "cat-file", "-e", before+"^{commit}")
+                  check(clone, "push", "true", "0"*40, ("false", "true", "true"))
+                  check(clone, "push", "false", "0"*40, ("false", "true", "true"))
+                  check(clone, "push", "false", "", None)
+                  check(clone, "push", "false", "a"*40, None)
+                  for event in ("schedule", "workflow_dispatch"):
+                      check(clone, event, "", "", ("true", "true", "true"))
+          PY
