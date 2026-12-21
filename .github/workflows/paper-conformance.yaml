@@ -36,29 +36,13 @@ jobs:
       - uses: actions/checkout@v4
         if: github.event_name == 'push' && !github.event.created && github.event.before != '0000000000000000000000000000000000000000'
 
-      - name: Paths filter (push)
-        id: filter
-        if: github.event_name == 'push' && !github.event.created && github.event.before != '0000000000000000000000000000000000000000'
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
-        with:
-          base: ${{ github.event.before }}
-          ref: ${{ github.sha }}
-          filters: |
-            sidecar:
-              - 'runtime/sidecar-watcher/**'
-              - '.github/workflows/paper-conformance.yaml'
-            labeler:
-              - 'runtime/labeler/**'
-              - '.github/workflows/paper-conformance.yaml'
-
       - name: Set suite flags
         id: set
         env:
           EVENT: ${{ github.event_name }}
           CREATED: ${{ github.event.created }}
           BEFORE: ${{ github.event.before }}
-          SIDECAR: ${{ steps.filter.outputs.sidecar }}
-          LABELER: ${{ steps.filter.outputs.labeler }}
+          AFTER: ${{ github.sha }}
         run: |
           set -euo pipefail
           full=true
@@ -69,9 +53,24 @@ jobs:
             # A new branch has no prior tip. Run both core shards.
             if [[ "$CREATED" != true && ! "$BEFORE" =~ ^0{40}$ ]]; then
               [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]]
-              [[ "$SIDECAR" =~ ^(true|false)$ && "$LABELER" =~ ^(true|false)$ ]]
-              sidecar=$SIDECAR
-              labeler=$LABELER
+              [[ "$AFTER" =~ ^[0-9a-f]{40}$ ]]
+              [[ "$(git rev-parse HEAD)" == "$AFTER" ]]
+              if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                git fetch --no-tags --depth=1 origin "$BEFORE"
+              fi
+              # Literal Git pathspecs also cover filenames containing newlines.
+              changed() {
+                local status=0
+                git --literal-pathspecs diff --quiet --no-renames "$BEFORE" "$AFTER" -- \
+                  "$1" .github/workflows/paper-conformance.yaml || status=$?
+                case "$status" in
+                  0) echo false ;;
+                  1) echo true ;;
+                  *) return "$status" ;;
+                esac
+              }
+              sidecar=$(changed runtime/sidecar-watcher/)
+              labeler=$(changed runtime/labeler/)
             fi
           fi
           {
