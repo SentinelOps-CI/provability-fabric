@@ -121,7 +121,7 @@ jobs:
           for p in lock["package"]:
               versions.setdefault(p["name"], set()).add(p["version"])
           for name, version in [
-              ("wasmtime", "36.0.22"), ("sqlx", "0.8.6"), ("tokio", "1.53.3"),
+              ("wasmtime", "36.0.25"), ("sqlx", "0.8.6"), ("tokio", "1.53.3"),
               ("openssl", "0.10.80"),
               ("url", "2.5.9"), ("anyhow", "1.0.103"), ("time", "0.3.47"),
               ("libseccomp", "0.4.0"), ("cookie", "0.18.3"),
