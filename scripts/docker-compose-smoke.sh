@@ -6,7 +6,6 @@ ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT_DIR"
 
 PROFILE="${1:-full}"
-COMPOSE=(docker compose --profile "$PROFILE")
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "ERROR: docker is required to execute the Compose smoke" >&2
@@ -20,6 +19,12 @@ if ! command -v openssl >/dev/null 2>&1; then
   echo "ERROR: openssl is required for disposable receipt signing" >&2
   exit 2
 fi
+PF_LOCAL_POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+[[ ${#PF_LOCAL_POSTGRES_PASSWORD} -eq 64 ]]
+export PF_LOCAL_POSTGRES_PASSWORD
+# Never run down -v against the developer’s default project.
+SMOKE_PROJECT="pf-smoke-$(openssl rand -hex 12)"
+COMPOSE=(docker compose --project-name "$SMOKE_PROJECT" --profile "$PROFILE")
 SMOKE_KEY_DIR="$(mktemp -d)"
 chmod 700 "$SMOKE_KEY_DIR"
 SMOKE_COMPOSE_STARTED=0

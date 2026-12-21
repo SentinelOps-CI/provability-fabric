@@ -35,6 +35,10 @@ jobs:
           umask 077
           fixture="$(mktemp -d "$RUNNER_TEMP/evidence-compose.XXXXXX")"
           export PF_EVIDENCE_ACCESS_FILE="$fixture/access.json"
+          PF_LOCAL_POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+          test "${#PF_LOCAL_POSTGRES_PASSWORD}" -eq 64
+          export PF_LOCAL_POSTGRES_PASSWORD
+          echo "::add-mask::$PF_LOCAL_POSTGRES_PASSWORD"
           export PF_EVIDENCE_RUNTIME_PASSWORD="$(openssl rand -hex 32)"
           echo "::add-mask::$PF_EVIDENCE_RUNTIME_PASSWORD"
           project="pf-evidence-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -72,5 +76,5 @@ jobs:
           python3 scripts/test_evidence_compose_migration.py --tokens "$fixture/tokens.json" --phase verify
           test "$("${compose[@]}" exec -T postgres psql -X -At -U sentinelops -d sentinelops -c 'SELECT count(*) FROM certificates')" = 2
           serving="$("${compose[@]}" ps -q evidence-service)"
-          docker inspect --format '{{json .Config.Env}}' "$serving" | python3 -c 'import json,sys; e=json.load(sys.stdin); assert not any(x.startswith("EVIDENCE_MIGRATION_DATABASE_URL=") or x.startswith("PGPASSWORD=") for x in e); assert any(x.startswith("DATABASE_URL=postgres://pf_evidence_runtime:") for x in e)'
+          docker inspect --format '{{json .Config.Env}}' "$serving" | python3 -c 'import json,sys; e=json.load(sys.stdin); assert __import__("os").environ["PF_LOCAL_POSTGRES_PASSWORD"] not in "\n".join(e); assert not any(x.startswith("EVIDENCE_MIGRATION_DATABASE_URL=") or x.startswith("PGPASSWORD=") for x in e); assert any(x.startswith("DATABASE_URL=postgres://pf_evidence_runtime:") for x in e)'
           echo "PASS: root Compose migration, role isolation, tenant HTTP controls and persistence across migration replay"
