@@ -35,7 +35,7 @@ jobs:
           nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
           locked = tomllib.loads(Path("Cargo.lock").read_text())["package"]
           expected = {"kube": "4.2.1", "kube-client": "4.2.1", "k8s-openapi": "0.28.0",
-                      "reqwest": "0.12.28", "wasmtime": "36.0.22", "sqlx": "0.8.6",
+                      "reqwest": "0.12.28", "wasmtime": "36.0.25", "sqlx": "0.8.6",
                       "time": "0.3.47"}
           for name, version in expected.items():
               assert {p["version"] for p in locked if p["name"] == name} == {version}, name
