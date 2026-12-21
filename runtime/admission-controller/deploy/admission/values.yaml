@@ -1,14 +1,15 @@
 nameOverride: "admission-controller"
 replicaCount: 1
 image:
-  repository: provability-fabric/admission-controller
-  tag: latest
-  pullPolicy: IfNotPresent
+  reference: ""
+  pullPolicy: Always
+sidecarImage: ""
+tlsSecretName: ""
 leancheck:
-  url: "http://localhost:8080"
+  url: ""
 enablePolicy: "true"
 ledger:
-  url: "http://ledger:4000/graphql"
+  url: ""
 autoscaling:
   enabled: false
   minReplicas: 1

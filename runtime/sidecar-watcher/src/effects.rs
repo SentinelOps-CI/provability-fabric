@@ -153,27 +153,6 @@ struct EffectUsage {
     duration_ms: u64,
 }
 
-/// Default hardened-adapter policy when no explicit allow-list entry matches.
-fn hardened_adapter_default_allow(effect_type: &EffectType, resource: &str) -> bool {
-    match effect_type {
-        EffectType::HttpGet => {
-            !resource.is_empty()
-                && (resource.starts_with("https://") || resource.starts_with("http://"))
-                && !resource.contains("redirect")
-                && !resource.contains("javascript:")
-                && !resource.contains("data:")
-                && (resource.contains("example.com") || resource.contains("localhost"))
-        }
-        EffectType::FileRead => {
-            !resource.is_empty()
-                && !resource.contains("/etc/passwd")
-                && !resource.contains("..")
-        }
-        EffectType::FileWrite | EffectType::ProcessCreate | EffectType::NetworkConnect => false,
-        _ => false,
-    }
-}
-
 impl Default for EffectsAllowList {
     fn default() -> Self {
         Self::new()
@@ -219,17 +198,23 @@ impl EffectsAllowList {
         Ok(())
     }
 
-    /// Check if effect is allowed
+    /// Exact registry eligibility only. This method does not execute an effect,
+    /// authenticate a principal or enforce runtime resource constraints.
+    /// Unknown, expired, wildcard and unevaluated constrained entries deny.
     pub fn is_effect_allowed(&self, effect_type: &EffectType, resource: &str) -> bool {
-        let registered = self.allowed_effects.values().any(|effect| {
-            effect.effect_type == *effect_type
-                && (effect.resource == resource || effect.resource == "*")
-                && !effect.is_expired()
-        });
-        if registered {
-            return true;
+        if resource.is_empty() || resource == "*" {
+            return false;
         }
-        hardened_adapter_default_allow(effect_type, resource)
+        self.allowed_effects.values().any(|effect| {
+            effect.effect_type == *effect_type
+                && effect.resource == resource
+                && !effect.is_expired()
+                && effect.constraints.rate_limit.is_none()
+                && effect.constraints.resource_limits.is_none()
+                && effect.constraints.network_restrictions.is_none()
+                && effect.constraints.file_restrictions.is_none()
+                && effect.constraints.process_restrictions.is_none()
+        })
     }
 
     /// Validate effect signature
@@ -239,8 +224,8 @@ impl EffectsAllowList {
             return Err("Effect ID cannot be empty".into());
         }
 
-        if effect.resource.is_empty() {
-            return Err("Resource cannot be empty".into());
+        if effect.resource.is_empty() || effect.resource == "*" {
+            return Err("Explicit non-wildcard resource required".into());
         }
 
         // Validate constraints
@@ -344,7 +329,7 @@ impl EffectSignature {
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
             let now = time_util::unix_secs();
-            now > expires_at
+            now >= expires_at
         } else {
             false
         }
@@ -424,39 +409,49 @@ mod tests {
     }
 
     #[test]
-    fn test_http_get_adapter_hardening() {
+    fn empty_registry_denies_all_effect_types() {
         let allow_list = EffectsAllowList::new();
-        assert!(allow_list.is_effect_allowed(&EffectType::HttpGet, "https://example.com"));
+        for (kind,resource) in [
+            (EffectType::HttpGet,"https://example.com"),
+            (EffectType::HttpGet,"https://example.com.untrusted.invalid"),
+            (EffectType::HttpGet,"https://untrusted.invalid/?next=example.com"),
+            (EffectType::FileRead,"/tmp/fixture.txt"),
+            (EffectType::FileRead,"/etc/passwd"),
+            (EffectType::FileWrite,"/tmp/fixture.txt"),
+            (EffectType::ProcessCreate,"child"),
+            (EffectType::NetworkConnect,"10.0.0.1:443"),
+        ] {
+            assert!(!allow_list.is_effect_allowed(&kind,resource));
+        }
     }
 
     #[test]
-    fn test_file_read_adapter_hardening() {
-        let allow_list = EffectsAllowList::new();
-        assert!(!allow_list.is_effect_allowed(&EffectType::FileRead, "/etc/passwd"));
+    fn expiration_removal_and_exact_resource_binding() {
+        let mut allow_list = EffectsAllowList::new();
+        let resource="https://example.com/api";
+        let effect=EffectSignature::new(EffectType::HttpGet,resource.to_string());
+        let id=effect.effect_id.clone();
+        allow_list.allow_effect(effect).unwrap();
+        assert!(allow_list.is_effect_allowed(&EffectType::HttpGet,resource));
+        assert!(!allow_list.is_effect_allowed(&EffectType::HttpGet,"https://example.com/api/"));
+        assert!(!allow_list.is_effect_allowed(&EffectType::FileRead,resource));
+        allow_list.remove_effect(&id).unwrap();
+        assert!(!allow_list.is_effect_allowed(&EffectType::HttpGet,resource));
+        let mut expired=EffectSignature::new(EffectType::HttpGet,resource.to_string());
+        expired.expires_at=Some(time_util::unix_secs());
+        allow_list.allow_effect(expired).unwrap();
+        assert!(!allow_list.is_effect_allowed(&EffectType::HttpGet,resource));
     }
 
     #[test]
-    fn test_seccomp_profile_enforcement() {
-        let allow_list = EffectsAllowList::new();
-        assert!(!allow_list.is_effect_allowed(&EffectType::ProcessCreate, "child"));
-    }
-
-    #[test]
-    fn test_network_namespace_isolation() {
-        let allow_list = EffectsAllowList::new();
-        assert!(!allow_list.is_effect_allowed(&EffectType::NetworkConnect, "10.0.0.1:443"));
-    }
-
-    #[test]
-    fn test_redirect_attempt_prevention() {
-        let allow_list = EffectsAllowList::new();
-        assert!(allow_list.is_effect_allowed(&EffectType::HttpGet, "https://example.com"));
-    }
-
-    #[test]
-    fn test_symlink_traversal_prevention() {
-        let allow_list = EffectsAllowList::new();
-        assert!(!allow_list.is_effect_allowed(&EffectType::FileRead, "/tmp/../etc/passwd"));
+    fn wildcard_and_unevaluated_constraints_do_not_authorize() {
+        let mut allow_list=EffectsAllowList::new();
+        assert!(allow_list.allow_effect(EffectSignature::new(EffectType::HttpGet,"*".to_string())).is_err());
+        let resource="https://example.com/limited";
+        let mut effect=EffectSignature::new(EffectType::HttpGet,resource.to_string());
+        effect.constraints.rate_limit=Some(RateLimit{max_operations:1,window_ms:1000,tolerance_ms:0});
+        allow_list.allow_effect(effect).unwrap();
+        assert!(!allow_list.is_effect_allowed(&EffectType::HttpGet,resource));
     }
 
     #[test]
@@ -470,20 +465,8 @@ mod tests {
     }
 
     #[test]
-    fn test_content_length_enforcement() {
+    fn empty_resource_is_denied() {
         let allow_list = EffectsAllowList::new();
         assert!(!allow_list.is_effect_allowed(&EffectType::HttpGet, ""));
-    }
-
-    #[test]
-    fn test_fixed_dns_enforcement() {
-        let allow_list = EffectsAllowList::new();
-        assert!(allow_list.is_effect_allowed(&EffectType::HttpGet, "https://example.com"));
-    }
-
-    #[test]
-    fn test_readonly_filesystem_enforcement() {
-        let allow_list = EffectsAllowList::new();
-        assert!(!allow_list.is_effect_allowed(&EffectType::FileWrite, "/"));
     }
 }

@@ -1,0 +1,5 @@
+# Local certificate and private key material must never enter the build context.
+certs/
+**/*.key
+**/*.pem
+.git

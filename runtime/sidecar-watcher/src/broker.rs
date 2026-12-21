@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use crate::utc_timestamp::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,7 +51,7 @@ pub struct ToolResult {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub execution_id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: UtcTimestamp,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,7 +59,7 @@ pub struct Violation {
     pub violation_type: String,
     pub reason: String,
     pub tool_call: ToolCall,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: UtcTimestamp,
 }
 
 pub struct BrokerIntegration {
@@ -74,7 +74,11 @@ impl BrokerIntegration {
     pub fn new(kernel_url: String, enforcement_mode: bool) -> Self {
         Self {
             kernel_url,
-            http_client: reqwest::Client::new(),
+            http_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("Failed to create broker HTTP client"),
             approved_steps: Arc::new(RwLock::new(HashMap::new())),
             violation_log: Arc::new(RwLock::new(Vec::new())),
             enforcement_mode,
@@ -91,6 +95,9 @@ impl BrokerIntegration {
             .await
             .context("Failed to submit plan to kernel")?;
 
+        if !response.status().is_success() {
+            return Err(anyhow::anyhow!("Kernel approval request returned non-success status"));
+        }
         let decision: KernelDecision = response
             .json()
             .await
@@ -120,23 +127,18 @@ impl BrokerIntegration {
 
     pub async fn execute_tool(&self, tool_call: &ToolCall) -> Result<ToolResult> {
         let execution_id = Uuid::new_v4().to_string();
-        let timestamp = Utc::now();
+        let timestamp = UtcTimestamp::now();
 
         if !self.enforcement_mode {
-            // In non-enforcement mode, allow all tool calls
-            info!(
-                "Non-enforcement mode: allowing tool call {}",
-                tool_call.tool
-            );
             return Ok(ToolResult {
-                success: true,
+                success: false,
                 result: Some(serde_json::json!({
-                    "type": "tool_result",
+                    "type": "authorization_not_evaluated",
+                    "effect_status": "not_executed",
                     "tool": tool_call.tool,
-                    "execution_id": execution_id,
-                    "mode": "non_enforcement"
+                    "execution_id": execution_id
                 })),
-                error: None,
+                error: Some("No qualified execution adapter configured".to_string()),
                 execution_id,
                 timestamp,
             });
@@ -151,17 +153,18 @@ impl BrokerIntegration {
                 // Find the approved step that matches this tool call
                 let approved_step = steps.iter().find(|step| {
                     step.tool == tool_call.tool
-                        && step.step_index == tool_call.step_index.unwrap_or(0)
+                        && Some(step.step_index) == tool_call.step_index
+                        && step.args == tool_call.args
                 });
 
                 match approved_step {
                     Some(step) => {
-                        info!("Executing approved tool: {}", step.tool);
+                        info!("Evaluating approved tool: {}", step.tool);
                         let result = self.execute_approved_tool(step, &execution_id).await?;
                         Ok(ToolResult {
-                            success: true,
+                            success: false,
                             result: Some(result),
-                            error: None,
+                            error: Some("No qualified execution adapter configured".to_string()),
                             execution_id,
                             timestamp,
                         })
@@ -227,33 +230,12 @@ impl BrokerIntegration {
             }
         }
 
-        // Simulate tool execution based on tool type
-        match step.tool.as_str() {
-            "retrieval" => Ok(serde_json::json!({
-                "type": "retrieval_result",
-                "documents": ["doc1", "doc2"],
-                "execution_id": execution_id,
-                "mode": "enforcement"
-            })),
-            "search" => Ok(serde_json::json!({
-                "type": "search_result",
-                "results": ["result1", "result2"],
-                "execution_id": execution_id,
-                "mode": "enforcement"
-            })),
-            "email" => Ok(serde_json::json!({
-                "type": "email_sent",
-                "recipient": step.args.get("to"),
-                "execution_id": execution_id,
-                "mode": "enforcement"
-            })),
-            _ => Ok(serde_json::json!({
-                "type": "tool_result",
-                "tool": step.tool,
-                "execution_id": execution_id,
-                "mode": "enforcement"
-            })),
-        }
+        Ok(serde_json::json!({
+            "type": "authorization_only",
+            "effect_status": "not_executed",
+            "tool": step.tool,
+            "execution_id": execution_id
+        }))
     }
 
     fn verify_receipt(&self, receipt: &AccessReceipt) -> Result<()> {
@@ -291,5 +273,32 @@ impl BrokerIntegration {
 
     pub fn is_enforcement_mode(&self) -> bool {
         self.enforcement_mode
+    }
+}
+
+#[cfg(test)]
+mod execution_boundary_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn no_effect_claim_in_either_mode() {
+        let mut broker = BrokerIntegration::new("http://localhost:8080".to_string(),false);
+        let args = HashMap::from([("to".to_string(),serde_json::json!("fixture@example.invalid"))]);
+        let call = ToolCall {tool:"email".to_string(),args:args.clone(),step_index:Some(0),plan_id:"fixture".to_string()};
+        let no_policy = broker.execute_tool(&call).await.unwrap();
+        assert!(!no_policy.success);
+        assert_eq!(no_policy.result.unwrap()["effect_status"],"not_executed");
+        broker.set_enforcement_mode(true);
+        broker.approved_steps.write().await.insert("fixture".to_string(),vec![ApprovedStep {
+            step_index:0,tool:"email".to_string(),args,receipts:None
+        }]);
+        let evaluated = broker.execute_tool(&call).await.unwrap();
+        assert!(!evaluated.success);
+        assert_eq!(evaluated.result.unwrap()["type"],"authorization_only");
+        let mut changed=call.clone();
+        changed.args.clear();
+        let denied=broker.execute_tool(&changed).await.unwrap();
+        assert!(!denied.success);
+        assert!(denied.result.is_none());
     }
 }

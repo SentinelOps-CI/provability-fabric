@@ -53,10 +53,17 @@ export default function SettingsPage() {
   });
 
   const [hasChanges, setHasChanges] = useState(false);
-  const [telemetryEnabled, setTelemetryEnabled] = useState<boolean>(false);
+  const [telemetryEnabled, setTelemetryEnabled] = useState<boolean | null>(null);
+  const [telemetryBusy, setTelemetryBusy] = useState(false);
+  const [telemetryError, setTelemetryError] = useState(false);
 
   useEffect(() => {
-    getTelemetryOpt().then((d) => setTelemetryEnabled(!!d.enabled)).catch(() => {});
+    let active = true;
+    getTelemetryOpt().then((d) => {
+      if (typeof d?.enabled !== 'boolean') throw new Error('invalid telemetry state');
+      if (active) setTelemetryEnabled(d.enabled);
+    }).catch(() => { if (active) setTelemetryError(true); });
+    return () => { active = false; };
   }, []);
 
   const handleSettingChange = (section: keyof PlatformSettings, key: string, value: any) => {
@@ -78,13 +85,6 @@ export default function SettingsPage() {
   const handleProfileChange = (profile: 'default' | 'strict') => {
     setSettings(prev => ({ ...prev, egress_profile: profile }));
     setHasChanges(true);
-  };
-
-  const handleSaveSettings = () => {
-    // In production, this would save to the platform configuration
-    console.log('Saving settings:', settings);
-    setHasChanges(false);
-    toast.success('Settings saved successfully');
   };
 
   const handleResetSettings = () => {
@@ -110,19 +110,42 @@ export default function SettingsPage() {
         rls_enforcement: true,
       },
     });
-    setHasChanges(true);
-    toast.success('Settings reset to defaults');
+    setHasChanges(false);
+    toast('Local preview reset; no platform configuration changed');
+  };
+
+  const refreshTelemetry = async () => {
+    setTelemetryBusy(true);
+    setTelemetryError(false);
+    try {
+      const observed = await getTelemetryOpt();
+      if (typeof observed?.enabled !== 'boolean') throw new Error('invalid telemetry state');
+      setTelemetryEnabled(observed.enabled);
+    } catch {
+      setTelemetryEnabled(null);
+      setTelemetryError(true);
+    } finally {
+      setTelemetryBusy(false);
+    }
   };
 
   const handleTelemetryToggle = async (enabled: boolean) => {
+    if (telemetryBusy || telemetryEnabled === null) return;
+    setTelemetryBusy(true);
+    setTelemetryError(false);
     try {
-      setTelemetryEnabled(enabled);
       const resp = await setTelemetryOpt(enabled);
-      if (!resp?.ok) throw new Error('failed');
-      toast.success(`Telemetry ${enabled ? 'enabled' : 'disabled'}`);
+      if (resp?.ok !== true || resp.enabled !== enabled) throw new Error('unconfirmed update');
+      const observed = await getTelemetryOpt();
+      if (observed?.enabled !== enabled) throw new Error('readback mismatch');
+      setTelemetryEnabled(observed.enabled);
+      toast(enabled ? 'Telemetry API reports enabled' : 'Telemetry API reports disabled');
     } catch {
-      setTelemetryEnabled((prev) => !prev);
-      toast.error('Failed to update telemetry setting');
+      setTelemetryEnabled(null);
+      setTelemetryError(true);
+      toast.error('Telemetry update unconfirmed; refresh to read current state');
+    } finally {
+      setTelemetryBusy(false);
     }
   };
 
@@ -134,7 +157,7 @@ export default function SettingsPage() {
             Settings
           </h2>
           <p className="mt-1 text-sm text-gray-500">
-            Configure platform behavior, security, and performance settings
+            Preview platform behavior, security, and performance settings
           </p>
         </div>
         {hasChanges && (
@@ -143,16 +166,15 @@ export default function SettingsPage() {
               onClick={handleResetSettings}
               className="inline-flex items-center px-4 py-2 border border-gray-300 rounded-md shadow-sm text-sm font-medium text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
             >
-              Reset
-            </button>
-            <button
-              onClick={handleSaveSettings}
-              className="inline-flex items-center px-4 py-2 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500"
-            >
-              Save Changes
+              Reset preview
             </button>
           </div>
         )}
+      </div>
+
+      <div role="status" data-testid="local-preview-notice" className="rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-gray-900">
+        Local preview only. Platform settings below are illustrative defaults, not observed runtime configuration.
+        Changes are not saved, deployed, or enforced and are lost on reload. Telemetry has a separate API.
       </div>
 
       {/* Telemetry */}
@@ -162,12 +184,15 @@ export default function SettingsPage() {
           <div className="flex items-center justify-between">
             <div>
               <div className="text-sm text-gray-900">Anonymous usage telemetry</div>
-              <div className="text-xs text-gray-500">Init→first valid cert, first replay success. No PII. Toggle anytime.</div>
+              <div className="text-xs text-gray-500">API-reported telemetry preference; not proof of runtime enforcement.</div>
             </div>
             <label className="inline-flex items-center cursor-pointer">
               <input
                 type="checkbox"
-                checked={telemetryEnabled}
+                aria-label="Telemetry preference"
+                data-testid="telemetry-preference"
+                checked={telemetryEnabled === true}
+                disabled={telemetryEnabled === null || telemetryBusy}
                 onChange={(e) => handleTelemetryToggle(e.target.checked)}
                 className="sr-only peer"
               />
@@ -176,6 +201,16 @@ export default function SettingsPage() {
               </div>
             </label>
           </div>
+          <p data-testid="telemetry-status" role="status" className="mt-2 text-sm">
+            {telemetryBusy ? 'Checking telemetry preference' : telemetryEnabled === null ?
+              (telemetryError ? 'Telemetry state unconfirmed' : 'Loading telemetry preference') :
+              (telemetryEnabled ? 'API reports telemetry enabled' : 'API reports telemetry disabled')}
+          </p>
+          {telemetryEnabled === null && telemetryError && (
+            <button type="button" onClick={refreshTelemetry} disabled={telemetryBusy} className="mt-2 text-blue-700">
+              Refresh telemetry preference
+            </button>
+          )}
         </div>
       </div>
 
@@ -243,7 +278,7 @@ export default function SettingsPage() {
               </label>
             </div>
             <p className="text-xs text-gray-500">
-              Strict mode enforces deterministic egress with fixed chunk sizes and flush cadence
+              Strict mode is intended to use deterministic egress with fixed chunk sizes and flush cadence; this preview does not establish enforcement.
             </p>
           </div>
         </div>

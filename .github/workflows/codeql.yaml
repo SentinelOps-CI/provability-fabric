@@ -160,7 +160,7 @@ jobs:
         if: matrix.language == 'javascript'
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Install dependencies
         if: matrix.language == 'go'
@@ -187,13 +187,12 @@ jobs:
         if: matrix.language == 'javascript'
         run: |
           set -euo pipefail
-          # Only packages in .github/codeql/codeql-config.yml paths.
-          for dir in console runtime/ledger; do
-            if [ -f "$dir/package.json" ]; then
-              echo "Installing $dir"
-              (cd "$dir" && npm install --no-audit --no-fund)
-            fi
-          done
+          # Console lock drift is tracked separately; retain its existing
+          # install path. Ledger is a root workspace with an exact lock.
+          (cd console && npm install --no-audit --no-fund)
+          npm ci -w provability-fabric-ledger --include-workspace-root=false --no-audit --no-fund
+          npm run prisma:generate -w provability-fabric-ledger
+          git diff --exit-code -- package.json package-lock.json runtime/ledger/package.json runtime/ledger/package-lock.json core/sdk/typescript/package.json core/sdk/typescript/package-lock.json
 
       - name: Build code
         if: matrix.language == 'go'
@@ -220,12 +219,9 @@ jobs:
         if: matrix.language == 'javascript'
         run: |
           set -euo pipefail
-          for dir in console runtime/ledger; do
-            if [ -f "$dir/package.json" ] && grep -q '"build"' "$dir/package.json"; then
-              echo "Building $dir"
-              (cd "$dir" && DISABLE_ESLINT_PLUGIN=true npm run build)
-            fi
-          done
+          (cd console && DISABLE_ESLINT_PLUGIN=true npm run build)
+          npm run build -w provability-fabric-ledger
+          git diff --exit-code -- package.json package-lock.json runtime/ledger/package.json runtime/ledger/package-lock.json
 
       - name: Drop node_modules before analysis
         if: matrix.language == 'javascript'
@@ -256,9 +252,18 @@ jobs:
           set -euo pipefail
           any="${{ needs.select-languages.outputs.any }}"
           result="${{ needs.analyze.result }}"
-          if [ "$any" != "true" ]; then
+          selection="${{ needs.select-languages.result }}"
+          if [ "$selection" != "success" ]; then
+            echo "CodeQL language selection result: $selection"
+            exit 1
+          fi
+          if [ "$any" = "false" ] && [ "$result" = "skipped" ]; then
             echo "No CodeQL languages impacted; skip is intentional."
             exit 0
+          fi
+          if [ "$any" != "true" ]; then
+            echo "Invalid CodeQL language selection output"
+            exit 1
           fi
           if [ "$result" != "success" ]; then
             echo "CodeQL analyze result: $result"

@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Retrieval to ledger durable receipt qualification
+on:
+  pull_request:
+    paths:
+      - 'runtime/retrieval-gateway/**'
+      - 'runtime/ledger/**'
+      - 'core/crypto/dsse-rs/**'
+      - 'scripts/test_retrieval_ledger_persistence.py'
+      - 'scripts/test_retrieval_postgres_http.py'
+      - 'scripts/retrieval_auth_smoke.py'
+      - 'tests/test_retrieval_result_commitment_v2.py'
+      - '.github/workflows/retrieval-ledger-persistence.yml'
+      - 'Cargo.lock'
+      - 'package-lock.json'
+  push:
+    branches: [main]
+    paths:
+      - 'runtime/retrieval-gateway/**'
+      - 'runtime/ledger/**'
+      - 'core/crypto/dsse-rs/**'
+      - 'scripts/test_retrieval_ledger_persistence.py'
+      - 'scripts/test_retrieval_postgres_http.py'
+      - 'scripts/retrieval_auth_smoke.py'
+      - 'tests/test_retrieval_result_commitment_v2.py'
+      - '.github/workflows/retrieval-ledger-persistence.yml'
+      - 'Cargo.lock'
+      - 'package-lock.json'
+permissions:
+  contents: read
+jobs:
+  actual-cross-service:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+          POSTGRES_PASSWORD: testpass
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      PF_POSTGRES_TEST_ADMIN_URL: postgres://postgres:testpass@127.0.0.1:5432/postgres
+      PF_POSTGRES_TEST_APP_URL: postgres://pf_retrieval_ci:testpass@127.0.0.1:5432/postgres
+      PF_RECEIPT_CROSS_SERVICE_FIXTURE: '1'
+      npm_config_engine_strict: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: '1.98.1'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build retrieval and seed real restricted PostgreSQL index
+        run: |
+          set -euo pipefail
+          cargo test --locked -p retrieval-gateway postgres_rls_tenant_and_label_isolation -- --ignored --nocapture
+          cargo build --locked -p retrieval-gateway
+      - name: Build ledger and apply active migrations in separate database
+        run: |
+          set -euo pipefail
+          psql -X -v ON_ERROR_STOP=1 "$PF_POSTGRES_TEST_ADMIN_URL" -c 'CREATE DATABASE pf_receipt_fixture'
+          export DATABASE_URL='postgresql://postgres:testpass@127.0.0.1:5432/pf_receipt_fixture?schema=public'
+          npm ci -w provability-fabric-ledger --include-workspace-root=false --no-audit --no-fund
+          npm run prisma:generate -w provability-fabric-ledger
+          npm run build -w provability-fabric-ledger
+          cd runtime/ledger
+          npm exec --workspace=provability-fabric-ledger -- prisma migrate deploy
+      - name: Exercise actual Rust producer and production Node ledger
+        run: python3 scripts/test_retrieval_ledger_persistence.py
+      - name: Verify dependency immutability
+        if: always()
+        run: git diff --exit-code -- Cargo.lock package.json package-lock.json runtime/ledger/package.json runtime/ledger/package-lock.json

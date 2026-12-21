@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Reference transactional mediation (local effect only)
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'runtime/mediation/**'
+      - 'tests/test_reference_mediation.py'
+      - '.github/workflows/reference-mediation.yml'
+permissions:
+  contents: read
+jobs:
+  local-effect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify actual local effects and independent committed-state observations
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
+          python3 -m unittest discover -s tests -p 'test_reference_mediation.py' -v

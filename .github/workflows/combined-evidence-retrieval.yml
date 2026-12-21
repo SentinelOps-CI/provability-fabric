@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Combined evidence and retrieval Compose qualification
+on:
+  pull_request:
+    branches: [main, security/evidence-tenant-access-20261125]
+    paths:
+      - 'docker-compose.yml'
+      - 'services/evidence-service/**'
+      - 'runtime/retrieval-gateway/**'
+      - 'scripts/test_evidence_compose_migration.py'
+      - 'scripts/retrieval_auth_smoke.py'
+      - 'scripts/test_combined_authority.py'
+      - '.github/workflows/combined-evidence-retrieval.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  simultaneous-services:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Exercise both credential boundaries and persistent evidence on one Compose project
+        run: |
+          set -euo pipefail
+          umask 077
+          fixture="$(mktemp -d "$RUNNER_TEMP/evidence-compose.XXXXXX")"
+          export PF_EVIDENCE_ACCESS_FILE="$fixture/access.json"
+          export PF_EVIDENCE_RUNTIME_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$PF_EVIDENCE_RUNTIME_PASSWORD"
+          project="pf-combined-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          compose=(docker compose --project-name "$project" --profile full)
+          cleanup() {
+            status=$?
+            trap - EXIT
+            "${compose[@]}" down --volumes --remove-orphans || status=1
+            rm -rf "$fixture"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          python3 - "$fixture" <<'PY'
+          import base64, hashlib, json, secrets, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          entries, tokens = [], {}
+          for name in ("a", "b"):
+              raw = secrets.token_bytes(32)
+              token = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+              print("::add-mask::" + token)
+              tokens[name] = token
+              entries.append(dict(tenant="tenant-"+name, token_sha256=hashlib.sha256(raw).hexdigest(),
+                                  read=True, write=True))
+          (root/"access.json").write_text(json.dumps(entries))
+          (root/"tokens.json").write_text(json.dumps(tokens))
+          PY
+          export PF_RECEIPT_SIGNING_KEY_FILE="$fixture/retrieval-receipt.pem"
+          export PF_RETRIEVAL_JWT_SIGNING_KEY_FILE="$fixture/retrieval-issuer.pem"
+          openssl genpkey -algorithm Ed25519 -out "$PF_RECEIPT_SIGNING_KEY_FILE"
+          openssl genpkey -algorithm Ed25519 -out "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE"
+          chmod 600 "$PF_RECEIPT_SIGNING_KEY_FILE" "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE"
+          export PF_RETRIEVAL_JWT_ISSUER=pf-compose-smoke
+          export PF_RETRIEVAL_JWT_VERIFY_KEYS_JSON
+          PF_RETRIEVAL_JWT_VERIFY_KEYS_JSON="$(python3 scripts/retrieval_auth_smoke.py export-public "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE")"
+          test -n "$PF_RETRIEVAL_JWT_VERIFY_KEYS_JSON"
+          "${compose[@]}" config --quiet
+          "${compose[@]}" up -d --build --wait --wait-timeout 240 postgres redis runtime-sidecar ledger retrieval-gateway evidence-service
+          python3 scripts/test_evidence_compose_migration.py --tokens "$fixture/tokens.json" --phase seed
+          test "$("${compose[@]}" exec -T postgres psql -X -At -U sentinelops -d sentinelops -c 'SELECT count(*) FROM certificates')" = 2
+          python3 scripts/retrieval_auth_smoke.py probe "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE"
+          python3 scripts/test_combined_authority.py "$fixture/tokens.json" "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE"
+          retrieval_before="$("${compose[@]}" ps -q retrieval-gateway)"
+          test -n "$retrieval_before"
+          "${compose[@]}" stop evidence-service
+          "${compose[@]}" rm -f evidence-service evidence-db-role evidence-migrate
+          "${compose[@]}" up -d --wait --wait-timeout 180 evidence-service
+          python3 scripts/test_evidence_compose_migration.py --tokens "$fixture/tokens.json" --phase verify
+          test "$("${compose[@]}" exec -T postgres psql -X -At -U sentinelops -d sentinelops -c 'SELECT count(*) FROM certificates')" = 2
+          test "$("${compose[@]}" ps -q retrieval-gateway)" = "$retrieval_before"
+          python3 scripts/retrieval_auth_smoke.py probe "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE"
+          python3 scripts/test_combined_authority.py "$fixture/tokens.json" "$PF_RETRIEVAL_JWT_SIGNING_KEY_FILE"
+          serving="$("${compose[@]}" ps -q evidence-service)"
+          docker inspect --format '{{json .Config.Env}}' "$serving" | python3 -c 'import json,sys; e=json.load(sys.stdin); assert not any(x.startswith("EVIDENCE_MIGRATION_DATABASE_URL=") or x.startswith("PGPASSWORD=") for x in e); assert any(x.startswith("DATABASE_URL=postgres://pf_evidence_runtime:") for x in e)'
+          echo "PASS: simultaneous evidence and retrieval HTTP controls, distinct credentials, and persistence across migration replay (retrieval index unseeded)"

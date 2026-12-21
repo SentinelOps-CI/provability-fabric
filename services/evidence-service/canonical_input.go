@@ -140,3 +140,92 @@ func readEvidenceToken(d *json.Decoder, depth int) (interface{}, error) {
 	}
 	return token, nil
 }
+
+// decodeStorageCertificate checks the original input before converting to the
+// typed storage representation. Exact field spelling prevents encoding/json
+// from silently accepting case aliases; extension keys remain application data.
+func decodeStorageCertificate(raw []byte) (CertV1, error) {
+	var cert CertV1
+	obj, err := decodeEvidenceObject(raw)
+	if err != nil {
+		return cert, err
+	}
+	for key, value := range obj {
+		if value == nil {
+			return cert, fmt.Errorf("null certificate field")
+		}
+		switch key {
+		case "bundle_id", "policy_hash", "proof_hash", "automata_hash",
+			"labeler_hash", "ni_claim", "ni_monitor", "sidecar_build",
+			"attestation_ref", "timestamp", "tenant_id", "session_id",
+			"permit_decision", "path_witness_ok", "label_derivation_ok",
+			"epoch", "egress_profile", "sig":
+			// Types are checked by decoding into CertV1 below.
+		case "extensions":
+			if _, ok := value.(map[string]interface{}); !ok {
+				return cert, fmt.Errorf("extensions must be an object")
+			}
+		case "morph":
+			fields, ok := value.(map[string]interface{})
+			if !ok {
+				return cert, fmt.Errorf("morph must be an object")
+			}
+			for field, child := range fields {
+				switch field {
+				case "env_snapshot_digest", "branch_id", "base_image", "morphvm_id":
+					if _, ok := child.(string); !ok {
+						return cert, fmt.Errorf("invalid morph field type")
+					}
+				default:
+					return cert, fmt.Errorf("unknown morph field")
+				}
+			}
+		default:
+			return cert, fmt.Errorf("unknown certificate field")
+		}
+	}
+	if err := json.Unmarshal(raw, &cert); err != nil {
+		return CertV1{}, fmt.Errorf("invalid certificate field type")
+	}
+	return cert, nil
+}
+
+// Search and packet creation share one exact input contract. In particular,
+// an omitted tenant is distinct from a malformed or null tenant filter.
+const maxEvidenceSearchBytes = 64 << 10
+
+func decodeEvidenceSearch(raw []byte) (CertSearchRequest, error) {
+	var req CertSearchRequest
+	if len(raw) > maxEvidenceSearchBytes {
+		return req, fmt.Errorf("search request exceeds size limit")
+	}
+	obj, err := decodeEvidenceObject(raw)
+	if err != nil {
+		return req, err
+	}
+	for key, value := range obj {
+		if value == nil {
+			return req, fmt.Errorf("null search field")
+		}
+		switch key {
+		case "tenant_id", "policy_hash", "session_id", "start_time", "end_time", "ni_monitor", "limit", "offset":
+		default:
+			return req, fmt.Errorf("unknown search field")
+		}
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return CertSearchRequest{}, fmt.Errorf("invalid search field type")
+	}
+	if err := validateSearchPagination(req); err != nil {
+		return CertSearchRequest{}, err
+	}
+	if !req.StartTime.IsZero() && !req.EndTime.IsZero() && req.StartTime.After(req.EndTime) {
+		return CertSearchRequest{}, fmt.Errorf("invalid search time interval")
+	}
+	switch req.NIMonitor {
+	case "", "inapplicable", "accept", "reject", "error":
+	default:
+		return CertSearchRequest{}, fmt.Errorf("invalid monitor filter")
+	}
+	return req, nil
+}

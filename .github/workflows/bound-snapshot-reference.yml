@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Principal-bound actual file snapshot (reference only)
+on:
+  pull_request:
+    branches: [main, security/combined-rust-ledger-qualification-20261129]
+    paths:
+      - 'runtime/mediation/**'
+      - 'adapters/**'
+      - 'runtime/sidecar-watcher/examples/snapshot_registry_gate.rs'
+      - 'runtime/sidecar-watcher/src/effects.rs'
+      - 'tests/test_bound_snapshot.py'
+      - 'tests/test_snapshot_role_isolation.py'
+      - 'tests/fixtures/snapshot_role_client.py'
+      - '.github/workflows/bound-snapshot-reference.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - name: Build actual seccomp adapter from locked source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+          sudo apt-get update
+          sudo apt-get install -y libseccomp-dev pkg-config
+          cargo build --locked -p fileread-adapter --features seccomp
+          cargo build --locked -p sidecar-watcher --example snapshot_registry_gate
+          git diff --exit-code -- Cargo.lock
+      - name: Qualify actual snapshot and prior signed reference
+        env:
+          PF_TEST_FILEREAD_BINARY: ${{ github.workspace }}/target/debug/fileread-adapter
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p test_bound_snapshot.py -v
+          python3 -m unittest discover -s tests -p test_signed_effect.py -v
+      - name: Qualify actual snapshot under distinct Linux UIDs
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/snapshot-observation"
+          sudo --non-interactive env PF_TEST_FILEREAD_BINARY="$PWD/target/debug/fileread-adapter" PF_TEST_REGISTRY_BINARY="$PWD/target/debug/examples/snapshot_registry_gate" \
+            PF_SNAPSHOT_OBSERVATION_REPORT="$RUNNER_TEMP/snapshot-observation/report.json" \
+            PF_OBSERVATION_SOURCE="${{ github.event.pull_request.head.sha }}" \
+            PF_OBSERVATION_RUN="$GITHUB_RUN_ID" PF_OBSERVATION_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            python3 -m unittest discover -s tests -p test_snapshot_role_isolation.py -v
+          test -s "$RUNNER_TEMP/snapshot-observation/report.json"
+          sha256sum "$RUNNER_TEMP/snapshot-observation/report.json"
+      - name: Preserve independently observed disposable snapshot evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-observation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/snapshot-observation/report.json
+          if-no-files-found: error

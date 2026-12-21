@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+name: FIFO independent runner repeatability
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'runtime/sidecar-watcher/**'
+      - 'Cargo.lock'
+      - '.github/workflows/fifo-repeatability.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  repeated-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Record exact source and host conditions
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          mkdir -p "$RUNNER_TEMP/fifo-repeat"
+          {
+            git rev-parse HEAD
+            rustc --version --verbose
+            cargo --version
+            uname -a
+            lscpu
+            grep -E '^(Cpus_allowed_list|Mems_allowed_list):' /proc/self/status
+            for p in /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor; do
+              if test -r "$p"; then
+                printf '%s\n' "$p"
+                cat "$p"
+              fi
+            done
+          } | tee "$RUNNER_TEMP/fifo-repeat/environment.txt"
+      - name: Check production ring in isolation with debug assertions
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile dev -p crossbeam-queue --message-format=json > "$RUNNER_TEMP/ring-deps.jsonl"
+          queue=$(python3 - "$RUNNER_TEMP/ring-deps.jsonl" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as stream:
+              artifacts = [json.loads(line) for line in stream]
+          paths = {path for obj in artifacts if obj.get("reason") == "compiler-artifact"
+                   and obj["target"]["name"] == "crossbeam_queue"
+                   for path in obj["filenames"] if path.endswith(".rlib")}
+          if len(paths) != 1:
+              sys.exit("expected one locked crossbeam_queue library")
+          print(paths.pop())
+          PY
+          )
+          rustc --edition 2021 --test runtime/sidecar-watcher/src/fifo.rs \
+            -L dependency="$(dirname "$queue")" -L dependency=target/debug/deps \
+            --extern crossbeam_queue="$queue" -o "$RUNNER_TEMP/ring-tests"
+          "$RUNNER_TEMP/ring-tests" --test-threads=1 | tee "$RUNNER_TEMP/fifo-repeat/isolated.txt"
+          grep -F '6 passed; 0 failed' "$RUNNER_TEMP/fifo-repeat/isolated.txt"
+      - name: Run five original release gates and retain every outcome
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p sidecar-watcher --lib --no-run
+          failures=0
+          d="$RUNNER_TEMP/fifo-repeat"
+          for trial in 1 2 3 4 5; do
+            if cargo test --locked --release -p sidecar-watcher --lib concurrency::tests::test_performance_benchmark -- --exact --test-threads=1 --nocapture 2>&1 | tee "$d/trial-$trial.txt"; then
+              if grep -F 'running 1 test' "$d/trial-$trial.txt" && grep -F '1 passed; 0 failed' "$d/trial-$trial.txt"; then
+                printf '%s,pass\n' "$trial" >> "$d/outcomes.csv"
+              else
+                printf '%s,invalid\n' "$trial" >> "$d/outcomes.csv"
+                failures=$((failures+1))
+              fi
+            else
+              printf '%s,fail\n' "$trial" >> "$d/outcomes.csv"
+              failures=$((failures+1))
+            fi
+          done
+          git diff --exit-code -- Cargo.lock
+          test "$failures" -eq 0
+      - name: Check optimized ownership, sequential traces and concurrent histories
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p sidecar-watcher --lib -- \
+            concurrency::fifo::tests:: concurrency::tests::test_ring_buffer \
+            concurrency::tests::test_concurrent_ring_buffer concurrency::tests::test_lock_free_ring_buffer \
+            --test-threads=1 | tee "$RUNNER_TEMP/fifo-repeat/correctness.txt"
+          grep -F '10 passed; 0 failed' "$RUNNER_TEMP/fifo-repeat/correctness.txt"
+      - name: Collect paired implementation diagnostics
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cargo run --locked --release -p sidecar-watcher --example queue_performance_diagnostic | tee "$RUNNER_TEMP/fifo-repeat/paired.csv"
+      - name: Compare contended FIFO delivery and verify each paired sample
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/fifo-repeat"
+          timeout 360s cargo run --locked --release -p sidecar-watcher --example fifo_contention | tee "$d/contention.csv"
+          python3 - "$d/contention.csv" <<'PY' | tee "$d/contention-summary.txt"
+          import csv
+          from statistics import median
+          import sys
+
+          with open(sys.argv[1], newline="") as stream:
+              rows = list(csv.DictReader(stream))
+          observed = {}
+          for row in rows:
+              name = row["implementation"]
+              slots, p, c, r, pos, items, ns, full, empty = (
+                  int(row[k]) for k in ("slots", "producers", "consumers", "round",
+                                        "position", "items", "elapsed_ns", "full", "empty")
+              )
+              key = slots, p, c, r, name
+              assert key not in observed and items == 100000 and ns > 0
+              assert min(full, empty) >= 0 and pos in (0, 1)
+              assert name == ("ring" if (r + pos) % 2 == 0 else "crossbeam")
+              observed[key] = ns
+          assert len(observed) == 120
+          for slots in (32, 1024):
+              for p, c in ((1, 1), (4, 1), (4, 4)):
+                  ring = [observed[slots, p, c, r, "ring"] for r in range(10)]
+                  base = [observed[slots, p, c, r, "crossbeam"] for r in range(10)]
+                  ratios = [a / b for a, b in zip(ring, base)]
+                  print(f"slots={slots} writers={p} readers={c} ring_median_ns={median(ring)} "
+                        f"crossbeam_median_ns={median(base)} paired_time_ratio={median(ratios):.3f} "
+                        f"ring_worst_ns={max(ring)} crossbeam_worst_ns={max(base)}")
+          PY
+      - name: Retain all trials, never select a passing subset
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fifo-repeatability-${{ matrix.replica }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fifo-repeat/
+          if-no-files-found: error

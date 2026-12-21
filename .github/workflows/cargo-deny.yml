@@ -9,12 +9,17 @@ on:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
       - "deny.toml"
+      - ".github/workflows/cargo-deny.yml"
   pull_request:
-    branches: [main]
+    branches: [main, security/rust-combined-remediation-20261124]
     paths:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
       - "deny.toml"
+      - ".github/workflows/cargo-deny.yml"
+  # Fresh advisories are independent of dependency-file changes.
+  schedule:
+    - cron: "17 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -25,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: cargo deny
         uses: EmbarkStudios/cargo-deny-action@v2

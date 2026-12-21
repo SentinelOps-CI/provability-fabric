@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 use reqwest::Client;
 use reqwest::header::CONTENT_LENGTH;
 use url::Url;
-use sha2::{Digest, Sha256};
 
 /// Resource mapping for HTTP-GET operations
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,7 +140,9 @@ impl HttpGetAdapter {
         // Create HTTP client with security constraints
         let client = Client::builder()
             .timeout(Duration::from_millis(effect_signature.timeout_ms as u64))
-            .redirect(reqwest::redirect::Policy::limited(effect_signature.max_redirects as usize))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("localhost", "127.0.0.1:0".parse()?)
             .user_agent(&effect_signature.user_agent)
             .build()?;
         
@@ -158,6 +159,19 @@ impl HttpGetAdapter {
         // Validate URL format
         let url = Url::parse(&effect.url)?;
         
+        if !matches!(url.scheme(), "https" | "http") || !url.username().is_empty()
+            || url.password().is_some() || url.fragment().is_some() {
+            return Err("Unsupported URL identity".into());
+        }
+        if url.scheme() == "http" && !url.host_str().is_some_and(|host| {
+            host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                || host == "[::1]"
+        }) {
+            return Err("Plaintext HTTP limited to loopback fixtures".into());
+        }
+        if effect.max_redirects != 0 {
+            return Err("Redirect following unavailable".into());
+        }
         // Check if domain is allowed
         if !effect.allowed_domains.is_empty() {
             let domain = url.host_str().ok_or("Invalid host")?;
@@ -193,11 +207,17 @@ impl HttpGetAdapter {
     
     /// Execute HTTP-GET request with security enforcement and witness validation
     pub async fn execute(&mut self, url: &str, witness: Option<&HttpGetWitness>) -> Result<HttpGetResponse, Box<dyn Error>> {
-        // Rate limiting check
+        if self.effect_signature.witness_required || self.effect_signature.high_assurance_mode
+            || self.effect_signature.resource_mapping.is_some() || witness.is_some() {
+            return Err("Verified witness and IFC adapter unavailable".into());
+        }
         self.check_rate_limit()?;
         
         // Validate URL against effect signature
         let parsed_url = Url::parse(url)?;
+        if parsed_url != Url::parse(&self.effect_signature.url)? {
+            return Err("Request differs from configured URL".into());
+        }
         if !self.effect_signature.allowed_domains.is_empty() {
             let domain = parsed_url.host_str().ok_or("Invalid host")?;
             if !self.effect_signature.allowed_domains.contains(&domain.to_string()) {
@@ -205,6 +225,7 @@ impl HttpGetAdapter {
             }
         }
         
+        let request_timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
         let start_time = Instant::now();
         
         // Execute request
@@ -213,6 +234,9 @@ impl HttpGetAdapter {
             .send()
             .await?;
         
+        if response.status().is_redirection() {
+            return Err("Redirect response refused".into());
+        }
         let response_time = start_time.elapsed();
         
         // Extract response data
@@ -258,35 +282,18 @@ impl HttpGetAdapter {
             certificate_fingerprint: None, // Would be extracted from TLS connection
             ip_address: "0.0.0.0".to_string(), // Would be resolved from DNS
             geolocation: None, // Would be looked up from IP
-            request_timestamp: start_time.duration_since(Instant::now()).as_millis() as u64,
-            response_timestamp: response_time.as_millis() as u64,
+            request_timestamp,
+            response_timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
         };
 
-        // Validate witness if required
-        let witness_validation = if self.effect_signature.witness_required {
-            self.validate_witness(witness, &body)?
-        } else {
-            WitnessValidationResult {
-                valid: true,
-                merkle_path_verified: true,
-                field_commit_verified: true,
-                timestamp_valid: true,
-                signature_valid: true,
-                error_message: None,
-            }
+        let witness_validation = WitnessValidationResult {
+            valid: false, merkle_path_verified: false, field_commit_verified: false,
+            timestamp_valid: false, signature_valid: false,
+            error_message: Some("Witness verification not performed".to_string()),
         };
-
-        // Validate resource access for IFC
-        let resource_access = if let Some(ref resource) = self.effect_signature.resource_mapping {
-            self.validate_resource_access(resource, &body, witness)?
-        } else {
-            ResourceAccessResult {
-                access_granted: true,
-                label_derivation_ok: true,
-                declass_rule_applied: None,
-                flow_violation: None,
-                permitted_fields: vec![],
-            }
+        let resource_access = ResourceAccessResult {
+            access_granted: true, label_derivation_ok: false, declass_rule_applied: None,
+            flow_violation: None, permitted_fields: vec![],
         };
 
         // Update adapter state
@@ -312,143 +319,6 @@ impl HttpGetAdapter {
         })
     }
 
-    /// Validate witness for high-assurance mode
-    fn validate_witness(&self, witness: Option<&HttpGetWitness>, body: &[u8]) -> Result<WitnessValidationResult, Box<dyn Error>> {
-        let witness = witness.ok_or("Witness required but not provided")?;
-        
-        // Validate timestamp (within 5 minutes)
-        let current_time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        let timestamp_valid = (current_time as i64 - witness.timestamp as i64).abs() < 300;
-
-        // Validate field commit
-        let body_hash = self.calculate_body_hash(body);
-        let field_commit_verified = body_hash == witness.field_commit;
-
-        // Validate Merkle path (simplified - would use actual Merkle tree verification)
-        let merkle_path_verified = self.verify_merkle_path(witness)?;
-
-        // Validate signature (simplified - would use actual cryptographic verification)
-        let signature_valid = self.verify_signature(witness)?;
-
-        let valid = timestamp_valid && field_commit_verified && merkle_path_verified && signature_valid;
-
-        Ok(WitnessValidationResult {
-            valid,
-            merkle_path_verified,
-            field_commit_verified,
-            timestamp_valid,
-            signature_valid,
-            error_message: if valid { None } else { Some("Witness validation failed".to_string()) },
-        })
-    }
-
-    /// Validate resource access for information flow control
-    fn validate_resource_access(&self, resource: &HttpGetResource, body: &[u8], witness: Option<&HttpGetWitness>) -> Result<ResourceAccessResult, Box<dyn Error>> {
-        // Check if we have a valid witness in high-assurance mode
-        let witness_ok = if self.effect_signature.high_assurance_mode {
-            witness.is_some() && witness.as_ref().unwrap().field_commit == resource.field_commit
-        } else {
-            true
-        };
-
-        if !witness_ok {
-            return Ok(ResourceAccessResult {
-                access_granted: false,
-                label_derivation_ok: false,
-                declass_rule_applied: None,
-                flow_violation: Some("Missing or invalid witness in high-assurance mode".to_string()),
-                permitted_fields: vec![],
-            });
-        }
-
-        // Parse JSON response to extract field access
-        let json_value: serde_json::Value = serde_json::from_slice(body)?;
-        let permitted_fields = self.extract_permitted_fields(&json_value, &resource.field_path)?;
-
-        // Check label derivation (simplified IFC logic)
-        let label_derivation_ok = self.can_derive_label(&resource.label)?;
-
-        // Check for declassification rules
-        let declass_rule_applied = self.check_declass_rules(&resource.label)?;
-
-        Ok(ResourceAccessResult {
-            access_granted: true,
-            label_derivation_ok,
-            declass_rule_applied,
-            flow_violation: None,
-            permitted_fields,
-        })
-    }
-
-    /// Calculate hash of response body
-    fn calculate_body_hash(&self, body: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(body);
-        format!("{:x}", hasher.finalize())
-    }
-
-    /// Verify Merkle path (simplified implementation)
-    fn verify_merkle_path(&self, witness: &HttpGetWitness) -> Result<bool, Box<dyn Error>> {
-        // In a real implementation, this would verify the Merkle path from root to field
-        // For now, we'll assume it's valid if the path is not empty
-        Ok(!witness.merkle_path.is_empty())
-    }
-
-    /// Verify signature (simplified implementation)
-    fn verify_signature(&self, witness: &HttpGetWitness) -> Result<bool, Box<dyn Error>> {
-        // In a real implementation, this would verify the cryptographic signature
-        // For now, we'll assume it's valid if the signature is not empty
-        Ok(!witness.signature.is_empty())
-    }
-
-    /// Extract permitted fields from JSON response
-    fn extract_permitted_fields(&self, json: &serde_json::Value, field_path: &[String]) -> Result<Vec<String>, Box<dyn Error>> {
-        let mut permitted_fields = Vec::new();
-        
-        // Navigate to the specified field path
-        let mut current = json;
-        for field in field_path {
-            if let Some(value) = current.get(field) {
-                current = value;
-            } else {
-                return Ok(permitted_fields); // Field not found
-            }
-        }
-
-        // Extract field names at the target level
-        if let Some(obj) = current.as_object() {
-            for (key, _) in obj {
-                permitted_fields.push(key.clone());
-            }
-        }
-
-        Ok(permitted_fields)
-    }
-
-    /// Check if label can be derived (simplified IFC logic)
-    fn can_derive_label(&self, label: &str) -> Result<bool, Box<dyn Error>> {
-        // Simplified IFC logic - in practice, this would use the full IFC system
-        match label {
-            "public" => Ok(true),
-            "internal" => Ok(true),
-            "confidential" => Ok(false), // Would check declassification rules
-            "secret" => Ok(false),       // Would check declassification rules
-            _ => Ok(false),
-        }
-    }
-
-    /// Check for applicable declassification rules
-    fn check_declass_rules(&self, label: &str) -> Result<Option<String>, Box<dyn Error>> {
-        // Simplified declassification logic
-        match label {
-            "confidential" => Ok(Some("confidential_to_internal".to_string())),
-            "secret" => Ok(Some("secret_to_confidential".to_string())),
-            _ => Ok(None),
-        }
-    }
-    
     /// Check rate limiting constraints
     fn check_rate_limit(&self) -> Result<(), Box<dyn Error>> {
         // Simple rate limiting: max 100 requests per minute
@@ -552,6 +422,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exact_url_and_unverified_modes_refused_before_network() {
+        let listener = TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let url = format!("http://{}/",listener.local_addr().unwrap());
+        let mut adapter = HttpGetAdapter::new(HttpGetEffect {url:url.clone(),..HttpGetEffect::default()}).unwrap();
+        assert!(adapter.execute(&(url.clone()+"other"),None).await.is_err());
+        let mut adapter = HttpGetAdapter::new(HttpGetEffect {url:url.clone(),witness_required:true,..HttpGetEffect::default()}).unwrap();
+        assert!(adapter.execute(&url,None).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100),listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn redirect_response_is_not_followed() {
+        let (result,count)=execute_fixture(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",4,false).await;
+        assert!(result.is_err());
+        assert_eq!(count,0);
+    }
+
+    #[tokio::test]
     async fn bounded_body_accepts_exact_limit_across_chunks() {
         let (result, count) = execute_fixture(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n",
@@ -561,6 +449,8 @@ mod tests {
         .await;
         let response = result.unwrap();
         assert_eq!(response.body, b"abcd");
+        assert!(!response.witness_validation.valid);
+        assert!(!response.resource_access.label_derivation_ok);
         assert_eq!(response.content_length, None);
         assert_eq!(count, 1);
     }
