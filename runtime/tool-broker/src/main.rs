@@ -10,10 +10,11 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 use metrics::{counter, histogram};
 use uuid::Uuid;
-use chrono::{DateTime, Utc};
+use crate::utc_timestamp::UtcTimestamp;
 
 mod ratelimit;
 mod approvals;
+mod utc_timestamp;
 
 #[cfg(test)]
 mod ratelimit_test;
@@ -66,7 +67,7 @@ struct ToolResult {
     result: Option<serde_json::Value>,
     error: Option<String>,
     execution_id: String,
-    timestamp: DateTime<Utc>,
+    timestamp: UtcTimestamp,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,7 +75,7 @@ struct Violation {
     violation_type: String,
     reason: String,
     tool_call: ToolCall,
-    timestamp: DateTime<Utc>,
+    timestamp: UtcTimestamp,
 }
 
 /// Optional per-call context (JWT / explicit tenant override).
@@ -86,15 +87,18 @@ pub struct ExecutionContext {
 
 /// Plan-scoped metadata captured at submit time.
 #[derive(Debug, Clone)]
-struct PlanContext {
+struct ApprovedPlan {
     tenant_id: Option<String>,
+    steps: Vec<ApprovedStep>,
 }
+
+const MAX_PLAN_IDS: usize = 4096;
 
 struct ToolBroker {
     kernel_url: String,
     http_client: reqwest::Client,
-    approved_steps: Arc<RwLock<HashMap<String, Vec<ApprovedStep>>>>,
-    plan_contexts: Arc<RwLock<HashMap<String, PlanContext>>>,
+    // None is reserved or rejected; IDs never re-enter approval in this process.
+    plans: Arc<RwLock<HashMap<String, Option<ApprovedPlan>>>>,
     violation_log: Arc<RwLock<Vec<Violation>>>,
     rate_limiter: RateLimiter,
     approval_manager: ApprovalManager,
@@ -105,6 +109,7 @@ impl ToolBroker {
         let http_client = reqwest::Client::builder()
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .http2_prior_knowledge()
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
@@ -118,8 +123,7 @@ impl ToolBroker {
         Self {
             kernel_url,
             http_client,
-            approved_steps: Arc::new(RwLock::new(HashMap::new())),
-            plan_contexts: Arc::new(RwLock::new(HashMap::new())),
+            plans: Arc::new(RwLock::new(HashMap::new())),
             violation_log: Arc::new(RwLock::new(Vec::new())),
             rate_limiter,
             approval_manager,
@@ -138,53 +142,57 @@ impl ToolBroker {
         }
     }
 
-    /// Resolve tenant from plan-bound context → explicit context tenant_id → step receipts.
-    ///
-    /// Unverified JWT payloads are **not** trusted for tenant binding (spoofable).
-    /// Callers that authenticate JWTs must pass `ExecutionContext.tenant_id` from a
-    /// verified claim, or bind tenant at plan approval time.
-    pub async fn resolve_tenant_id(
-        &self,
-        plan_id: &str,
+    /// Resolve from one immutable plan snapshot. Context cannot override it;
+    /// unverified receipts and JWT payloads never establish tenant authority.
+    fn resolve_tenant_id(
+        bound_tenant: Option<&str>,
         step: &ApprovedStep,
         ctx: Option<&ExecutionContext>,
     ) -> Result<String, String> {
-        if let Some(contexts) = self.plan_contexts.read().await.get(plan_id) {
-            if let Some(ref tenant) = contexts.tenant_id {
-                if !tenant.is_empty() {
-                    return Ok(tenant.clone());
-                }
+        let context_tenant = ctx.and_then(|c| c.tenant_id.as_deref());
+        if let (Some(bound), Some(context)) = (bound_tenant, context_tenant) {
+            if bound != context {
+                return Err("execution context tenant differs from approved plan".to_string());
             }
         }
+        let tenant = match bound_tenant.or(context_tenant).filter(|v| !v.trim().is_empty()) {
+            Some(value) => value.to_string(),
+            None if !Self::tenant_enforced() => "default_tenant".to_string(),
+            None => return Err("missing tenant_id in plan/context (enforced)".to_string()),
+        };
+        if let Some(receipts) = &step.receipts {
+            if receipts.iter().any(|receipt| receipt.tenant != tenant) {
+                return Err("receipt tenant differs from approved plan".to_string());
+            }
+        }
+        Ok(tenant)
+    }
 
-        if let Some(ctx) = ctx {
-            if let Some(ref tenant) = ctx.tenant_id {
-                if !tenant.is_empty() {
-                    return Ok(tenant.clone());
-                }
-            }
-            if ctx.jwt.is_some() {
-                warn!(
-                    "ignoring unverified JWT for tenant binding; pass verified tenant_id on ExecutionContext"
-                );
-            }
-        }
+    async fn reserve_plan(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(!id.is_empty() && id.len() <= 128 &&
+            id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b)),
+            "Invalid plan ID");
+        let mut plans = self.plans.write().await;
+        anyhow::ensure!(!plans.contains_key(id), "Plan ID already consumed");
+        anyhow::ensure!(plans.len() < MAX_PLAN_IDS, "Plan ID capacity exhausted");
+        plans.insert(id.to_string(), None);
+        Ok(())
+    }
 
-        if let Some(ref receipts) = step.receipts {
-            for receipt in receipts {
-                let tenant = receipt.tenant.trim();
-                if !tenant.is_empty() {
-                    return Ok(tenant.to_string());
-                }
-            }
+    fn validate_approved_steps(plan_json: &str, steps: &[ApprovedStep]) -> Result<()> {
+        let plan: serde_json::Value = serde_json::from_str(plan_json)?;
+        let submitted = plan.get("steps").and_then(|v| v.as_array())
+            .context("Missing submitted steps")?;
+        anyhow::ensure!(!steps.is_empty() && steps.len() <= submitted.len(), "Invalid approval population");
+        let mut seen = std::collections::HashSet::new();
+        for step in steps {
+            anyhow::ensure!(seen.insert(step.step_index), "Duplicate approved step index");
+            let original = submitted.get(step.step_index).context("Unknown approved step index")?;
+            anyhow::ensure!(original.get("tool").and_then(|v| v.as_str()) == Some(step.tool.as_str())
+                && original.get("args") == Some(&serde_json::to_value(&step.args)?),
+                "Approved tool or arguments differ from submission");
         }
-
-        if Self::tenant_enforced() {
-            Err("missing tenant_id in plan/context (enforced)".to_string())
-        } else {
-            warn!("tenant_id missing; using default_tenant (PF_ENFORCE_TENANT=0)");
-            Ok("default_tenant".to_string())
-        }
+        Ok(())
     }
 
     /// Risk score from tool allow-list / policy metadata on the rate-limit config.
@@ -203,6 +211,9 @@ impl ToolBroker {
 
     async fn submit_plan(&self, plan_json: &str) -> Result<KernelDecision> {
         let start_time = Instant::now();
+        let plan_id = self.extract_plan_id(plan_json)?;
+        let tenant_id = Self::extract_tenant_from_plan(plan_json).context("Missing or conflicting plan tenant")?;
+        self.reserve_plan(&plan_id).await?;
 
         let response = self
             .http_client
@@ -216,22 +227,19 @@ impl ToolBroker {
         let latency = start_time.elapsed();
         histogram!("http_request_duration_seconds", latency.as_secs_f64());
 
+        if !response.status().is_success() {
+            return Err(anyhow::anyhow!("Kernel approval request returned non-success status"));
+        }
         let decision: KernelDecision = response
             .json()
             .await
             .context("Failed to parse kernel decision")?;
 
         if decision.valid {
-            let plan_id = self.extract_plan_id(plan_json)?;
-            let tenant_id = Self::extract_tenant_from_plan(plan_json);
-            {
-                let mut approved_steps = self.approved_steps.write().await;
-                approved_steps.insert(plan_id.clone(), decision.approved_steps.clone());
-            }
-            {
-                let mut contexts = self.plan_contexts.write().await;
-                contexts.insert(plan_id, PlanContext { tenant_id });
-            }
+            Self::validate_approved_steps(plan_json, &decision.approved_steps)?;
+            self.plans.write().await.insert(plan_id, Some(ApprovedPlan {
+                tenant_id: Some(tenant_id), steps: decision.approved_steps.clone(),
+            }));
             info!("Plan approved with {} steps", decision.approved_steps.len());
             counter!("plans_approved_total", 1);
         } else {
@@ -242,21 +250,16 @@ impl ToolBroker {
         Ok(decision)
     }
 
-    /// Install an approved plan locally (tests / offline paths).
-    pub async fn install_approved_plan(
+    /// Test-only fixture injection; not a production approval entry point.
+    #[cfg(test)]
+    async fn install_approved_plan(
         &self,
         plan_id: &str,
         tenant_id: Option<String>,
         steps: Vec<ApprovedStep>,
     ) {
-        self.approved_steps
-            .write()
-            .await
-            .insert(plan_id.to_string(), steps);
-        self.plan_contexts.write().await.insert(
-            plan_id.to_string(),
-            PlanContext { tenant_id },
-        );
+        self.reserve_plan(plan_id).await.expect("unique test plan ID");
+        self.plans.write().await.insert(plan_id.to_string(), Some(ApprovedPlan { tenant_id, steps }));
     }
 
     fn extract_plan_id(&self, plan_json: &str) -> Result<String> {
@@ -271,11 +274,16 @@ impl ToolBroker {
 
     fn extract_tenant_from_plan(plan_json: &str) -> Option<String> {
         let plan: serde_json::Value = serde_json::from_str(plan_json).ok()?;
-        plan.get("tenant")
-            .or_else(|| plan.get("tenant_id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        let tenant = plan.get("tenant");
+        let alias = plan.get("tenant_id");
+        if let (Some(a), Some(b)) = (tenant, alias) {
+            if a != b {
+                return None;
+            }
+        }
+        tenant.or(alias).and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 128 && s.trim() == *s)
+            .map(str::to_string)
     }
 
     async fn execute_tool(&self, tool_call: &ToolCall, plan_id: &str) -> Result<ToolResult> {
@@ -290,29 +298,31 @@ impl ToolBroker {
         ctx: Option<&ExecutionContext>,
     ) -> Result<ToolResult> {
         let start_time = Instant::now();
-        let timestamp = Utc::now();
+        let timestamp = UtcTimestamp::now();
 
-        let approved_steps = self.approved_steps.read().await;
-        let plan_steps = approved_steps.get(plan_id);
+        let plans = self.plans.read().await;
+        let approved_plan = plans.get(plan_id).and_then(Option::as_ref);
 
-        match plan_steps {
-            Some(steps) => {
-                let approved_step = steps.iter().find(|step| {
+        match approved_plan {
+            Some(plan) => {
+                let approved_step = plan.steps.iter().find(|step| {
                     step.tool == tool_call.tool
-                        && step.step_index == tool_call.step_index.unwrap_or(0)
+                        && Some(step.step_index) == tool_call.step_index
+                        && step.args == tool_call.args
                 });
 
                 match approved_step {
                     Some(step) => {
                         let step = step.clone();
-                        drop(approved_steps);
+                        let tenant = plan.tenant_id.clone();
+                        drop(plans);
                         let result = self
-                            .execute_approved_tool(tool_call, &step, plan_id, ctx)
+                            .execute_approved_tool(tool_call, &step, plan_id, tenant.as_deref(), ctx)
                             .await?;
 
                         let latency = start_time.elapsed();
                         histogram!("tool_execution_duration_seconds", latency.as_secs_f64());
-                        counter!("tool_executions_total", 1);
+                        counter!("tool_authorization_evaluations_total", 1);
 
                         Ok(result)
                     }
@@ -356,12 +366,13 @@ impl ToolBroker {
         tool_call: &ToolCall,
         step: &ApprovedStep,
         plan_id: &str,
+        bound_tenant: Option<&str>,
         ctx: Option<&ExecutionContext>,
     ) -> Result<ToolResult> {
         let execution_id = Uuid::new_v4().to_string();
-        let timestamp = Utc::now();
+        let timestamp = UtcTimestamp::now();
 
-        let tenant_id = match self.resolve_tenant_id(plan_id, step, ctx).await {
+        let tenant_id = match Self::resolve_tenant_id(bound_tenant, step, ctx) {
             Ok(id) => id,
             Err(reason) => {
                 counter!("pf_broker_denies_total", 1, "reason" => "missing_tenant");
@@ -416,7 +427,7 @@ impl ToolBroker {
                     parameters: step.args.clone(),
                     risk_score,
                     kernel_decision: None,
-                    timestamp: Utc::now().to_rfc3339(),
+                    timestamp: UtcTimestamp::now().to_rfc3339()?,
                 };
 
                 let approval_id = self
@@ -447,64 +458,26 @@ impl ToolBroker {
             }
         }
 
-        match step.tool.as_str() {
-            "retrieval" => {
-                if let Some(ref receipts) = step.receipts {
-                    for receipt in receipts {
-                        self.verify_receipt(receipt)?;
-                    }
-                }
-
-                Ok(ToolResult {
-                    success: true,
-                    result: Some(serde_json::json!({
-                        "type": "retrieval_result",
-                        "documents": ["doc1", "doc2"],
-                        "execution_id": execution_id,
-                        "tenant_id": tenant_id
-                    })),
-                    error: None,
-                    execution_id,
-                    timestamp,
-                })
+        // This broker currently has no qualified effect adapter. Passing
+        // admission, receipt and rate-limit checks is not tool execution.
+        if let Some(ref receipts) = step.receipts {
+            for receipt in receipts {
+                self.verify_receipt(receipt)?;
             }
-            "search" => Ok(ToolResult {
-                success: true,
-                result: Some(serde_json::json!({
-                    "type": "search_result",
-                    "results": ["result1", "result2"],
-                    "execution_id": execution_id,
-                    "tenant_id": tenant_id
-                })),
-                error: None,
-                execution_id,
-                timestamp,
-            }),
-            "email" => Ok(ToolResult {
-                success: true,
-                result: Some(serde_json::json!({
-                    "type": "email_sent",
-                    "recipient": step.args.get("to"),
-                    "execution_id": execution_id,
-                    "tenant_id": tenant_id
-                })),
-                error: None,
-                execution_id,
-                timestamp,
-            }),
-            _ => Ok(ToolResult {
-                success: true,
-                result: Some(serde_json::json!({
-                    "type": "tool_result",
-                    "tool": step.tool,
-                    "execution_id": execution_id,
-                    "tenant_id": tenant_id
-                })),
-                error: None,
-                execution_id,
-                timestamp,
-            }),
         }
+        Ok(ToolResult {
+            success: false,
+            result: Some(serde_json::json!({
+                "type": "authorization_only",
+                "effect_status": "not_executed",
+                "tool": step.tool,
+                "execution_id": execution_id,
+                "tenant_id": tenant_id
+            })),
+            error: Some("No qualified execution adapter configured".to_string()),
+            execution_id,
+            timestamp,
+        })
     }
 
     fn verify_receipt(&self, receipt: &AccessReceipt) -> Result<()> {
@@ -641,6 +614,13 @@ mod wave10_tests {
         LOCK.get_or_init(|| Mutex::new(())).lock().await
     }
 
+    fn authorization_only(result: &ToolResult) -> bool {
+        !result.success && result.result.as_ref().is_some_and(|value| {
+            value.get("type").and_then(|v| v.as_str()) == Some("authorization_only")
+                && value.get("effect_status").and_then(|v| v.as_str()) == Some("not_executed")
+        })
+    }
+
     fn make_step(tool: &str) -> ApprovedStep {
         ApprovedStep {
             step_index: 0,
@@ -693,8 +673,8 @@ mod wave10_tests {
             step_index: Some(0),
         };
 
-        assert!(broker.execute_tool(&call, "plan-a").await.unwrap().success);
-        assert!(broker.execute_tool(&call, "plan-a").await.unwrap().success);
+        assert!(authorization_only(&broker.execute_tool(&call, "plan-a").await.unwrap()));
+        assert!(authorization_only(&broker.execute_tool(&call, "plan-a").await.unwrap()));
         let denied_a = broker.execute_tool(&call, "plan-a").await.unwrap();
         assert!(!denied_a.success);
         assert!(
@@ -708,7 +688,7 @@ mod wave10_tests {
 
         let ok_b = broker.execute_tool(&call, "plan-b").await.unwrap();
         assert!(
-            ok_b.success,
+            authorization_only(&ok_b),
             "tenant-b must remain isolated from tenant-a usage"
         );
     }
@@ -754,11 +734,7 @@ mod wave10_tests {
             step_index: Some(0),
         };
 
-        assert!(broker
-            .execute_tool(&call, "plan-throttle")
-            .await
-            .unwrap()
-            .success);
+        assert!(authorization_only(&broker.execute_tool(&call, "plan-throttle").await.unwrap()));
 
         let start = Instant::now();
         let result = broker
@@ -766,7 +742,7 @@ mod wave10_tests {
             .await
             .unwrap();
         let elapsed = start.elapsed();
-        assert!(result.success);
+        assert!(authorization_only(&result));
         assert!(
             elapsed >= Duration::from_millis(25),
             "throttle branch should sleep; elapsed {:?}",
@@ -819,11 +795,7 @@ mod wave10_tests {
             step_index: Some(0),
         };
 
-        assert!(broker
-            .execute_tool(&call, "plan-budget")
-            .await
-            .unwrap()
-            .success);
+        assert!(authorization_only(&broker.execute_tool(&call, "plan-budget").await.unwrap()));
 
         let denied = broker.execute_tool(&call, "plan-budget").await.unwrap();
         assert!(!denied.success);
@@ -881,7 +853,7 @@ mod wave10_tests {
         let result = broker.execute_tool(&call, "plan-opt-out").await.unwrap();
         std::env::remove_var("PF_ENFORCE_TENANT");
 
-        assert!(result.success);
+        assert!(authorization_only(&result));
         assert_eq!(
             result
                 .result
@@ -955,7 +927,7 @@ mod wave10_tests {
             .await
             .unwrap();
 
-        assert!(result.success);
+        assert!(authorization_only(&result));
         assert_eq!(
             result
                 .result
@@ -978,6 +950,52 @@ mod wave10_tests {
         std::env::set_var("PF_ENFORCE_TENANT", "false");
         assert!(!ToolBroker::tenant_enforced());
         std::env::remove_var("PF_ENFORCE_TENANT");
+    }
+
+    #[tokio::test]
+    async fn exact_plan_argument_binding_and_no_fabricated_effect() {
+        let broker = ToolBroker::new("http://localhost:8080".to_string());
+        let mut step = make_step("email");
+        step.args.insert("to".to_string(), serde_json::json!("fixture@example.invalid"));
+        broker.install_approved_plan("bound-plan",Some("tenant-a".to_string()),vec![step.clone()]).await;
+        let mut call = ToolCall {tool:step.tool.clone(),args:step.args.clone(),step_index:Some(0)};
+        let observed = broker.execute_tool(&call,"bound-plan").await.unwrap();
+        assert!(authorization_only(&observed));
+        assert!(observed.result.as_ref().unwrap().get("recipient").is_none());
+        call.args.insert("to".to_string(),serde_json::json!("other@example.invalid"));
+        assert!(broker.execute_tool(&call,"bound-plan").await.is_err());
+        call.args = step.args;
+        call.step_index = None;
+        assert!(broker.execute_tool(&call,"bound-plan").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn immutable_plan_and_conflicting_tenant_controls() {
+        let broker = ToolBroker::new("http://localhost:8080".to_string());
+        let step = make_step("email");
+        let call = ToolCall {tool:step.tool.clone(),args:step.args.clone(),step_index:Some(0)};
+        broker.reserve_plan("pending").await.unwrap();
+        assert!(broker.execute_tool(&call,"pending").await.is_err());
+        assert!(broker.reserve_plan("pending").await.is_err());
+        broker.install_approved_plan("immutable",Some("tenant-a".to_string()),vec![step]).await;
+        assert!(broker.reserve_plan("immutable").await.is_err());
+        let ctx = ExecutionContext {tenant_id:Some("tenant-b".to_string()),jwt:None};
+        let denied=broker.execute_tool_with_context(&call,"immutable",Some(&ctx)).await.unwrap();
+        assert!(!denied.success && denied.result.is_none());
+        let (a,b)=tokio::join!(broker.reserve_plan("race"),broker.reserve_plan("race"));
+        assert_ne!(a.is_ok(),b.is_ok());
+        assert!(broker.reserve_plan("").await.is_err());
+    }
+
+    #[test]
+    fn approved_steps_must_match_submission() {
+        let raw=r#"{"plan_id":"x","tenant":"a","steps":[{"tool":"email","args":{}}]}"#;
+        let mut step=make_step("email");
+        assert!(ToolBroker::validate_approved_steps(raw,&[step.clone()]).is_ok());
+        assert!(ToolBroker::validate_approved_steps(raw,&[step.clone(),step.clone()]).is_err());
+        step.args.insert("changed".into(),serde_json::json!(true));
+        assert!(ToolBroker::validate_approved_steps(raw,&[step]).is_err());
+        assert!(ToolBroker::extract_tenant_from_plan(r#"{"tenant":"a","tenant_id":"b"}"#).is_none());
     }
 
     #[test]
