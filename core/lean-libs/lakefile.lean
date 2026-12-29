@@ -12,9 +12,7 @@ lean_lib ActionDSL {
 
 /-- Runtime micro-interpreter + ActionDSL↔DFA coupling (F33 / P4). -/
 lean_lib Runtime {
-  -- ExtendedAdapter imports mathlib via ActionDSL.Extended; keep MicroInterp
-  -- first so lean-offline-smoke can still compile it without a vendor tree.
-  roots := #[`Runtime.MicroInterp, `Runtime.ExtendedAdapter]
+  roots := #[`Runtime.MicroInterp, `Runtime.Refinement, `Runtime.ResponseBound, `Runtime.ExtendedAdapter]
 }
 
 lean_lib Budget {

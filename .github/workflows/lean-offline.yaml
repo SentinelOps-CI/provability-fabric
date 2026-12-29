@@ -1,8 +1,8 @@
 name: Lean Offline Build
 
 # Two tracks:
-# 1) lean-offline-smoke (gated on push/PR/schedule): builds Runtime.MicroInterp
-#    (no mathlib imports) and checks F33 / ENFORCED sorry policy (includes MicroInterp).
+# 1) lean-offline-smoke compiles policy, DSL, runtime and first-level bundles
+#    without Mathlib and checks theorem dependencies.
 # 2) lean-offline-full (schedule + dispatch full=true): vendored-mathlib offline
 #    path (ActionDSL.Extended + Runtime.ExtendedAdapter). Cache keys/paths
 #    intentionally share lean-style's mathlib cache so weekly schedule hits a warm
@@ -16,6 +16,8 @@ on:
       - "**/lakefile.lean"
       - "lean-toolchain"
       - "scripts/vendor-mathlib.sh"
+      - "scripts/verify-lean.sh"
+      - "**/lean-toolchain"
       - ".github/workflows/lean-offline.yaml"
   pull_request:
     branches: [main, develop]
@@ -24,6 +26,8 @@ on:
       - "**/lakefile.lean"
       - "lean-toolchain"
       - "scripts/vendor-mathlib.sh"
+      - "scripts/verify-lean.sh"
+      - "**/lean-toolchain"
       - ".github/workflows/lean-offline.yaml"
   schedule:
     - cron: "30 5 * * 1"
@@ -46,7 +50,7 @@ jobs:
   lean-offline-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    name: "Lean Offline Smoke (Runtime + sorry scan)"
+    name: "Lean Offline Smoke (policy, runtime and axioms)"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -77,6 +81,9 @@ jobs:
           fi
           "$HOME/.elan/bin/elan" override set "$TOOLCHAIN"
           lean --version
+
+      - name: Rebuild policy, DSL, runtime and agent proofs and check axioms
+        run: bash scripts/verify-lean.sh
 
       - name: Compile Runtime.MicroInterp
         working-directory: core/lean-libs
@@ -238,7 +245,7 @@ jobs:
           set -euo pipefail
           echo "offline build start $(date -u +%H:%M:%S)"
           (cd core/lean-libs && lake build)
-          # Explicit Extended path (mathlib-backed; T13) — already in package roots.
+          # Check the adapter through the Lake package as well.
           (cd core/lean-libs && lake build ActionDSL.Extended Runtime.ExtendedAdapter)
           (cd spec-templates/v1/proofs && lake build)
           (cd bundles/my-agent/proofs && lake build)

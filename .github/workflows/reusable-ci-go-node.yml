@@ -74,8 +74,20 @@ jobs:
               echo "Coverage gate skipped on PR (enforced on main push / weekly)."
             fi
           else
-            go build -v ./...
+            # The CLI exercises the real binary from tests under cmd/.
+            go build -mod=readonly -v ./...
+            go test -mod=readonly -count=1 -v ./...
           fi
+
+      - name: Verify Go SDK dependencies and behavior
+        working-directory: core/sdk/go
+        run: |
+          set -euo pipefail
+          go mod download
+          go mod verify
+          go test -mod=readonly -count=1 -race ./...
+          go vet -mod=readonly ./...
+          git diff --exit-code -- go.mod go.sum
 
       - name: Test Go admission controller
         run: |
@@ -205,9 +217,10 @@ jobs:
         with:
           node-version: "20"
           working-directory: console
-          # Prefer lockfile when in sync; fall back if ESLint 9 / CRA drift blocks npm ci
-          install-command: >-
-            npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+
+      - name: Test console
+        working-directory: console
+        run: CI=true npm test -- --watchAll=false --runInBand
 
       - name: Verify console production build
         working-directory: console

@@ -384,6 +384,10 @@ validate-certs:
 	fi
 	@$(ECHOOK) "✅ Certificate validation completed"
 
+.PHONY: lean-offline
+lean-offline:
+	bash scripts/verify-lean.sh
+
 lean-check-duplicates:
 	@$(ECHOOK) "🔍 Checking for duplicate Lean definitions..."
 	python tools/lean_ast_hash.py .
@@ -394,7 +398,7 @@ lean-forbid-shadowing:
 
 vendor-mathlib:
 	@$(ECHOOK) "📦 Vendoring mathlib for Lean..."
-	$(if $(filter Windows_NT,$(OS)),scripts\vendor-mathlib.bat,sh scripts/vendor-mathlib.sh)
+	$(if $(filter Windows_NT,$(OS)),scripts\vendor-mathlib.bat,bash scripts/vendor-mathlib.sh)
 	@$(ECHOOK) "✅ vendor/mathlib ready"
 
 lint:

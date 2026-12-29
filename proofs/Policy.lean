@@ -14,11 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 
-import Mathlib.Data.List.Basic
-import Mathlib.Data.String.Basic
-import Mathlib.Data.Nat.Basic
-import Mathlib.Logic.Basic
-
 namespace Fabric
 
 /-- Principal represents a user, service, or agent -/
@@ -153,14 +148,14 @@ def Permit (u : Principal) (a : Action) (γ : Ctx) : Prop :=
     | Tool.FileRead => u.roles.contains "file_user" ∨ u.roles.contains "admin"
     | Tool.FileWrite => u.roles.contains "file_writer" ∨ u.roles.contains "admin"
     | Tool.Custom _ => u.roles.contains "admin"
-  | Action.Read doc path =>
+  | Action.Read _ _ =>
     -- Parentheses match `permitD` (left-assoc `||` with grouped owner clause).
     (u.roles.contains "reader" ∨ u.roles.contains "admin") ∨
       (u.roles.contains "owner" ∧ u.org == "owner_org")
-  | Action.Write doc path =>
+  | Action.Write _ _ =>
     (u.roles.contains "writer" ∨ u.roles.contains "admin") ∨
       (u.roles.contains "owner" ∧ u.org == "owner_org")
-  | Action.Grant target action =>
+  | Action.Grant _ _ =>
     -- Grant permission (only admins can grant)
     u.roles.contains "admin"
 
@@ -176,13 +171,13 @@ def permitD (u : Principal) (a : Action) (γ : Ctx) : Bool :=
     | Tool.FileRead => u.roles.contains "file_user" || u.roles.contains "admin"
     | Tool.FileWrite => u.roles.contains "file_writer" || u.roles.contains "admin"
     | Tool.Custom _ => u.roles.contains "admin"
-  | Action.Read doc path =>
+  | Action.Read _ _ =>
     (u.roles.contains "reader" || u.roles.contains "admin") ||
       (u.roles.contains "owner" && u.org == "owner_org")
-  | Action.Write doc path =>
+  | Action.Write _ _ =>
     (u.roles.contains "writer" || u.roles.contains "admin") ||
       (u.roles.contains "owner" && u.org == "owner_org")
-  | Action.Grant target action =>
+  | Action.Grant _ _ =>
     u.roles.contains "admin"
 
 /-- Non-interference monitor state -/
@@ -266,6 +261,42 @@ theorem completeness : ∀ (u : Principal) (a : Action) (γ : Ctx),
   | Grant target action =>
     simpa [Permit, permitD] using h
 
+/-- A negative decision characterizes precisely the complement of the role policy. -/
+theorem permitD_denied_iff (u : Principal) (a : Action) (γ : Ctx) :
+    permitD u a γ = false ↔ ¬Permit u a γ :=
+  Bool.eq_false_iff.trans (not_congr ⟨soundness u a γ, completeness u a γ⟩)
+
+/-- The role check needs no assumptions about a document store. -/
+theorem read_denied_without_grant (u : Principal) (doc : DocId) (path : List String) (γ : Ctx)
+    (hadmin : ¬u.roles.contains "admin") (hreader : ¬u.roles.contains "reader")
+    (howner : ¬(u.roles.contains "owner" ∧ u.org == "owner_org")) :
+    permitD u (.Read doc path) γ = false := by
+  apply (permitD_denied_iff ..).mpr
+  change ¬((_ ∨ _) ∨ _)
+  rintro ((hr | ha) | ho)
+  · exact hreader hr
+  · exact hadmin ha
+  · exact howner ho
+
+/-- Field-level authorization always has both pieces of evidence, for reads and
+writes alike. Unlike the role-only decider, these predicates use the given world. -/
+theorem field_access_evidence {α : Type} (u : Principal) (doc : DocId) (path : List String)
+    (γ : Ctx) (world : World α) (w : α)
+    (h : CanReadField u doc path γ world w ∨ CanWriteField u doc path γ world w) :
+    (∃ meta, world.getMeta w doc = some meta) ∧
+    ∃ label, world.getFieldLabel w doc path = some label ∧
+      flowsOrDeclassified .Internal label γ.attributes = true := by
+  cases hm : world.getMeta w doc with
+  | none => simp [CanReadField, CanWriteField, hm] at h
+  | some meta =>
+    refine ⟨⟨meta, rfl⟩, ?_⟩
+    cases hf : world.getFieldLabel w doc path with
+    | none => simp [CanReadField, CanWriteField, hm, hf] at h
+    | some label =>
+      refine ⟨label, rfl, ?_⟩
+      simp only [CanReadField, CanWriteField, hm, hf] at h
+      exact h.elim And.right And.right
+
 /-- Property: without role-based read grants, label flow would gate read access.
     `permitD` for `Read` currently checks roles only; this lemma isolates the IFC
     precondition needed once label flow is wired into the decider. -/
@@ -281,21 +312,7 @@ theorem read_requires_label_flow : ∀ (u : Principal) (doc : DocId) (path : Lis
      | none => False) →
   permitD u (Action.Read doc path) γ = false := by
   intro u doc path γ ⟨hadmin, hreader, howner, _⟩
-  have hdeny :
-      ((u.roles.contains "reader" || u.roles.contains "admin") ||
-          (u.roles.contains "owner" && u.org == "owner_org")) = false :=
-    Bool.eq_false_iff.mpr (by
-      intro hperm
-      rw [Bool.or_eq_true] at hperm
-      rcases hperm with hleft | hr
-      · rw [Bool.or_eq_true] at hleft
-        rcases hleft with h | h
-        · exact hreader h
-        · exact hadmin h
-      · rw [Bool.and_eq_true] at hr
-        exact howner hr)
-  simp only [permitD]
-  exact hdeny
+  exact read_denied_without_grant u doc path γ hadmin hreader howner
 
 /-- Monitor acceptance alone yields the first conjunct of global NI.
     Label-coherence across prefixes requires an explicit policy invariant (not yet
@@ -337,16 +354,15 @@ def testDocId : DocId :=
 
 /-- Example: test-user can send emails -/
 example : permitD testPrincipal (Action.Call Tool.SendEmail) testCtx = true := by
-  simp [permitD, testPrincipal, testCtx]
+  decide
 
 /-- Example: test-user cannot make network calls -/
 example : permitD testPrincipal (Action.Call Tool.NetworkCall) testCtx = false := by
-  simp [permitD, testPrincipal, testCtx]
   decide
 
 /-- Example: test-user can read documents -/
 example : permitD testPrincipal (Action.Read testDocId []) testCtx = true := by
-  simp [permitD, testPrincipal, testCtx]
+  decide
 
 /-- Test NI monitor acceptance -/
 def testMonitor : NIMonitor :=

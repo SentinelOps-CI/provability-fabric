@@ -4,7 +4,7 @@ Get from clone to validated bundle in a few commands.
 
 ## Prerequisites
 
-- Go 1.23+
+- Go 1.25+
 - Python 3.10+ with `jsonschema` and `pytest` for tests
 - Repository root as working directory
 - External standards: `git clone --recurse-submodules …` or `make dev-standards` after clone

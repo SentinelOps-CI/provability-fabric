@@ -32,6 +32,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  typescript-validator:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-node-workspace
+        with:
+          node-version: "20"
+          working-directory: tools/cert-validate/ts
+      - run: npm test
+        working-directory: tools/cert-validate/ts
+
   validate-certs:
     name: Validate CERT-V1 JSON Files
     runs-on: ubuntu-latest

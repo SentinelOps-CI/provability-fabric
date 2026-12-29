@@ -56,18 +56,18 @@ export default function PoliciesPage() {
 
   const buildMutation = useMutation(buildPolicy, {
     onSuccess: (data, variables) => {
-      const updatedPolicies = policies.map(p => 
-        p.policy_id === variables.policy_hash 
-          ? { 
-              ...p, 
+      // The build request identifies the compiled policy and its proof, not the UI id.
+      setPolicies(current => current.map(p =>
+        p.policy_hash === variables.policy_hash && p.proof_hash === variables.proof_hash
+          ? {
+              ...p,
               dfa_hash: data.dfa_hash,
               automata_hash: data.automata_hash,
               labeler_hash: data.labeler_hash,
-              status: 'built' as const 
+              status: 'built' as const
             }
           : p
-      );
-      setPolicies(updatedPolicies);
+      ));
       toast.success('Policy built successfully');
     },
     onError: (error: any) => {
