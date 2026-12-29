@@ -22,13 +22,18 @@ Mathlib checkout and cached Lake builds.
 | [Budget](../core/lean-libs/Budget.lean) | For natural-number spending, a trace is accepted exactly when the total respects the configured limit. Concatenated traces share the same limit. The sample specification in this directory has a separate per-action cap. |
 | [Interpreter](../core/lean-libs/Runtime/Refinement.lean) | `interp_run_verdict` equates the final decision with replay from the actual initial state. For compiled forbid clauses, `micro_refine_complete` relates the final bit from a fresh start to mediation, and `rejected_continuation` proves rejection persists. Product acceptance is equivalent to acceptance by both monitors. |
 | [Response bound](../core/lean-libs/Runtime/ResponseBound.lean) | A successful sequence of guarded appends stays within the logical byte budget under the assumptions stated in that module. |
+| [Capabilities](../core/lean-libs/Capability.lean) | A forbidden tool is unavailable for any payload in the basic two-action model. |
+| [Sandbox](../core/lean-libs/Sandbox.lean) | The syscall and WASI capability checks agree. Every finite trace of a valid adapter witness contains only permitted capabilities and no network calls. |
+| [Import filter](../core/lean-libs/Runtime/WasiImports.lean) | The compiled table rejects exactly the specified namespace and operation pairs for each combination of flags. Rust tests compare complete sets against the checked Lean export. |
+| [Policy trace](../spec-templates/v1/proofs/PolicyTrace.lean) | The fold accepts exactly when every recorded event has its allow flag set. This assumes the recorded flags as inputs. |
 
 The script also checks ActionDSL.Safety, ActionDSL.Extended, Runtime.MicroInterp,
 Runtime.ExtendedAdapter, the v1 template and each first-level agent bundle.
 [CheckAxioms](../tests/lean/CheckAxioms.lean) inspects the transitive dependencies
-of theorem declarations in each listed module using Lean's `#print axioms`
+of safe, total declarations in each listed module using Lean's `#print axioms`
 traversal. Only `propext`, `Classical.choice` and `Quot.sound` are permitted.
 The check fails on missing modules, empty theorem sets and unexpected axioms.
+Two negative controls exercise missing claims and indirect axiom dependencies.
 The role policy and the DSL define different action types and are checked in
 separate environments. Bundles also have independent modules named `Spec`.
 

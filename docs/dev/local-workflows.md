@@ -32,6 +32,12 @@ Warm paths omit `--build`. Health readiness uses `docker compose up --wait` (no 
 
 Run `make check-wiring` (or `python scripts/check_wiring.py`) after changing compose env or code defaults.
 
+The local evidence service connects to PostgreSQL over the Unix socket
+in the shared `evidence_pg_socket` volume. Only PostgreSQL and the evidence
+service mount it. This setup uses the local database image's socket
+authentication. Production deployments supply their own database URL and
+trust configuration. A configured database must be available for startup.
+
 ## Retrieval receipt signing in the full Compose profile
 
 Full-profile retrieval receipts use a private Ed25519 signing key supplied

@@ -27,6 +27,7 @@ services:
       POSTGRES_PASSWORD: sentinelops_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - evidence_pg_socket:/var/run/postgresql
       - ./scripts/db/init.sql:/docker-entrypoint-initdb.d/init.sql
       - ./scripts/db/init-ledger-db.sh:/docker-entrypoint-initdb.d/init-ledger-db.sh
     ports:
@@ -142,10 +143,13 @@ services:
       - "8004:8004"
     environment:
       - PORT=8004
-      - DATABASE_URL=postgres://sentinelops:sentinelops_password@postgres:5432/sentinelops
+      # The local Postgres image has no TLS listener. Use its private Unix
+      # socket for this service, keeping lib/pq's network TLS defaults intact.
+      - DATABASE_URL=postgres:///sentinelops?host=/var/run/postgresql&user=sentinelops
       - EVIDENCE_STORAGE_PATH=/tmp/evidence
     volumes:
       - evidence_data:/tmp/evidence
+      - evidence_pg_socket:/var/run/postgresql:ro
       - ./external/CERT-V1:/root/external/CERT-V1:ro
     depends_on:
       postgres:
@@ -366,6 +370,7 @@ secrets:
 
 volumes:
   postgres_data:
+  evidence_pg_socket:
   redis_data:
   proof_cache:
   build_cache:

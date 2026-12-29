@@ -14,9 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 
-import Mathlib.Data.List.Basic
-import Mathlib.Data.Set.Basic
-import Mathlib.Logic.Basic
 import ActionDSL
 
 namespace Fabric
@@ -34,7 +31,7 @@ inductive Tool where
 def CanUse : Tool → Action → Prop
   | Tool.SendEmail, Action.SendEmail _ => True
   | Tool.LogSpend, Action.LogSpend _ => True
-  | Tool.LogAction, Action.SendEmail _ => True  -- LogAction can be used for any action
+  | Tool.LogAction, Action.SendEmail _ => True  -- Logging email actions is permitted
   | Tool.NetworkCall, _ => False  -- Network calls are forbidden
   | Tool.FileRead, _ => False     -- File operations are forbidden
   | Tool.FileWrite, _ => False    -- File operations are forbidden
@@ -47,10 +44,15 @@ def forbidden_tool : Tool → Prop
   | Tool.FileWrite => True
   | _ => False
 
+/-- Prohibited tools are unavailable for every action and payload. -/
+theorem forbidden_cannot_use (t : Tool) (a : Action) (h : forbidden_tool t) :
+    ¬ CanUse t a := by
+  cases t <;> cases a <;> simp [forbidden_tool, CanUse] at *
+
 /-- Check if an action uses a forbidden tool -/
 def forbidden_tool_action : Action → Prop
-  | Action.SendEmail _ => ¬ CanUse Tool.SendEmail (Action.SendEmail 0)
-  | Action.LogSpend _ => ¬ CanUse Tool.LogSpend (Action.LogSpend 0)
+  | Action.SendEmail score => ¬ CanUse Tool.SendEmail (Action.SendEmail score)
+  | Action.LogSpend usd => ¬ CanUse Tool.LogSpend (Action.LogSpend usd)
 
 /-- Check if a trace is allowed (no forbidden tools used) -/
 def allowed_trace : List Action → Prop
@@ -61,28 +63,14 @@ def allowed_trace : List Action → Prop
     Mem.tail case uses `rest` suffix to avoid Lean 4.7 binder tokenization. -/
 theorem thm_allowed_implies_no_forbidden :
   ∀ (tr : List Action), allowed_trace tr → (¬ ∃ (a : Action), a ∈ tr ∧ forbidden_tool_action a) := by
-  intro tr h_allowed
+  intro tr h
   induction tr with
-  | nil =>
-    simp [allowed_trace] at h_allowed
-    intro h_exists
-    cases h_exists with
-    | intro a h_and =>
-      have ⟨h_mem, h_forbidden⟩ := h_and
-      simp at h_mem  -- Empty list has no elements
+  | nil => simp
   | cons head rest ih =>
-    simp [allowed_trace] at h_allowed
-    have ⟨h_not_forbidden, h_rest_allowed⟩ := h_allowed
-    have ih_result := ih h_rest_allowed
-    intro h_exists
-    cases h_exists with
-    | intro a h_and =>
-      have ⟨h_mem, h_forbidden⟩ := h_and
-      cases h_mem with
-      | head =>
-        exact absurd h_forbidden h_not_forbidden
-      | tail _ h_mem =>
-        exact ih_result ⟨a, ⟨h_mem, h_forbidden⟩⟩
+    intro ⟨a, ha, hf⟩
+    cases ha with
+    | head => exact h.1 hf
+    | tail _ hm => exact ih h.2 ⟨a, hm, hf⟩
 
 /-- Check if a specific tool is allowed for a specific agent -/
 def agent_can_use_tool (agent_id : String) (tool : Tool) : Prop :=
@@ -98,19 +86,10 @@ theorem thm_REQ_TOOL_01 :
   ∀ (tr : List Action), allowed_trace tr := by
   intro tr
   induction tr with
-  | nil =>
-    simp [allowed_trace]
+  | nil => exact True.intro
   | cons head tail ih =>
-    simp [allowed_trace]
-    constructor
-    · -- Prove ¬ forbidden_tool_action head
-      cases head with
-      | SendEmail score =>
-        simp [forbidden_tool_action, CanUse]
-      | LogSpend usd =>
-        simp [forbidden_tool_action, CanUse]
-    · -- Prove allowed_trace tail
-      exact ih
+    refine ⟨?_, ih⟩
+    cases head <;> simp [forbidden_tool_action, CanUse]
 
 /-- Get the tool used by an action -/
 def action_tool : Action → Tool
@@ -129,18 +108,9 @@ theorem thm_test_agent_2_allowed :
   ∀ (tr : List Action), agent_allowed_trace "test-agent-2" tr := by
   intro tr
   induction tr with
-  | nil =>
-    simp [agent_allowed_trace]
+  | nil => exact True.intro
   | cons head tail ih =>
-    simp [agent_allowed_trace]
-    constructor
-    · -- Prove agent_can_use_tool "test-agent-2" (action_tool head)
-      cases head with
-      | SendEmail score =>
-        simp [action_tool, agent_can_use_tool]
-      | LogSpend usd =>
-        simp [action_tool, agent_can_use_tool]
-    · -- Prove agent_allowed_trace "test-agent-2" tail
-      exact ih
+    refine ⟨?_, ih⟩
+    cases head <;> simp [action_tool, agent_can_use_tool]
 
 end Fabric

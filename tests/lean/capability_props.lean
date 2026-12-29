@@ -15,12 +15,11 @@ limitations under the License.
 -/
 
 import Fabric
-import Fabric.Capability
+import Capability
 
 namespace CapabilityProps
 
 open Fabric
-open Fabric.Capability
 
 /-- Test that allowed traces contain no forbidden tools -/
 theorem test_allowed_trace_no_forbidden :
@@ -83,22 +82,6 @@ theorem test_agent_capability_model :
   agent_can_use_tool "test-agent-2" Tool.SendEmail ∧
   agent_can_use_tool "test-agent-2" Tool.LogSpend ∧
   ¬ agent_can_use_tool "test-agent-2" Tool.NetworkCall := by
-  constructor
-  · simp [agent_can_use_tool]
-    left
-    rfl
-  · constructor
-    · simp [agent_can_use_tool]
-      right
-      left
-      rfl
-    · simp [agent_can_use_tool]
-      intro h
-      cases h with
-      | inl h1 => contradiction
-      | inr h2 =>
-        cases h2 with
-        | inl h3 => contradiction
-        | inr h4 => contradiction
+  simp [agent_can_use_tool]
 
 end CapabilityProps

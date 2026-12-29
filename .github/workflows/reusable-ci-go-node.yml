@@ -99,6 +99,12 @@ jobs:
             go build -v ./...
           fi
 
+      # The gateway needs a newer toolchain than the CLI and SDK.
+      - name: Set up Go for all platform services
+        uses: ./.github/actions/setup-go-cli
+        with:
+          go-version-file: services/api-gateway/go.mod
+
       - name: Verify Go platform services build and test
         run: |
           set -euo pipefail

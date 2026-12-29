@@ -17,6 +17,7 @@ on:
       - "lean-toolchain"
       - "scripts/vendor-mathlib.sh"
       - "scripts/verify-lean.sh"
+      - "runtime/wasm-sandbox/**"
       - "**/lean-toolchain"
       - ".github/workflows/lean-offline.yaml"
   pull_request:
@@ -27,6 +28,7 @@ on:
       - "lean-toolchain"
       - "scripts/vendor-mathlib.sh"
       - "scripts/verify-lean.sh"
+      - "runtime/wasm-sandbox/**"
       - "**/lean-toolchain"
       - ".github/workflows/lean-offline.yaml"
   schedule:

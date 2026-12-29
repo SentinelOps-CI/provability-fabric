@@ -11,6 +11,7 @@ on:
     branches: [main]
     paths:
       - 'Makefile'
+      - 'docker-compose.yml'
       - 'demos/verifiable-mcp-fraud/**'
       - 'runtime/tool-broker/Dockerfile'
       - 'tests/integration/verify_full_profile_demo.py'
@@ -19,6 +20,7 @@ on:
     branches: [main]
     paths:
       - 'Makefile'
+      - 'docker-compose.yml'
       - 'demos/verifiable-mcp-fraud/**'
       - 'runtime/tool-broker/Dockerfile'
       - 'tests/integration/verify_full_profile_demo.py'

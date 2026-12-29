@@ -8,6 +8,8 @@ on:
       - 'core/evidence/**'
       - 'core/cli/pf/evidence_commands.go'
       - 'core/cli/pf/main.go'
+      - 'core/cli/pf/go.mod'
+      - 'core/cli/pf/go.sum'
       - 'runtime/sidecar-watcher/src/evidence_v01.rs'
       - 'runtime/sidecar-watcher/src/cert_v1.rs'
       - 'runtime/sidecar-watcher/src/permit_enforcement.rs'
@@ -35,6 +37,8 @@ on:
       - 'core/evidence/**'
       - 'core/cli/pf/evidence_commands.go'
       - 'core/cli/pf/main.go'
+      - 'core/cli/pf/go.mod'
+      - 'core/cli/pf/go.sum'
       - 'runtime/sidecar-watcher/src/evidence_v01.rs'
       - 'runtime/sidecar-watcher/src/cert_v1.rs'
       - 'runtime/sidecar-watcher/src/permit_enforcement.rs'
@@ -95,7 +99,8 @@ jobs:
       - name: Set up Go CLI
         uses: ./.github/actions/setup-go-cli
         with:
-          go-version-file: core/evidence/go.mod
+          # The pytest fixture builds the actual CLI before validation.
+          go-version-file: core/cli/pf/go.mod
           build-cli: "false"
 
       - name: Set up Python tests

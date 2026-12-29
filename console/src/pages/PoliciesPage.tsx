@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useMutation } from 'react-query';
 import { toast } from 'react-hot-toast';
 import {
@@ -23,6 +23,20 @@ interface Policy {
   epoch?: number;
 }
 
+type Step = 'compile' | 'prove' | 'build' | 'deploy';
+
+// Keep only the inputs to this step. Even an identical new proof needs a fresh build.
+// The last acknowledged deployment epoch is a counter, independent of the artifacts.
+export function preparePolicy(policy: Policy, step: Step): Policy {
+  const { policy_id, version, english, epoch, actionDsl, policy_hash, proof_hash } = policy;
+  const draft: Policy = { policy_id, version, english, epoch, status: 'draft' };
+  if (step === 'compile') return draft;
+  const compiled: Policy = { ...draft, actionDsl, policy_hash, status: 'compiled' };
+  if (step === 'prove') return compiled;
+  if (step === 'build') return { ...compiled, proof_hash, status: 'proven' };
+  return policy;
+}
+
 export default function PoliciesPage() {
   const [selectedPolicy, setSelectedPolicy] = useState<Policy | null>(null);
   const [englishPolicy, setEnglishPolicy] = useState('');
@@ -38,117 +52,88 @@ export default function PoliciesPage() {
     },
   ]);
 
-  const compileMutation = useMutation(compilePolicy, {
-    onSuccess: (data, variables) => {
-      const updatedPolicies = policies.map(p => 
-        p.policy_id === variables.policy_id 
-          ? { ...p, actionDsl: data.actionDsl, policy_hash: data.policy_hash, status: 'compiled' as const }
-          : p
-      );
-      setPolicies(updatedPolicies);
-      setShowActionDSL(true);
-      toast.success('Policy compiled successfully');
-    },
-    onError: (error: any) => {
-      toast.error(`Compilation failed: ${error.message}`);
-    },
-  });
+  const compileMutation = useMutation(compilePolicy);
+  const proofMutation = useMutation(runProofs);
+  const buildMutation = useMutation(buildPolicy);
+  const deployMutation = useMutation(deployPolicy);
+  const active = useRef(new Map<string, symbol>());
 
-  const buildMutation = useMutation(buildPolicy, {
-    onSuccess: (data, variables) => {
-      // The build request identifies the compiled policy and its proof, not the UI id.
-      setPolicies(current => current.map(p =>
-        p.policy_hash === variables.policy_hash && p.proof_hash === variables.proof_hash
-          ? {
-              ...p,
-              dfa_hash: data.dfa_hash,
-              automata_hash: data.automata_hash,
-              labeler_hash: data.labeler_hash,
-              status: 'built' as const
-            }
-          : p
-      ));
-      toast.success('Policy built successfully');
-    },
-    onError: (error: any) => {
-      toast.error(`Build failed: ${error.message}`);
-    },
-  });
+  // A hash can be shared by multiple rows or repeated on a rerun. Associate each
+  // response with one request on one row, and discard superseded responses.
+  const runStep = async (
+    policy: Policy,
+    step: Step,
+    submit: () => Promise<Partial<Policy>>,
+    success: string,
+    failure: string,
+  ) => {
+    const id = policy.policy_id;
+    const token = Symbol(step);
+    active.current.set(id, token);
+    const replace = (next: Policy) =>
+      setPolicies(current => current.map(row => row.policy_id === id ? next : row));
+    const pending = preparePolicy(policy, step);
+    replace(pending);
+    try {
+      const result = await submit();
+      if (active.current.get(id) !== token) return;
+      replace({ ...pending, ...result });
+      if (step === 'compile') setShowActionDSL(true);
+      toast.success(success);
+    } catch (error) {
+      if (active.current.get(id) !== token) return;
+      toast.error(`${failure}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      if (active.current.get(id) === token) active.current.delete(id);
+    }
+  };
 
-  const proofMutation = useMutation(runProofs, {
-    onSuccess: (data, variables) => {
-      const updatedPolicies = policies.map(p => 
-        p.policy_hash === variables.policy_hash 
-          ? { ...p, proof_hash: data.proof_hash, status: 'proven' as const }
-          : p
-      );
-      setPolicies(updatedPolicies);
-      toast.success('Proofs completed successfully');
-    },
-    onError: (error: any) => {
-      toast.error(`Proof failed: ${error.message}`);
-    },
-  });
+  const handleCompile = (policy: Policy) =>
+    runStep(policy, 'compile', async () => {
+      const { english, policy_id, version } = policy;
+      const data = await compileMutation.mutateAsync({ english, policy_id, version });
+      return { actionDsl: data.actionDsl, policy_hash: data.policy_hash, status: 'compiled' };
+    }, 'Policy compiled successfully', 'Compilation failed');
 
-  const deployMutation = useMutation(deployPolicy, {
-    onSuccess: (data, variables) => {
-      const updatedPolicies = policies.map(p => 
-        p.policy_hash === variables.policy_hash 
-          ? { ...p, epoch: data.epoch, status: 'deployed' as const }
-          : p
-      );
-      setPolicies(updatedPolicies);
-      toast.success('Policy deployed successfully');
-    },
-    onError: (error: any) => {
-      toast.error(`Deployment failed: ${error.message}`);
-    },
-  });
-
-  const handleCompile = (policy: Policy) => {
-    compileMutation.mutate({
-      english: policy.english,
-      policy_id: policy.policy_id,
-      version: policy.version,
-    });
+  const handleRunProofs = (policy: Policy) => {
+    const { policy_hash, actionDsl } = policy;
+    if (!policy_hash) {
+      toast.error('Policy must be compiled first');
+      return;
+    }
+    return runStep(policy, 'prove', async () => {
+      const data = await proofMutation.mutateAsync({ policy_hash, action_dsl: actionDsl });
+      return { proof_hash: data.proof_hash, status: 'proven' };
+    }, 'Proofs completed successfully', 'Proof failed');
   };
 
   const handleBuild = (policy: Policy) => {
-    if (!policy.policy_hash) {
-      toast.error('Policy must be compiled first');
+    const { policy_hash, proof_hash, actionDsl } = policy;
+    if (!policy_hash || !proof_hash) {
+      toast.error('Policy must be compiled and proven first');
       return;
     }
-    
-    buildMutation.mutate({
-      policy_hash: policy.policy_hash,
-      action_dsl: policy.actionDsl,
-      proof_hash: policy.proof_hash || '',
-    });
-  };
-
-  const handleRunProofs = (policy: Policy) => {
-    if (!policy.policy_hash) {
-      toast.error('Policy must be compiled first');
-      return;
-    }
-    
-    proofMutation.mutate({
-      policy_hash: policy.policy_hash,
-      action_dsl: policy.actionDsl,
-    });
+    return runStep(policy, 'build', async () => {
+      const data = await buildMutation.mutateAsync({ policy_hash, action_dsl: actionDsl, proof_hash });
+      return {
+        dfa_hash: data.dfa_hash,
+        automata_hash: data.automata_hash,
+        labeler_hash: data.labeler_hash,
+        status: 'built',
+      };
+    }, 'Policy built successfully', 'Build failed');
   };
 
   const handleDeploy = (policy: Policy) => {
-    if (!policy.automata_hash) {
+    const { policy_hash, automata_hash, epoch = 0 } = policy;
+    if (!policy_hash || !automata_hash) {
       toast.error('Policy must be built first');
       return;
     }
-    
-    deployMutation.mutate({
-      policy_hash: policy.policy_hash!,
-      automata_hash: policy.automata_hash,
-      epoch: (policy.epoch || 0) + 1,
-    });
+    return runStep(policy, 'deploy', async () => {
+      const data = await deployMutation.mutateAsync({ policy_hash, automata_hash, epoch: epoch + 1 });
+      return { epoch: data.epoch, status: 'deployed' };
+    }, 'Policy deployed successfully', 'Deployment failed');
   };
 
   const handleCreatePolicy = () => {
@@ -164,7 +149,7 @@ export default function PoliciesPage() {
       status: 'draft',
     };
 
-    setPolicies([...policies, newPolicy]);
+    setPolicies(current => [...current, newPolicy]);
     setEnglishPolicy('');
     toast.success('Policy created');
   };

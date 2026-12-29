@@ -36,15 +36,65 @@ audit() {
 # environments separate. Each agent and template also owns a module named Spec.
 compile proofs Policy
 compile proofs Spec
-audit Policy Spec
-modules=(ActionDSL ActionDSL.Safety ActionDSL.Extended Budget Runtime.MicroInterp
-         Runtime.Refinement Runtime.ResponseBound Runtime.ExtendedAdapter)
+audit Policy
+audit Spec require Spec.example_theorem
+modules=(ActionDSL ActionDSL.Safety ActionDSL.Extended Budget Capability Sandbox
+         Runtime.MicroInterp
+         Runtime.Refinement Runtime.ResponseBound Runtime.WasiImports Runtime.ExtendedAdapter)
 for module in "${modules[@]}"; do
   compile core/lean-libs "$module"
 done
 audit "${modules[@]}"
+# Regenerate the full finite reference used by cargo test -p wasm-sandbox.
+lean -DwarningAsError=true --run tests/lean/WasiImportTables.lean > "$out/import-tables.jsonl"
+diff -u runtime/wasm-sandbox/import-tables.jsonl "$out/import-tables.jsonl"
 compile core/lean-libs Fabric
-for dir in spec-templates/v1/proofs bundles/*/proofs; do
-  compile "$dir" Spec
-  audit Spec
+compile tests/lean trace_props
+compile tests/lean capability_props
+audit trace_props capability_props
+compile spec-templates/v1/proofs PolicyTrace
+audit PolicyTrace
+compile spec-templates/v1/proofs Spec
+audit Spec require Spec.example_theorem
+
+# Pin the existing bundles and central claims so removal is a check failure.
+# Additional first-level bundles also have to compile and contain theorems.
+for bundle in my-agent test-agent-2 test-new-user-agent test-replay-agent; do
+  test -f "bundles/$bundle/proofs/Spec.lean" || { echo "Missing bundle: $bundle" >&2; exit 1; }
 done
+for dir in bundles/*/proofs; do
+  compile "$dir" Spec
+  case "$dir" in
+    bundles/my-agent/proofs) audit Spec require Spec.my_agent_budget_verification ;;
+    bundles/test-agent-2/proofs) audit Spec require Spec.test_agent_2_budget_verification ;;
+    bundles/test-new-user-agent/proofs) audit Spec require Spec.test_user_budget_verification ;;
+    bundles/test-replay-agent/proofs) audit Spec require Spec.test_replay_agent_budget_verification ;;
+    *) audit Spec ;;
+  esac
+done
+
+# Negative controls. An unrelated error (for example a missing import) must
+# never be mistaken for rejection of the specific invalid proof dependency.
+cat > "$out/Untrusted.lean" <<'LEAN'
+axiom untrustedClaim : False
+theorem indirect : False := untrustedClaim
+LEAN
+cat > "$out/CheckNegative.lean" <<'LEAN'
+import Untrusted
+theorem selected : False := indirect
+LEAN
+compile "$out" Untrusted
+compile "$out" CheckNegative
+if audit CheckNegative > "$out/untrusted.log" 2>&1 ||
+    ! grep -Fq 'unexpected axiom untrustedClaim' "$out/untrusted.log"; then
+  cat "$out/untrusted.log" >&2
+  echo 'Expected rejection of an indirect untrusted axiom' >&2
+  exit 1
+fi
+if audit Policy require Fabric.missingClaim > "$out/missing.log" 2>&1 ||
+    ! grep -Fq 'missing theorems [Fabric.missingClaim]' "$out/missing.log"; then
+  cat "$out/missing.log" >&2
+  echo 'Expected rejection of a missing theorem' >&2
+  exit 1
+fi
+echo 'Negative controls passed'

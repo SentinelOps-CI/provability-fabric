@@ -34,35 +34,33 @@ theorem test_total_spend_concat_empty :
 
 theorem test_total_spend_concat_single :
   total_spend (single_email_trace ++ single_spend_trace) = total_spend single_email_trace + total_spend single_spend_trace := by
-  simp [single_email_trace, single_spend_trace, total_spend]
   rw [thm_total_spend_concat]
 
 theorem test_total_spend_concat_mixed :
   total_spend (mixed_trace ++ complex_trace) = total_spend mixed_trace + total_spend complex_trace := by
-  simp [mixed_trace, complex_trace, total_spend]
   rw [thm_total_spend_concat]
 
--- Unit tests for budget_ok prefix-closure
+-- Unit tests for budget_ok defaultBudgetCfg prefix-closure
 theorem test_budget_ok_prefix_empty :
-  budget_ok (empty_trace ++ mixed_trace) → budget_ok empty_trace := by
+  budget_ok defaultBudgetCfg (empty_trace ++ mixed_trace) → budget_ok defaultBudgetCfg empty_trace := by
   intro h
-  exact thm_budget_ok_prefix_closed empty_trace mixed_trace h
+  exact thm_budget_ok_prefix_closed_cfg defaultBudgetCfg empty_trace mixed_trace h
 
 theorem test_budget_ok_prefix_single :
-  budget_ok (single_spend_trace ++ complex_trace) → budget_ok single_spend_trace := by
+  budget_ok defaultBudgetCfg (single_spend_trace ++ complex_trace) → budget_ok defaultBudgetCfg single_spend_trace := by
   intro h
-  exact thm_budget_ok_prefix_closed single_spend_trace complex_trace h
+  exact thm_budget_ok_prefix_closed_cfg defaultBudgetCfg single_spend_trace complex_trace h
 
--- Unit tests for budget_ok monotonicity
+-- Unit tests for budget_ok defaultBudgetCfg monotonicity
 theorem test_budget_ok_monotone_email :
-  budget_ok empty_trace → budget_ok (Action.SendEmail 5 :: empty_trace) := by
+  budget_ok defaultBudgetCfg empty_trace → budget_ok defaultBudgetCfg (Action.SendEmail 5 :: empty_trace) := by
   intro h_budget
-  exact thm_budget_ok_monotone empty_trace (Action.SendEmail 5) h_budget True.intro
+  exact thm_budget_ok_monotone_cfg defaultBudgetCfg empty_trace (Action.SendEmail 5) h_budget True.intro
 
 theorem test_budget_ok_monotone_spend :
-  budget_ok single_email_trace → budget_ok (Action.LogSpend 100 :: single_email_trace) := by
+  budget_ok defaultBudgetCfg single_email_trace → budget_ok defaultBudgetCfg (Action.LogSpend 100 :: single_email_trace) := by
   intro h_budget
-  exact thm_budget_ok_monotone single_email_trace (Action.LogSpend 100) h_budget (by decide)
+  exact thm_budget_ok_monotone_cfg defaultBudgetCfg single_email_trace (Action.LogSpend 100) h_budget (by simp [total_spend, single_email_trace, defaultBudgetCfg])
 
 -- Unit tests for spend function
 theorem test_spend_email : spend (Action.SendEmail 5) = 0 := by
@@ -75,22 +73,19 @@ theorem test_spend_log : spend (Action.LogSpend 100) = 100 := by
 theorem test_composition_associativity :
   total_spend ((empty_trace ++ single_email_trace) ++ single_spend_trace) =
   total_spend (empty_trace ++ (single_email_trace ++ single_spend_trace)) := by
-  simp [empty_trace, single_email_trace, single_spend_trace, total_spend]
-  rw [thm_total_spend_concat, thm_total_spend_concat, thm_total_spend_concat]
   rw [List.append_assoc]
 
--- Test that concatenation preserves budget constraints
+-- The first trace spends zero, preserving the second trace's budget.
 theorem test_budget_concat_preservation :
-  budget_ok single_email_trace → budget_ok single_spend_trace →
-  budget_ok (single_email_trace ++ single_spend_trace) := by
-  intro h1 h2
-  -- This would use the composition theorem from test-agent-2
-  -- For now, we test the basic property
-  simp [single_email_trace, single_spend_trace, budget_ok]
-  constructor
-  · -- Prove 100 ≤ 300
-    simp
-  · -- Prove budget_ok [SendEmail 5]
-    simp [budget_ok]
+  budget_ok defaultBudgetCfg single_email_trace → budget_ok defaultBudgetCfg single_spend_trace →
+  budget_ok defaultBudgetCfg (single_email_trace ++ single_spend_trace) := by
+  intro _ h
+  exact h
+
+-- Separate successes do not imply success under a shared daily limit.
+theorem test_shared_budget_exceeded :
+    budget_ok defaultBudgetCfg [.LogSpend 200] ∧
+    ¬ budget_ok defaultBudgetCfg [.LogSpend 200, .LogSpend 200] := by
+  simp [budget_ok_iff, total_spend, defaultBudgetCfg]
 
 end TraceProps
