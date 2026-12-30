@@ -596,41 +596,45 @@ mod tests {
 
     #[test]
     fn test_performance_benchmark() {
-        // Capacity must exceed push count: single-threaded push cannot drain while filling.
+        // No consumer runs while filling. Retrying a failed push would hang.
         let buffer = Arc::new(LockFreeRingBuffer::new(100_000));
-
-        // Benchmark push operations
         let start = Instant::now();
         for i in 0..100_000 {
-            while buffer.push(i).is_err() {
-                thread::yield_now();
-            }
+            buffer.push(i).expect("queue filled before capacity");
         }
         let push_duration = start.elapsed();
 
-        // Benchmark pop operations
         let start = Instant::now();
         let mut count = 0;
-        while let Some(_) = buffer.pop() {
+        while buffer.pop().is_some() {
             count += 1;
         }
         let pop_duration = start.elapsed();
-
         assert_eq!(count, 100_000);
 
-        // Performance should be sub-millisecond for 100k operations
-        assert!(
-            push_duration.as_millis() < 1,
-            "Push too slow: {:?}",
-            push_duration
-        );
-        assert!(
-            pop_duration.as_millis() < 1,
-            "Pop too slow: {:?}",
-            pop_duration
-        );
-
+        // Always record both observations, even if the first misses its limit.
         println!("100k push operations: {:?}", push_duration);
         println!("100k pop operations: {:?}", pop_duration);
+
+        // Diagnostic only. ArrayQueue advances a shared cursor with a CAS.
+        // Measure the uncontended primitive separately, after the queue, and
+        // never subtract it from the elapsed times or adjust the thresholds.
+        let cursor = AtomicUsize::new(0);
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            let at = cursor.load(Ordering::Relaxed);
+            cursor
+                .compare_exchange(at, at + 1, Ordering::SeqCst, Ordering::Relaxed)
+                .expect("private cursor changed");
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(cursor.load(Ordering::Relaxed), 100_000);
+        println!("100k uncontended cursor updates: {:?}", elapsed);
+
+        let limit = Duration::from_millis(1);
+        assert!(
+            push_duration < limit && pop_duration < limit,
+            "100k FIFO operations must each finish under 1ms: push {push_duration:?}, pop {pop_duration:?}"
+        );
     }
 }

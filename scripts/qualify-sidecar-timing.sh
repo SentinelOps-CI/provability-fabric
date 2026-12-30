@@ -12,6 +12,10 @@ filters=(
   crypto::tests::test_signing_performance_benchmark
 )
 cargo test --locked -p sidecar-watcher --lib --no-run
+# Record hardware context without selecting or discarding any measurements.
+if [[ -r /proc/cpuinfo ]]; then
+  awk '/^(model name|Hardware)[[:space:]]*:/ {print; exit}' /proc/cpuinfo
+fi
 status=0
 for trial in 1 2 3; do
   echo "Timing trial $trial of 3"
