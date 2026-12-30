@@ -85,8 +85,12 @@ pub struct EpsilonGuard {
 }
 
 impl EpsilonGuard {
-    /// Create a new guard. Falls back to "dev mode" if Kubernetes is not available.
+    /// Allow local development without Kubernetes. Explicit kubeconfig and
+    /// in-cluster deployments must initialize a working client.
     pub async fn new() -> Result<Self> {
+        let required = ["KUBECONFIG", "KUBERNETES_SERVICE_HOST"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
         let (kube_client, config_map_api) =
             match tokio::time::timeout(std::time::Duration::from_secs(2), Client::try_default())
                 .await
@@ -94,6 +98,12 @@ impl EpsilonGuard {
                 Ok(Ok(client)) => {
                     let api: Api<ConfigMap> = Api::default_namespaced(client.clone());
                     (Some(client), Some(api))
+                }
+                Ok(Err(e)) if required => {
+                    return Err(e).context("Failed to initialize configured Kubernetes client");
+                }
+                Err(e) if required => {
+                    return Err(e).context("Configured Kubernetes client initialization timed out");
                 }
                 Ok(Err(e)) => {
                     warn!(
@@ -284,6 +294,24 @@ pub struct PrivacyMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "run via scripts/test-privacy-configmap.sh with an isolated API server"]
+    async fn live_configmap() -> Result<()> {
+        let config = std::env::var("PF_TEST_KUBECONFIG")?;
+        assert_eq!(std::env::var("KUBECONFIG")?, config);
+        if std::env::var_os("PF_EXPECT_CONFIG_ERROR").is_some() {
+            assert!(EpsilonGuard::new().await.is_err());
+            return Ok(());
+        }
+        let guard = EpsilonGuard::new().await?;
+        assert!(guard.kube_client.is_some(), "unexpected development mode");
+        guard.load_configs().await?;
+        assert!(guard.check_query("alpha", 0.75, 0.0625).await?);
+        assert!(!guard.check_query("alpha", 0.5, 0.0625).await?);
+        assert!(guard.check_query("unknown", 0.1, 0.01).await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn loads_namespaced_v1_config_map() -> Result<()> {

@@ -50,6 +50,7 @@ private def required (name : Name) : List Name :=
       `PF.LabelerGen.visit_self, `PF.LabelerGen.visit_array_entry, `PF.LabelerGen.visit_object_entry,
       `PF.LabelerGen.validateLabelerConfig_iff, `PF.LabelerGen.labeler_preserves_path_structure,
       `PF.LabelerGen.labeler_deterministic]
+  | `CertWire => [`CertWire.size, `CertWire.bounded, `CertWire.roundtrip, `CertWire.fits]
   | `ReplayChunks => [`ReplayChunks.open_bounded, `ReplayChunks.events_intact,
       `ReplayChunks.bytes_conserved, `ReplayChunks.oversize_singleton]
   | `AdapterPolicy => [`AdapterPolicy.allowed_iff, `AdapterPolicy.epoch_matches,

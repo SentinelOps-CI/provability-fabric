@@ -1,7 +1,7 @@
 use blake3::Hasher as Blake3Hasher;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -260,7 +260,7 @@ impl AsyncSigningPipeline {
         // Create COSE_Sign1 structure
         let protected_header = Self::create_protected_header()?;
         let unprotected_header = Vec::new();
-        let payload = serde_cbor::to_vec(cert_core)
+        let payload = cbor4ii::serde::to_vec(Vec::new(), cert_core)
             .map_err(|e| format!("CBOR serialization failed: {}", e))?;
 
         // Create signature input
@@ -279,11 +279,12 @@ impl AsyncSigningPipeline {
 
     /// Create COSE protected header
     fn create_protected_header() -> Result<Vec<u8>, String> {
-        let mut header = HashMap::new();
+        let mut header = BTreeMap::new();
         header.insert("alg".to_string(), "EdDSA".to_string());
         header.insert("typ".to_string(), "cose-sign1".to_string());
 
-        serde_cbor::to_vec(&header).map_err(|e| format!("CBOR serialization failed: {}", e))
+        cbor4ii::serde::to_vec(Vec::new(), &header)
+            .map_err(|e| format!("CBOR serialization failed: {}", e))
     }
 
     /// Create signature input for COSE_Sign1
@@ -855,6 +856,26 @@ mod tests {
         assert_eq!(pipeline.get_metrics().total_requests, 11);
     }
 
+    #[test]
+    fn test_cose_sign1_structure_wire() -> Result<(), String> {
+        let cert = CertCore {
+            content_hash: std::array::from_fn(|i| i as u8),
+            timestamp: 1 << 32,
+            issuer: "café".into(),
+            subject: String::new(),
+            request_id: "a".repeat(24),
+        };
+        let key = SigningKey::generate(&mut OsRng);
+        let signed = AsyncSigningPipeline::sign_cert_core(&cert, &key)?;
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../cert-wire.json")).map_err(|e| e.to_string())?;
+        assert_eq!(
+            serde_json::json!({"header": signed.protected_header, "payload": signed.payload}),
+            expected
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_cose_sign1_structure() {
         let mut rng = OsRng;
@@ -883,8 +904,7 @@ mod tests {
             &signature.payload,
         )
         .unwrap();
-        let ed25519_signature =
-            Signature::from_bytes(&signature.signature.try_into().unwrap());
+        let ed25519_signature = Signature::from_bytes(&signature.signature.try_into().unwrap());
 
         let verification_result = verifying_key.verify(&signature_input, &ed25519_signature);
         assert!(verification_result.is_ok());

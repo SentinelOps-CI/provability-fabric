@@ -149,12 +149,15 @@ jobs:
             ni_monitor::tests:: deterministic_egress::tests:: privacy::epsilon_guard::tests:: \
             dfa::tests::sparse_ids_and_named_calls dfa::tests::numeric_selectors_keep_rare_and_wide_edges
 
+      - name: Read privacy budgets from an isolated Kubernetes 1.28 API server
+        run: bash scripts/test-privacy-configmap.sh
+
       - name: Check queue, replay and policy behavior
         run: |
           set -euo pipefail
           cargo test --locked -p sidecar-watcher --lib -- --test-threads=1 \
             queue_manager::tests:: replay::tests:: policy_adapter::tests:: declassify::tests:: \
-            crypto::tests::test_backpressure_handling crypto::tests::test_batch_verification_workflow
+            crypto::tests::test_backpressure_handling crypto::tests::test_batch_verification_workflow crypto::tests::test_cose_sign1_structure
           cargo test --locked -p sidecar-watcher --test declassify_engine
 
       - name: Curated sidecar and related crate tests

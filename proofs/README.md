@@ -106,7 +106,7 @@ tables against the Lean export. Conditional flag and descriptor filters,
 OS syscall resolution and kernel enforcement are outside this model.
 The WASI network-silence result above does not apply to the native HTTP client.
 
-## Adapter decisions and replay buffers
+## Adapter decisions, certificate encoding and replay buffers
 
 [AdapterPolicy](../tests/lean/AdapterPolicy.lean) checks the decision after
 a role result, a revocation result and a current epoch have been supplied.
@@ -114,6 +114,15 @@ When epoch validation is active, an accepted action must use the current
 epoch even in shadow mode. An active revocation precludes acceptance.
 For the current context without field evidence, any document permission
 that needs this evidence implies that shadow operation is explicitly enabled.
+
+[CertWire](../tests/lean/CertWire.lean) proves that a fixed-width big-endian
+encoding produces the requested number of octets, each below 256, and
+decodes to the original natural number whenever it fits. The chosen width
+suffices for unsigned CBOR arguments from 24 through 2⁶⁴ − 1. Smaller values
+go directly in the initial byte. The offline check regenerates one header
+and certificate payload. The Rust signing test compares both byte strings
+with that fixture. This checks a single instance of the production encoder.
+The proof covers neither the Rust implementation nor signature validity.
 
 [ReplayChunks](../tests/lean/ReplayChunks.lean) models arbitrary sequences
 of whole events with given byte sizes, timer decisions and explicit flushes.
