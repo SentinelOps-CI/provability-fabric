@@ -179,7 +179,7 @@ impl DispatchRow {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn step(&self, event: &Event) -> StateId {
         let selector = match event.kind {
             EventKind::Call => {
@@ -388,7 +388,7 @@ impl OptimizedDFA {
 
     /// Dense state IDs use one direct lookup. Sparse IDs cost logarithmic time
     /// and need storage proportional only to the number of declared states.
-    #[inline]
+    #[inline(always)]
     fn row(&self, state: StateId) -> Option<&DispatchRow> {
         if let Some(row) = self.states.get(state as usize) {
             if row.jumps.id == state {

@@ -154,6 +154,7 @@ jobs:
 
       - name: Verify egress signing through the watcher and proxy
         run: |
+          cargo test --locked -p kms-proxy
           cargo build --locked -p sidecar-watcher --bin sidecar-watcher -p kms-proxy --bin kms-proxy
           /usr/bin/python3 scripts/test_egress_signing.py
 

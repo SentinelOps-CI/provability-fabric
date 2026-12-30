@@ -39,7 +39,13 @@ Use HTTPS except for IP loopback. Redirects and ambient HTTP proxies are disable
 
 For each certificate the watcher posts audience, pod_identity, policy_hash, key_id and data_sha256 to KMS_GRANT_URL. The issuer adds timestamp and returns a JSON object with token and signature as described above. Static ATTESTATION_TOKEN and ATTESTATION_SIG are no longer used. A grant authorizes one specific signing input. The proxy checks the pinned issuer, policy, identity, key, payload and 60-second lifetime.
 
-The ledger reserves each verified token before contacting the provider. HTTP 409 means the grant was already consumed. HTTP 503 means clock rollback or ledger unavailability, including 65,536 active reservations. No active entry is evicted to create room. Provider failures consume the grant and return HTTP 502. Obtain a new authorization after resolving an ambiguous outcome. Reservations are process-local. Multiple replicas and restarts need shared durable coordination for global single-use semantics.
+The ledger reserves each verified token before contacting the provider. HTTP 409 means the grant was already consumed. HTTP 503 means clock rollback or ledger unavailability, including 65,536 active reservations. No active entry is evicted to create room. Provider failures consume the grant and return HTTP 502. Obtain a new authorization after resolving an ambiguous outcome. Reservations and the clock high-water mark persist across restarts in SQLite. An immediate write transaction commits with synchronous FULL before the provider call. Processes must share the same local file on a filesystem with reliable locking and sync. Separate hosts, database copies and restored snapshots do not share this guarantee.
+
+### Replay storage
+
+Set `KMS_REPLAY_DB` to an absolute path on a persistent local volume. Create an owner-only directory and run `kms-proxy --init-replay-db` once as the service account with umask 077. Initialization refuses an existing path. Normal startup refuses a missing or uninitialized database. Preserve the journal and the database together. Never initialize on every container start. Stop issuance and drain outstanding grants before switching storage. Keep issuance stopped after state loss until every prior grant has expired and the clock has been checked.
+
+For production acceptance use a dedicated workload identity and test key with the deployment issuer and provider. Confirm the provider's audit log records one operation per grant, verify the signature against the separately provisioned key, and confirm restart persistence and provider-error handling before enabling traffic. The loopback fixtures do not qualify an external deployment.
 
 ## Egress signature format
 

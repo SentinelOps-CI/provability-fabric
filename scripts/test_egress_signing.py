@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import socket
+import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -158,7 +159,10 @@ def run(work):
             "KMS_ISSUER_PUBLIC_KEY_HEX": issuer.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
             "KMS_POD_IDENTITY": "fixture-pod", "KMS_KEY_ID": "test-key",
             "KMS_POLICY_HASH": "policy", "KMS_ENDPOINT": gateway,
+            "KMS_REPLAY_DB": str(work / "grants.sqlite"),
         }
+        subprocess.run([binaries / "kms-proxy", "--init-replay-db"], env=settings,
+                       timeout=10, check=True)
         watcher = {
             "HOME": str(work), "PATH": os.environ["PATH"], "PORT": "0",
             "LEDGER_URL": "", "LOG_FILE": str(actions), "PF_PROFILE": "production",
@@ -189,6 +193,12 @@ def run(work):
                     metrics.get("cert_issuance_failures_total_total") != "1"):
                 raise RuntimeError(f"expected one verified issuance and one rejection: {metrics}")
             print("Two distinct grants, one verified response, one rejected key, no duplicate reads")
+        # Inspect the database only after the actual proxy process has exited.
+        with contextlib.closing(sqlite3.connect(settings["KMS_REPLAY_DB"])) as db:
+            if db.execute("SELECT COUNT(*) FROM reservations").fetchone() != (2,):
+                raise RuntimeError("expected two durable reservations after proxy exit")
+        with launch(binaries / "kms-proxy", settings, 8082):
+            print("Proxy reopened the persistent grant database")
 
 
 if __name__ == "__main__":

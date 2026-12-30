@@ -88,49 +88,11 @@ struct KmsSignResponse {
     key_id: String,
 }
 
-// Keep consumed grants until their signed expiry. Never evict a valid entry
-// to accept another request. The scope of this ledger is one proxy process.
-#[derive(Default)]
-struct Consumed {
-    tokens: std::collections::BTreeSet<(OffsetDateTime, [u8; 32])>,
-    last_time: Option<OffsetDateTime>,
-}
-
-impl Consumed {
-    fn reserve(
-        &mut self,
-        now: OffsetDateTime,
-        grant: &AttestationToken,
-        capacity: usize,
-    ) -> StatusCode {
-        if self.last_time.is_some_and(|last| now < last) {
-            return StatusCode::SERVICE_UNAVAILABLE;
-        }
-        self.last_time = Some(now);
-        while self
-            .tokens
-            .first()
-            .is_some_and(|(issued, _)| now - *issued >= time::Duration::minutes(1))
-        {
-            self.tokens.pop_first();
-        }
-        let entry = (
-            grant.timestamp,
-            Sha256::digest(grant.token.as_bytes()).into(),
-        );
-        if self.tokens.contains(&entry) {
-            return StatusCode::CONFLICT;
-        }
-        if self.tokens.len() >= capacity {
-            return StatusCode::SERVICE_UNAVAILABLE;
-        }
-        self.tokens.insert(entry);
-        StatusCode::OK
-    }
-}
+mod replay;
+use replay::Ledger;
 
 struct KmsProxy {
-    consumed: std::sync::Mutex<Consumed>,
+    consumed: Ledger,
     issuer: VerifyingKey,
     policy_hash: String,
     pod_identity: String,
@@ -148,7 +110,7 @@ fn required(name: &str) -> Result<String> {
 }
 
 impl KmsProxy {
-    fn new() -> Result<Self> {
+    fn new(consumed: Ledger) -> Result<Self> {
         let mut bytes = [0; 32];
         hex::decode_to_slice(required("KMS_ISSUER_PUBLIC_KEY_HEX")?, &mut bytes)?;
         let issuer = VerifyingKey::from_bytes(&bytes)?;
@@ -185,7 +147,7 @@ impl KmsProxy {
             required("VAULT_TOKEN")?
         };
         Ok(Self {
-            consumed: Default::default(),
+            consumed,
             issuer,
             policy_hash: required("KMS_POLICY_HASH")?,
             pod_identity: required("KMS_POD_IDENTITY")?,
@@ -331,18 +293,7 @@ async fn handle_request(
     {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }
-    // Reserve before provider I/O, including ambiguous timeouts. Never hold
-    // the lock across an await and sample the clock inside the lock.
-    let status = {
-        let Ok(mut ledger) = proxy.consumed.lock() else {
-            return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
-        };
-        let now = OffsetDateTime::now_utc();
-        if now < token.timestamp || now - token.timestamp >= time::Duration::minutes(1) {
-            return Ok(StatusCode::FORBIDDEN.into_response());
-        }
-        ledger.reserve(now, &token, 65_536)
-    };
+    let status = proxy.consumed.reserve(&token).await;
     if status != StatusCode::OK {
         return Ok(status.into_response());
     }
@@ -363,7 +314,18 @@ async fn handle_request(
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
-    let proxy = Arc::new(KmsProxy::new()?);
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let init = args.len() == 1 && args[0] == "--init-replay-db";
+    anyhow::ensure!(
+        args.is_empty() || init,
+        "usage: kms-proxy [--init-replay-db]"
+    );
+    let path = std::path::PathBuf::from(required("KMS_REPLAY_DB")?);
+    let ledger = Ledger::open(&path, init).await?;
+    if init {
+        return Ok(());
+    }
+    let proxy = Arc::new(KmsProxy::new(ledger)?);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8082));
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -378,10 +340,14 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
-    fn fixture(now: OffsetDateTime) -> (KmsProxy, AttestationToken) {
+    async fn fixture(now: OffsetDateTime) -> (KmsProxy, AttestationToken, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let consumed = Ledger::open(&dir.path().join("ledger"), true)
+            .await
+            .unwrap();
         let issuer = SigningKey::from_bytes(&[7; 32]);
         let proxy = KmsProxy {
-            consumed: Default::default(),
+            consumed,
             issuer: issuer.verifying_key(),
             pod_identity: "test-pod".into(),
             policy_hash: "test-policy".into(),
@@ -409,13 +375,13 @@ mod tests {
             policy_hash: proxy.policy_hash.clone(),
             pod_identity: proxy.pod_identity.clone(),
         };
-        (proxy, envelope)
+        (proxy, envelope, dir)
     }
 
-    #[test]
-    fn grant_binds_identity_content_and_time() {
+    #[tokio::test]
+    async fn grant_binds_identity_content_and_time() {
         let now = OffsetDateTime::UNIX_EPOCH;
-        let (mut proxy, mut envelope) = fixture(now);
+        let (mut proxy, mut envelope, _dir) = fixture(now).await;
         assert!(proxy.authorize(&envelope, "example", now).is_ok());
         assert!(proxy.authorize(&envelope, "different", now).is_err());
         assert!(proxy
@@ -433,7 +399,7 @@ mod tests {
 
     #[tokio::test]
     async fn validated_request_reaches_the_configured_gateway() {
-        let (mut proxy, envelope) = fixture(OffsetDateTime::now_utc());
+        let (mut proxy, envelope, _dir) = fixture(OffsetDateTime::now_utc()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         proxy.kms_endpoint = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new().route(
@@ -463,34 +429,35 @@ mod tests {
         assert_eq!(response["result"], "gateway-fixture");
     }
 
-    #[test]
-    fn ledger_preserves_active_entries_and_rejects_clock_rollback() {
-        let mut ledger = Consumed::default();
+    #[tokio::test]
+    async fn ledger_preserves_active_entries_and_rejects_clock_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(&dir.path().join("db"), true).await.unwrap();
         let now = OffsetDateTime::UNIX_EPOCH;
-        let (_, first) = fixture(now);
-        let (_, second) = fixture(now + time::Duration::seconds(1));
-        assert_eq!(ledger.reserve(now, &first, 1), StatusCode::OK);
+        let (_, first, _dir) = fixture(now).await;
+        let (_, second, _dir) = fixture(now + time::Duration::seconds(1)).await;
+        assert_eq!(ledger.at(now, &first).await, StatusCode::OK);
         assert_eq!(
-            ledger.reserve(now + time::Duration::seconds(1), &second, 1),
+            ledger.at(now + time::Duration::seconds(1), &second).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            ledger.reserve(now + time::Duration::seconds(1), &first, 1),
+            ledger.at(now + time::Duration::seconds(1), &first).await,
             StatusCode::CONFLICT
         );
         assert_eq!(
-            ledger.reserve(now + time::Duration::seconds(60), &second, 1),
+            ledger.at(now + time::Duration::seconds(60), &second).await,
             StatusCode::OK
         );
         assert_eq!(
-            ledger.reserve(now, &first, 1),
+            ledger.at(now, &first).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
     #[tokio::test]
     async fn concurrent_duplicates_allow_only_one_provider_attempt() {
-        let (proxy, envelope) = fixture(OffsetDateTime::now_utc());
+        let (proxy, envelope, _dir) = fixture(OffsetDateTime::now_utc()).await;
         let proxy = Arc::new(proxy);
         let body = serde_json::json!({
             "operation":"sign", "key_id":"test-key", "data":"example",
@@ -514,7 +481,7 @@ mod tests {
 
     #[tokio::test]
     async fn failures_never_yield_simulated_success() {
-        let (proxy, envelope) = fixture(OffsetDateTime::now_utc());
+        let (proxy, envelope, _dir) = fixture(OffsetDateTime::now_utc()).await;
         let proxy = Arc::new(proxy);
         for (path, token, status) in [
             ("/kms/verify", None, StatusCode::NOT_IMPLEMENTED),
@@ -531,5 +498,36 @@ mod tests {
             let response = handle_request(request, proxy.clone()).await.unwrap();
             assert_eq!(response.status(), status);
         }
+    }
+
+    #[tokio::test]
+    async fn independent_connections_and_restart_preserve_consumption() {
+        let now = OffsetDateTime::now_utc();
+        let (proxy, grant, dir) = fixture(now).await;
+        let path = dir.path().join("ledger");
+        assert!(Ledger::open(&path, true).await.is_err());
+        let other = Ledger::open(&path, false).await.unwrap();
+        let (a, b) = tokio::join!(proxy.consumed.at(now, &grant), other.at(now, &grant));
+        assert!(matches!(
+            (a, b),
+            (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+        ));
+        drop(proxy);
+        drop(other);
+        let reopened = Ledger::open(&path, false).await.unwrap();
+        assert_eq!(reopened.at(now, &grant).await, StatusCode::CONFLICT);
+        assert_eq!(
+            reopened
+                .at(now - time::Duration::nanoseconds(1), &grant)
+                .await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            reopened.at(now + time::Duration::seconds(60), &grant).await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(Ledger::open(&dir.path().join("absent"), false)
+            .await
+            .is_err());
     }
 }

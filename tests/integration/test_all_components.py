@@ -1,285 +1,128 @@
-#!/usr/bin/env python3
-"""
-SPDX-License-Identifier: Apache-2.0
-Copyright 2025 Provability-Fabric Contributors
-
-Comprehensive Test Script for All Implemented Components
-"""
-
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025 Provability-Fabric Contributors
+"""Isolated CLI contracts. Performance and privacy reports use synthetic workloads."""
+import hashlib
 import json
+import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
-import time
-from pathlib import Path
-from datetime import datetime
+import tarfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
-def run_command(cmd, description):
-    """Run a command and return success status"""
-    print(f"🔧 {description}")
-    print(f"   Command: {cmd}")
-
-    try:
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-        if result.returncode == 0:
-            print(f"   ✅ Success: {result.stdout.strip()}")
-            return True
-        else:
-            print(f"   ❌ Failed: {result.stderr.strip()}")
-            return False
-    except Exception as e:
-        print(f"   ❌ Error: {e}")
-        return False
-
-
-def test_cli_commands():
-    """Test all CLI commands"""
-    print("\n" + "=" * 60)
-    print("TESTING CLI COMMANDS")
-    print("=" * 60)
-
-    # Test basic CLI help
-    success = run_command("cd core/cli/pf && pf.exe --help", "Basic CLI help")
-
-    # Test bundle commands
-    success &= run_command(
-        "cd core/cli/pf && pf.exe bundle --help", "Bundle command help"
+def run(directory, *args, status=0):
+    """Fail on missing executables, timeouts and unexpected exit codes."""
+    result = subprocess.run(
+        args, cwd=directory, text=True, capture_output=True, timeout=90,
+        env={**os.environ, "SENTINELOPS_API_URL": "http://127.0.0.1:1",
+             "NO_PROXY": "127.0.0.1,localhost"},
     )
-    success &= run_command(
-        "cd core/cli/pf && pf.exe bundle pack --help", "Bundle pack help"
-    )
-    success &= run_command(
-        "cd core/cli/pf && pf.exe bundle verify --help", "Bundle verify help"
-    )
-
-    # Test run commands
-    success &= run_command("cd core/cli/pf && pf.exe run --help", "Run command help")
-
-    # Test audit commands
-    success &= run_command(
-        "cd core/cli/pf && pf.exe audit --help", "Audit command help"
-    )
-
-    # Test performance commands
-    success &= run_command(
-        "cd core/cli/pf && pf.exe performance --help", "Performance command help"
-    )
-
-    return success
+    assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
+    return result.stdout + result.stderr
 
 
-def test_bundle_operations():
-    """Test bundle pack and verify operations"""
-    print("\n" + "=" * 60)
-    print("TESTING BUNDLE OPERATIONS")
-    print("=" * 60)
-
-    # Create a test bundle
-    success = run_command(
-        "cd core/cli/pf && pf.exe init test-bundle", "Initialize test bundle"
-    )
-
-    # Pack the bundle
-    success &= run_command(
-        "cd core/cli/pf && pf.exe bundle pack bundles/test-bundle -o test-bundle.tar.gz",
-        "Pack test bundle",
-    )
-
-    # Verify the bundle
-    success &= run_command(
-        "cd core/cli/pf && pf.exe bundle verify test-bundle.tar.gz",
-        "Verify test bundle",
-    )
-
-    # Show bundle ID
-    success &= run_command(
-        "cd core/cli/pf && pf.exe bundle show-id test-bundle.tar.gz", "Show bundle ID"
-    )
-
-    return success
+@pytest.fixture(scope="session")
+def cli(tmp_path_factory):
+    binary = tmp_path_factory.mktemp("bin") / ("pf.exe" if os.name == "nt" else "pf")
+    subprocess.run(["go", "build", "-mod=readonly", "-o", binary, "."],
+                   cwd=ROOT / "core/cli/pf", timeout=600, check=True)
+    return binary
 
 
-def test_execution_and_replay():
-    """Test bundle execution and replay functionality"""
-    print("\n" + "=" * 60)
-    print("TESTING EXECUTION AND REPLAY")
-    print("=" * 60)
-
-    # Run bundle with fixture recording
-    success = run_command(
-        "cd core/cli/pf && pf.exe run --bundle bundles/test-bundle --record-fixtures --seed 42",
-        "Run bundle with fixtures",
-    )
-
-    # Check if fixtures were created
-    fixtures_exist = Path("core/cli/pf/fixtures").exists()
-    if fixtures_exist:
-        print("   ✅ Fixtures directory created")
-        success &= True
-    else:
-        print("   ❌ Fixtures directory not created")
-        success &= False
-
-    # Try to replay (this will fail without proper fixtures, but tests the command)
-    success &= run_command(
-        "cd core/cli/pf && pf.exe run --replay --fixture-path fixtures/fixture_42.json --bundle bundles/test-bundle",
-        "Test replay command",
-    )
-
-    return success
+def test_cli_commands(cli, tmp_path):
+    for command in ("", "bundle", "bundle pack", "bundle verify", "run", "audit", "performance"):
+        assert "Usage:" in run(tmp_path, cli, *command.split(), "--help")
 
 
-def test_audit_functionality():
-    """Test audit and ledger functionality"""
-    print("\n" + "=" * 60)
-    print("TESTING AUDIT FUNCTIONALITY")
-    print("=" * 60)
-
-    # Test audit command with default settings
-    success = run_command(
-        "cd core/cli/pf && pf.exe audit --verify-chain", "Test audit chain verification"
-    )
-
-    # Test audit with custom ledger URL
-    success &= run_command(
-        "cd core/cli/pf && pf.exe audit --ledger-url http://localhost:3000 --verify-chain",
-        "Test audit with custom ledger",
-    )
-
-    return success
+def test_bundle_operations(cli, tmp_path):
+    template = tmp_path / "spec-templates/v1"
+    template.mkdir(parents=True)
+    shutil.copyfile(ROOT / "spec-templates/v1/spec.yaml", template / "spec.yaml")
+    run(tmp_path, cli, "init", "sample")
+    archive = tmp_path / "sample.tar.gz"
+    run(tmp_path, cli, "bundle", "pack", "bundles/sample", "-o", archive)
+    with tarfile.open(archive, "r:gz") as packed:
+        assert packed.extractfile("spec.yaml").read() == (template / "spec.yaml").read_bytes()
+    digest = "sha256:" + hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert digest in run(tmp_path, cli, "bundle", "verify", archive)
+    assert digest in run(tmp_path, cli, "bundle", "show-id", archive)
 
 
-def test_performance_measurement():
-    """Test performance measurement functionality"""
-    print("\n" + "=" * 60)
-    print("TESTING PERFORMANCE MEASUREMENT")
-    print("=" * 60)
-
-    # Test basic performance measurement
-    success = run_command(
-        "cd core/cli/pf && pf.exe performance --duration 5 --concurrency 5",
-        "Test basic performance measurement",
-    )
-
-    # Test performance with sidecar measurement
-    success &= run_command(
-        "cd core/cli/pf && pf.exe performance --duration 5 --concurrency 5 --measure-sidecar",
-        "Test sidecar overhead measurement",
-    )
-
-    # Test performance with output file
-    success &= run_command(
-        "cd core/cli/pf && pf.exe performance --duration 5 --concurrency 5 --output perf_report.json",
-        "Test performance with output file",
-    )
-
-    return success
+def test_execution_and_replay(cli, tmp_path):
+    (tmp_path / "spec.json").write_text(json.dumps({"name": "sample", "tools": [{"name": "log"}]}))
+    args = (cli, "run", "--bundle", ".")
+    run(tmp_path, *args, "--seed", "42", "--record-fixtures")
+    path = tmp_path / "fixtures/fixture_42.json"
+    record = json.loads(path.read_text())
+    assert (record["seed"], record["tools_executed"], record["execution_id"]) == (42, 1, "exec_42")
+    assert record["duration"] > 0
+    # Exercise the actual drift decision without assuming identical host timings.
+    record["duration"] = 3600 * 10**9
+    path.write_text(json.dumps(record))
+    output = run(tmp_path, *args, "--replay", "--fixture-path", path, status=1)
+    assert "execution drift exceeds threshold" in output
 
 
-def test_privacy_tests():
-    """Test enhanced privacy tests"""
-    print("\n" + "=" * 60)
-    print("TESTING ENHANCED PRIVACY TESTS")
-    print("=" * 60)
+def test_audit_functionality(cli, tmp_path):
+    calls = []
 
-    # Test privacy tests (this will fail without Redis, but tests the command structure)
-    success = run_command(
-        "cd tests/privacy && python privacy_burn_down.py --tenant-id test-tenant --run-privacy-tests",
-        "Test enhanced privacy tests",
-    )
+    class Ledger(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((self.path, request))
+            rows = [{"hash": "first", "previousHash": "", "verified": True},
+                    {"hash": "second", "previousHash": "first" if len(calls) == 1 else "broken",
+                     "verified": True}]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"data": {"hashChain": rows}}).encode())
 
-    return success
-
-
-def generate_test_report(results):
-    """Generate comprehensive test report"""
-    report = {
-        "timestamp": datetime.now().isoformat(),
-        "test_summary": {
-            "total_tests": len(results),
-            "passed": sum(1 for r in results.values() if r),
-            "failed": sum(1 for r in results.values() if not r),
-        },
-        "test_results": results,
-        "recommendations": [],
-    }
-
-    # Generate recommendations
-    if report["test_summary"]["failed"] > 0:
-        report["recommendations"].append(
-            "Some tests failed - check infrastructure setup"
-        )
-
-    if report["test_summary"]["passed"] == report["test_summary"]["total_tests"]:
-        report["recommendations"].append(
-            "All tests passed - system is working correctly"
-        )
-
-    # Save report
-    report_path = (
-        f"comprehensive_test_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-    )
-    with open(report_path, "w") as f:
-        json.dump(report, f, indent=2)
-
-    print(f"\n📊 Test report saved to: {report_path}")
-    return report
+    with HTTPServer(("127.0.0.1", 0), Ledger) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            args = (cli, "audit", "--verify-chain", "--ledger-url", f"http://127.0.0.1:{server.server_port}")
+            assert "Verified signatures: 2" in run(tmp_path, *args)
+            assert "1 broken links" in run(tmp_path, *args, status=1)
+        finally:
+            server.shutdown()
+            worker.join()
+    assert len(calls) == 2
+    assert all(path == "/graphql" and "hashChain" in body["query"] for path, body in calls)
 
 
-def main():
-    """Main test function"""
-    print("🚀 Starting Comprehensive Component Testing")
-    print("=" * 60)
+def test_performance_measurement(cli, tmp_path):
+    args = (cli, "performance", "--duration", "1", "--concurrency", "3")
+    assert "TPS=" in run(tmp_path, *args, "--smoke")
+    for mode in ([], ["--measure-sidecar"]):
+        report = tmp_path / ("sidecar.json" if mode else "baseline.json")
+        run(tmp_path, *args, *mode, "--output", report)
+        data = json.loads(report.read_text())
+        assert ("sidecar_metrics" in data) == bool(mode)
+        for key in ["baseline_metrics"] + (["sidecar_metrics"] if mode else []):
+            metrics = data[key]
+            assert metrics["concurrency"] == 3 and metrics["total_requests"] > 0
+            assert metrics["successful_requests"] + metrics["failed_requests"] == metrics["total_requests"]
 
-    results = {}
 
-    # Test CLI commands
-    results["cli_commands"] = test_cli_commands()
-
-    # Test bundle operations
-    results["bundle_operations"] = test_bundle_operations()
-
-    # Test execution and replay
-    results["execution_replay"] = test_execution_and_replay()
-
-    # Test audit functionality
-    results["audit_functionality"] = test_audit_functionality()
-
-    # Test performance measurement
-    results["performance_measurement"] = test_performance_measurement()
-
-    # Test privacy tests
-    results["privacy_tests"] = test_privacy_tests()
-
-    # Generate and display report
-    report = generate_test_report(results)
-
-    print("\n" + "=" * 60)
-    print("FINAL TEST RESULTS")
-    print("=" * 60)
-
-    for test_name, result in results.items():
-        status = "✅ PASS" if result else "❌ FAIL"
-        print(f"{test_name.replace('_', ' ').title()}: {status}")
-
-    print(
-        f"\nOverall: {report['test_summary']['passed']}/{report['test_summary']['total_tests']} tests passed"
-    )
-
-    if report["test_summary"]["failed"] > 0:
-        print(
-            "\n⚠️  Some tests failed. This is expected in a test environment without full infrastructure."
-        )
-        print("   The tests verify that:")
-        print("   - CLI commands are properly implemented")
-        print("   - Command structures are correct")
-        print("   - Error handling works as expected")
-        print("   - Infrastructure dependencies are properly detected")
-
-    print("\n🎉 Component testing completed!")
-    return report["test_summary"]["failed"] == 0
+def test_privacy_tests(tmp_path):
+    run(tmp_path, sys.executable, ROOT / "tests/privacy/privacy_burn_down.py",
+        "--tenant-id", "integration", "--run-privacy-tests")
+    report, = tmp_path.glob("privacy_test_report_integration_*.json")
+    data = json.loads(report.read_text())
+    summary = data["test_summary"]
+    assert summary["total_tests"] == summary["passed"] == len(data["test_results"]) > 0
+    assert summary["critical_leaks"] == summary["detection_bypasses"] == summary["failed"] == 0
+    assert all(row["success"] and not row["pii_leaks_detected"] for row in data["test_results"])
 
 
 if __name__ == "__main__":
-    success = main()
-    sys.exit(0 if success else 1)
+    raise SystemExit(pytest.main([__file__, "-v"]))

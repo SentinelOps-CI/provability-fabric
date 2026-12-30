@@ -141,8 +141,11 @@ just up full       # → make full-up
 ## Sidecar and adapter checks
 
 Run the sidecar binary tests on an idle host. Cargo optimizes this package
-under the test profile with debug assertions enabled. The two wall-clock
-benchmarks retain their original limits and are sensitive to competing work.
+under the test profile with debug assertions enabled. Run
+`bash scripts/qualify-sidecar-timing.sh` on an idle deployment-class host.
+All three trials must pass the original queue, DFA, information-flow and
+signing limits. The script runs them serially and rejects incomplete selections.
+The hosted functional suite does not establish this release criterion.
 
 ```bash
 make lean-offline

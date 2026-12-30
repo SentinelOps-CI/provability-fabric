@@ -17,6 +17,14 @@ jobs:
   extended:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 3s --health-retries 12
 
     steps:
       - name: Checkout repository
@@ -63,12 +71,19 @@ jobs:
             k6 inspect tests/perf/latency_k6.js
           fi
 
+      - name: Set up the module-pinned Go toolchain
+        uses: ./.github/actions/setup-go-cli
+
+      - name: Require component contracts on every extended run
+        run: |
+          python -m pip install -r tests/integration/requirements.txt
+          python -m pytest -W error::pytest.PytestReturnNotNoneWarning tests/integration/test_all_components.py -v
+
       # Pytest shard: non-Kind integration only. Kind/admission stays in integration.yaml.
       - name: Run integration tests (impacted only; skip Kind admission)
         env:
           IMPACTED_TESTS: ${{ inputs.impacted_tests }}
         run: |
-          pip install -r tests/integration/requirements.txt
           if [ -n "$IMPACTED_TESTS" ]; then
             k8s_tests=""
             for test in $IMPACTED_TESTS; do
@@ -87,7 +102,7 @@ jobs:
               echo "No non-k8s impacted integration tests to run"
             fi
           else
-            timeout 20m pytest tests/integration/ -v \
+            timeout 20m pytest tests/integration/ -v --ignore=tests/integration/test_all_components.py \
               --ignore=tests/integration/test_happy_path.py \
               --ignore=tests/integration/test_violation_path.py
           fi

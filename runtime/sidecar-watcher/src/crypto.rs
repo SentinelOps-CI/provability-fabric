@@ -744,7 +744,10 @@ mod tests {
                 priority: 0,
             };
 
-            let _ = pipeline.submit_request(request).await;
+            pipeline
+                .submit_request(request)
+                .await
+                .expect("benchmark submission");
         }
 
         let submit_duration = start.elapsed();

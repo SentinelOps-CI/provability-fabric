@@ -193,6 +193,10 @@ impl OptimizedIFCManager {
         required_labels: &[LabelId],
     ) -> bool {
         let bits = self.get_allow_bitset(label, prefix).unwrap_or_default();
+        // Singleton requests need no iterator or aggregate mask.
+        if let [id] = required_labels {
+            return *id < u128::BITS && (bits >> *id) & 1 != 0;
+        }
         required_labels
             .iter()
             .all(|&id| 1u128.checked_shl(id).is_some_and(|bit| bits & bit != 0))
@@ -256,7 +260,7 @@ impl OptimizedIFCManager {
     }
 
     /// Return the complete grant set for this exact output and prefix.
-    #[inline]
+    #[inline(always)]
     pub fn get_allow_bitset(&self, label: LabelId, prefix: LabelPrefix) -> Option<u128> {
         let key = (label, prefix);
         if let Some((cached, bits)) = self.last_grant {
