@@ -78,6 +78,36 @@ def launch(binary, environment, port):
                 child.kill()
 
 
+def read_metrics(opener):
+    with opener.open("http://127.0.0.1:9090/metrics", timeout=5) as response:
+        return dict(line.split() for line in response.read().decode().splitlines()
+                    if line.startswith(("cert_issuance_", "privacy_violations_")))
+
+
+def check_profiles(binary, watcher, opener):
+    """The local demo observes without signing and still enforces budgets."""
+    demo = {k: v for k, v in watcher.items() if not k.startswith("KMS_") and k != "SIGNING_KEY_ID"}
+    demo["PF_PROFILE"] = "demo"
+    for overrides in ({"PF_PROFILE": "production"}, {"PF_PROFILE": "unknown"},
+                      {"SIGNING_KEY_ID": "incomplete"}):
+        result = subprocess.run([binary], env=demo | overrides, capture_output=True,
+                                text=True, timeout=10, check=False)
+        if result.returncode == 0 or "missing KMS_SIGNING_PUBLIC_KEY_B64" not in result.stderr:
+            raise RuntimeError(f"expected missing signing configuration error for {overrides}")
+    with launch(binary, demo, 9090):
+        deadline = time.monotonic() + 15
+        while True:
+            metrics = read_metrics(opener)
+            if metrics.get("privacy_violations_total_total") == "2":
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"demo did not reject both privacy charges: {metrics}")
+            time.sleep(0.1)
+        if metrics.get("cert_issuance_total_total") != "0":
+            raise RuntimeError(f"unexpected unsigned demo issuance: {metrics}")
+    print("Demo observed without issuance, privacy enforced, missing signing configuration rejected")
+
+
 def run(work):
     issuer = Ed25519PrivateKey.generate()
     provider = Ed25519PrivateKey.generate()
@@ -140,6 +170,7 @@ def run(work):
             "TENANT_ID": "tenant", "SPEC_SIG": "spec", "RUST_LOG": "warn",
         }
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        check_profiles(binaries / "sidecar-watcher", watcher, opener)
         with launch(binaries / "kms-proxy", settings, 8082) as proxy, \
                 launch(binaries / "sidecar-watcher", watcher, 9090) as sidecar:
             deadline = time.monotonic() + 30
@@ -149,9 +180,7 @@ def run(work):
             time.sleep(2.5)
             if proxy.poll() is not None or sidecar.poll() is not None:
                 raise RuntimeError("service terminated unexpectedly")
-            with opener.open("http://127.0.0.1:9090/metrics", timeout=5) as response:
-                metrics = dict(line.split() for line in response.read().decode().splitlines()
-                               if line.startswith(("cert_issuance_", "privacy_violations_")))
+            metrics = read_metrics(opener)
             if metrics.get("privacy_violations_total_total") != "2":
                 raise RuntimeError(f"unconfigured and incomplete privacy charges must fail: {metrics}")
             if payloads != ["first", "second"] or len(set(requests)) != 2 or len(requests) != 2:

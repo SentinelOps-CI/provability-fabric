@@ -123,7 +123,7 @@ impl PermitEnforcementHook {
             }
         }
         // Dev fallback: known platform tools when manifest has default_deny entries.
-        if enabled.is_empty() && !crate::env_config::is_production_profile() {
+        if enabled.is_empty() && crate::env_config::development_defaults_allowed() {
             for tool in [
                 "SendEmail",
                 "LogSpend",

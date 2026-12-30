@@ -53,8 +53,7 @@ impl EgressSigner {
             "KMS_POD_IDENTITY",
             "KMS_SIGNING_PUBLIC_KEY_B64",
         ];
-        if !env_config::is_production_profile() && settings.iter().all(|k| env::var_os(k).is_none())
-        {
+        if env_config::signing_optional() && settings.iter().all(|k| env::var_os(k).is_none()) {
             return Ok(None);
         }
         let required = |key: &str| -> Result<String> {

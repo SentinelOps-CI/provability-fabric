@@ -86,9 +86,9 @@ pub struct PrivacyConfig {
 
 /// Epsilon guard for enforcing differential privacy budgets
 pub struct EpsilonGuard {
-    /// Optional Kubernetes client; None when running outside a cluster/dev mode
+    /// Optional Kubernetes client; None when running without Kubernetes
     kube_client: Option<Client>,
-    /// Optional ConfigMap API; None when running outside a cluster/dev mode
+    /// Optional ConfigMap API; None when running without Kubernetes
     config_map_api: Option<Api<ConfigMap>>,
     accountants: Arc<RwLock<HashMap<String, MomentsAccountant>>>,
     configs: Arc<RwLock<HashMap<String, PrivacyConfig>>>,
@@ -117,13 +117,13 @@ impl EpsilonGuard {
                 }
                 Ok(Err(e)) => {
                     warn!(
-                        "Kubernetes not detected; EpsilonGuard running in dev mode: {}",
+                        "Kubernetes unavailable for privacy budgets: {}",
                         e
                     );
                     (None, None)
                 }
                 Err(_) => {
-                    warn!("Kubernetes client init timed out; EpsilonGuard running in dev mode");
+                    warn!("Kubernetes client timed out while initializing privacy budgets");
                     (None, None)
                 }
             };
@@ -136,11 +136,11 @@ impl EpsilonGuard {
         })
     }
 
-    /// Load privacy configurations from ConfigMap (no-op in dev mode)
+    /// Load privacy configurations from ConfigMap (no-op without a Kubernetes client)
     pub async fn load_configs(&self) -> Result<()> {
         let Some(api) = &self.config_map_api else {
-            // dev mode: nothing to load
-            warn!("privacy/epsilon_guard: skipping ConfigMap load (dev mode)");
+            // Missing budgets remain subject to the selected profile.
+            warn!("privacy/epsilon_guard: skipping ConfigMap load (no Kubernetes client)");
             return Ok(());
         };
 
@@ -180,7 +180,8 @@ impl EpsilonGuard {
         query_delta: f64,
     ) -> Result<bool> {
         validate_charge(query_epsilon, query_delta)?;
-        let dev_mode = self.kube_client.is_none() && !sidecar_watcher::env_config::is_production_profile();
+        let dev_mode = self.kube_client.is_none()
+            && sidecar_watcher::env_config::development_defaults_allowed();
 
         // Get tenant configuration
         let configs = self.configs.read().await;
@@ -238,7 +239,8 @@ impl EpsilonGuard {
 
     /// Get remaining budget for a tenant
     pub async fn get_remaining_budget(&self, tenant_id: &str) -> Result<(f64, f64)> {
-        let dev_mode = self.kube_client.is_none() && !sidecar_watcher::env_config::is_production_profile();
+        let dev_mode = self.kube_client.is_none()
+            && sidecar_watcher::env_config::development_defaults_allowed();
         let configs = self.configs.read().await;
 
         let config = match configs.get(tenant_id) {

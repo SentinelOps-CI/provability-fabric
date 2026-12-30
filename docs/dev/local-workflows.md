@@ -4,6 +4,11 @@ Canonical launch matrix for day-to-day engineering. Prefer these Make / `just` t
 
 Lean / mathlib builds are out of scope here — see [lean-build.md](lean-build.md).
 
+The local Compose sidecar uses `PF_PROFILE=demo`. It observes events without
+issuing signed egress certificates. Shadow mode, fallback tools, placeholder
+evidence and unbudgeted privacy charges remain disabled. Production needs
+[the complete signing configuration](../../runtime/kms-proxy/README.md).
+
 ## Quick reference
 
 | Task | Command | Services | Ports |

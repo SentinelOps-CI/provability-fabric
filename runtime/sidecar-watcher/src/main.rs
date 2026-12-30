@@ -401,7 +401,7 @@ impl Watcher {
             return Ok(false);
         };
         let Some(signer) = &self.signer else {
-            // Development without a signer only observes the decision.
+            // Development or local demo without a signer only observes the decision.
             info!("Unsigned development observation: {}", certificate.get_summary());
             return Ok(certificate.content.permission_evidence.permit_decision == "accept");
         };

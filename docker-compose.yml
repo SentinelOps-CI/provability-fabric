@@ -192,7 +192,8 @@ services:
       - PORT=8006
       - METRICS_PORT=9090
       - ENFORCEMENT_MODE=enforce
-      - PF_PROFILE=production
+      # Local demo only. Enforce policy without issuing signed egress certificates.
+      - PF_PROFILE=demo
       - PF_ENFORCE_DSSE=1
       - PF_ENABLED_TOOLS=
       - TENANT_ID=demo-tenant

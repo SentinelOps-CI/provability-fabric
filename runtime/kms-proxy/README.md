@@ -25,7 +25,7 @@ POST /kms/sign accepts operation equal to sign, key_id, data, and attestation_to
 
 ## Watcher configuration
 
-The watcher needs all five settings below in production or whenever any one of them is present. In unconfigured development mode it records unsigned observations and does not increment the issuance counter. The separate CERT-V1 evidence path is unchanged.
+The watcher needs all five settings below in production or whenever any one of them is present. Unknown profile names also require signing. With no signing settings in local development (unset, `dev`, `development`) or local Compose (`demo`), it records unsigned observations and does not increment the issuance counter. The separate CERT-V1 evidence path is unchanged.
 
 | Setting | Meaning |
 | --- | --- |
@@ -47,7 +47,7 @@ Sign the literal ASCII prefix `provability-fabric/egress/v2/Ed25519`, one LF byt
 
 The Rust certificate API now accepts a SigningKey for local signing and a trusted VerifyingKey for verification. The content digest is fallible. Legacy sig_ digests are rejected. The watcher currently logs a summary, without storing a signed certificate archive.
 
-The production profile rejects actions that declare a privacy charge without a loaded tenant budget. Both epsilon and delta must be supplied together. The in-memory budget counter is local to the watcher and is not durable across restarts.
+The production and demo profiles reject actions that declare a privacy charge without a loaded tenant budget. Both epsilon and delta must be supplied together. The in-memory budget counter is local to the watcher and is not durable across restarts.
 
 The log cursor processes complete newline-terminated records up to 1 MiB. It recognizes observed truncation and Unix file replacement. A restart rereads the file. Truncation followed by regrowth between polls is not detectable from offsets alone. Failed actions are not automatically retried.
 
