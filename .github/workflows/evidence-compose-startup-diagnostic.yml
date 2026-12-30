@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+# Temporary diagnostic candidate; not intended for mainline integration.
+name: Evidence Compose startup diagnostic
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/evidence-compose-startup-diagnostic.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: pf-evidence-startup-diagnostic
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          submodules: false
+      - name: Reproduce current Compose evidence-service startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/pf-evidence-diagnostic.XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          # No override of the service DSN, schema, trust roots or runtime role.
+          # The target dependency closure is only postgres and evidence-service.
+          status=0
+          docker compose up -d --build --wait --wait-timeout 120 postgres evidence-service >"$work/startup.log" 2>&1 || status=$?
+          printf 'Compose startup exit status: %s\n' "$status"
+          if [[ "$status" == 0 ]]; then
+            curl --fail --silent --show-error --max-time 10 \
+              http://127.0.0.1:8004/api/v1/health >"$work/health.json"
+            echo 'PASS: actual evidence-service listener responds after Compose startup'
+            exit 0
+          fi
+          # Report only fixed classifications. Never print raw service logs,
+          # container environment, connection strings, or credential material.
+          if docker compose logs --no-color --tail 100 evidence-service >"$work/evidence.log" 2>&1; then
+            python3 - "$work/evidence.log" <<'PY'
+          import pathlib
+          import sys
+          content = pathlib.Path(sys.argv[1]).read_text(errors="replace").lower()
+          rules = {
+              "postgres-tls-unavailable": ("ssl is not enabled on the server", "server does not support ssl"),
+              "postgres-authentication-rejected": ("password authentication failed", "no pg_hba.conf entry"),
+              "postgres-connectivity-failure": ("connection refused", "no such host", "connection timed out"),
+              "database-open-failure": ("open configured certificate database",),
+              "database-ping-failure": ("configured certificate database unavailable",),
+              "schema-initialization-failure": ("initialize certificate database schema",),
+              "storage-initialization-failure": ("prepare evidence storage directory",),
+              "trust-root-initialization-failure": ("load configured evidence jwks", "invalid configured evidence jwks"),
+              "signer-initialization-failure": ("configured certificate signer unavailable",),
+          }
+          matched = [name for name, terms in rules.items() if any(term in content for term in terms)]
+          print("Evidence startup classifications: " + (", ".join(matched) if matched else "unclassified"))
+          PY
+          else
+            echo 'Evidence-service diagnostics unavailable'
+          fi
+          for service in postgres evidence-service; do
+            if id="$(docker compose ps --all --quiet "$service")" && [[ "$id" =~ ^[0-9a-f]{12,64}$ ]]; then
+              printf '%s state/exit code: ' "$service"
+              docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$id"
+            else
+              printf '%s container state unavailable\n' "$service"
+            fi
+          done
+          exit "$status"
+      - name: Remove disposable Compose resources
+        if: always()
+        shell: bash
+        run: docker compose down --volumes --remove-orphans
