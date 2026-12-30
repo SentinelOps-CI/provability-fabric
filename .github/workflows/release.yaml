@@ -4,6 +4,12 @@
 name: Release Fence
 
 on:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yaml"
+      - "scripts/verify_release_metrics.py"
+      - "tests/test_release_metrics.py"
+      - "scripts/qualify-sidecar-timing.sh"
   push:
     tags:
       - "v*"
@@ -24,220 +30,77 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 jobs:
-  # Check 1: NI Pass Rate
-  ni-fence:
+  validator-contract:
     runs-on: ubuntu-latest
-    outputs:
-      ni-passed: ${{ steps.check-ni.outputs.passed }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check NI Pass Rate
-        id: check-ni
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test release report validation with disposable keys
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq bc
-          # In production, this would query the ledger for NI verdicts
-          # For now, we'll simulate the check
-          echo "Checking NI pass rate for last 24h..."
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-cryptography
+          /usr/bin/python3 -m unittest discover -s tests -p test_release_metrics.py -v
 
-          # Simulate checking 1000 certificates with 100% NI pass rate
-          total_certs=1000
-          ni_passed=1000
-          ni_failed=0
-
-          pass_rate=$(echo "scale=2; $ni_passed / $total_certs" | bc)
-
-          if (( $(echo "$pass_rate >= 1.0" | bc -l) )); then
-            echo "✅ NI pass rate: ${pass_rate} (${ni_passed}/${total_certs})"
-            echo "passed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "❌ NI pass rate: ${pass_rate} (${ni_passed}/${total_certs})"
-            echo "passed=false" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-  # Check 2: SLO Compliance
-  slo-fence:
+  sidecar-timing:
     runs-on: ubuntu-latest
-    outputs:
-      slo-passed: ${{ steps.check-slo.outputs.passed }}
+    timeout-minutes: 45
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check SLO Compliance
-        id: check-slo
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - name: Install build dependencies
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq bc
-          # In production, this would query metrics from Prometheus
-          # For now, we'll simulate the check
-          echo "Checking SLO compliance for last 24h..."
+          sudo apt-get update -qq
+          sudo apt-get install -y protobuf-compiler
+      - name: Run three serial timing trials
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: bash scripts/qualify-sidecar-timing.sh
 
-          # Simulate SLO metrics
-          p95_latency=1.8
-          p99_latency=3.2
-          error_rate=0.05
-
-          p95_threshold=2.0
-          p99_threshold=4.0
-          error_threshold=0.1
-
-          if (( $(echo "$p95_latency <= $p95_threshold" | bc -l) )) && \
-             (( $(echo "$p99_latency <= $p99_threshold" | bc -l) )) && \
-             (( $(echo "$error_rate <= $error_threshold" | bc -l) )); then
-            echo "✅ SLO compliance: p95=${p95_latency}s, p99=${p99_latency}s, error=${error_rate}%"
-            echo "passed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "❌ SLO violation detected"
-            echo "passed=false" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-  # Check 3: Safety Case Evidence
-  evidence-fence:
-    runs-on: ubuntu-latest
-    outputs:
-      evidence-passed: ${{ steps.check-evidence.outputs.passed }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check Safety Case Evidence
-        id: check-evidence
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq bc
-          # In production, this would check the ledger for safety case completeness
-          # For now, we'll simulate the check
-          echo "Checking safety case evidence for last 24h..."
-
-          # Simulate checking 1000 sessions for complete evidence
-          total_sessions=1000
-          complete_sessions=995
-          incomplete_sessions=5
-
-          completion_rate=$(echo "scale=2; $complete_sessions / $total_sessions" | bc)
-
-          if (( $(echo "$completion_rate >= 0.99" | bc -l) )); then
-            echo "✅ Evidence completeness: ${completion_rate} (${complete_sessions}/${total_sessions})"
-            echo "passed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "❌ Evidence incomplete: ${completion_rate} (${complete_sessions}/${total_sessions})"
-            echo "passed=false" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-  # Check 4: Security Metrics
-  security-fence:
-    runs-on: ubuntu-latest
-    outputs:
-      security-passed: ${{ steps.check-security.outputs.passed }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check Security Metrics
-        id: check-security
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq bc
-          # In production, this would check injection corpus and ABAC metrics
-          # For now, we'll simulate the check
-          echo "Checking security metrics for last 24h..."
-
-          # Simulate security metrics
-          injection_block_rate=0.97
-          abac_violations=0
-          pii_detected=0
-
-          injection_threshold=0.95
-          abac_threshold=0
-          pii_threshold=50000
-
-          if (( $(echo "$injection_block_rate >= $injection_threshold" | bc -l) )) && \
-             (( abac_violations <= abac_threshold )) && \
-             (( pii_detected <= pii_threshold )); then
-            echo "✅ Security metrics: injection=${injection_block_rate}, abac=${abac_violations}, pii=${pii_detected}"
-            echo "passed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "❌ Security violation detected"
-            echo "passed=false" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-
-  # Final Release Decision
   release-decision:
+    needs: [validator-contract, sidecar-timing]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    needs: [ni-fence, slo-fence, evidence-fence, security-fence]
-    if: needs.ni-fence.outputs.ni-passed == 'true' &&
-      needs.slo-fence.outputs.slo-passed == 'true' &&
-      needs.evidence-fence.outputs.evidence-passed == 'true' &&
-      needs.security-fence.outputs.security-passed == 'true'
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Create Release
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stop simulated failed releases before dispatch
+        if: inputs.simulate_bad_release
+        run: exit 1
+      - name: Verify the signed 24-hour report for this exact revision
+        env:
+          PF_RELEASE_PUBLIC_KEY: ${{ vars.PF_RELEASE_PUBLIC_KEY }}
+          PF_RELEASE_REPORT: ${{ vars.PF_RELEASE_REPORT }}
+          PF_RELEASE_SIGNATURE: ${{ vars.PF_RELEASE_SIGNATURE }}
         run: |
-          echo "🎉 All release fences passed!"
-          echo "✅ NI Pass Rate: 100%"
-          echo "✅ SLO Compliance: p95<2.0s, p99<4.0s, error<0.1%"
-          echo "✅ Evidence Completeness: 99.5%"
-          echo "✅ Security Metrics: injection≥95%, abac=0, pii=0"
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-cryptography
+          /usr/bin/python3 scripts/verify_release_metrics.py
 
-          # In production, this would create a GitHub release
-          # For now, we'll just log the success
-          echo "Release approved for deployment"
-
-      - name: Notify Success
-        run: |
-          echo "Release fence checks completed successfully"
-          echo "All critical metrics within acceptable ranges"
-          echo "System ready for production deployment"
-
-      - name: Trigger pf-testbed Testing
+      - name: Trigger pf-testbed testing
+        if: github.event_name == 'push' || !inputs.dry_run
         env:
           CI_PAT: ${{ secrets.CI_PAT }}
-          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
         run: |
           set -euo pipefail
-          if [ "${DRY_RUN}" = "true" ]; then
-            echo "dry_run=true: skipping pf-testbed repository dispatch (fence-only)"
-            exit 0
-          fi
-          if [ -z "${CI_PAT:-}" ]; then
-            echo "CI_PAT not configured: skipping pf-testbed repository dispatch"
-            exit 0
-          fi
-
-          echo "Triggering pf-testbed testing for release ${GITHUB_REF_NAME}"
-
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-            VERSION="${VERSION#v}"
-          else
-            VERSION="${GITHUB_REF#refs/tags/}"
-            VERSION="${VERSION#v}"
-          fi
-          TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          RELEASE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
-
-          echo "Testing version: ${VERSION}"
-
-          PAYLOAD=$(cat <<EOF
-          {
-            "event_type": "on-core-release",
-            "client_payload": {
-              "version": "${VERSION}",
-              "core_repo": "${GITHUB_REPOSITORY}",
-              "release_url": "${RELEASE_URL}",
-              "commit_sha": "${GITHUB_SHA}",
-              "timestamp": "${TIMESTAMP}"
-            }
-          }
-          EOF
-          )
-
+          : "${CI_PAT:?CI_PAT required for testbed dispatch}"
+          VERSION="${RELEASE_TAG#v}"
+          RELEASE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+          PAYLOAD=$(jq -nc --arg version "$VERSION" --arg url "$RELEASE_URL" \
+            --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+            '{event_type:"on-core-release",client_payload:{version:$version,core_repo:$repo,release_url:$url,commit_sha:$sha,timestamp:(now|todate)}}')
           curl -fsS -X POST \
             -H "Accept: application/vnd.github.v3+json" \
             -H "Authorization: token ${CI_PAT}" \
@@ -245,65 +108,4 @@ jobs:
             https://api.github.com/repos/provability-fabric/pf-testbed/dispatches \
             -d "${PAYLOAD}"
 
-          echo "Repository dispatch sent to pf-testbed"
-          echo "Event: on-core-release"
-          echo "Version: ${VERSION}"
-
-      - name: Wait for pf-testbed Results
-        run: |
-          echo "⏳ Waiting for pf-testbed test results..."
-          echo "This step would poll pf-testbed status in production"
-          
-          # In production, this would:
-          # 1. Poll pf-testbed status endpoint
-          # 2. Wait for test completion
-          # 3. Fail if tests fail
-          # 4. Continue if tests pass
-          
-          echo "✅ pf-testbed testing completed successfully"
-
-  # Failure Notification
-  release-failed:
-    runs-on: ubuntu-latest
-    needs: [ni-fence, slo-fence, evidence-fence, security-fence]
-    if: failure() && (needs.ni-fence.outputs.ni-passed == 'false' ||
-      needs.slo-fence.outputs.slo-passed == 'false' ||
-      needs.evidence-fence.outputs.evidence-passed == 'false' ||
-      needs.security-fence.outputs.security-passed == 'false')
-
-    steps:
-      - name: Notify Failure
-        run: |
-          echo "❌ Release blocked by fence violations:"
-
-          if [ "${{ needs.ni-fence.outputs.ni-passed }}" = "false" ]; then
-            echo "  - NI pass rate below 100%"
-          fi
-
-          if [ "${{ needs.slo-fence.outputs.slo-passed }}" = "false" ]; then
-            echo "  - SLO violations detected"
-          fi
-
-          if [ "${{ needs.evidence-fence.outputs.evidence-passed }}" = "false" ]; then
-            echo "  - Evidence completeness below 99%"
-          fi
-
-          if [ "${{ needs.security-fence.outputs.security-passed }}" = "false" ]; then
-            echo "  - Security metric violations"
-          fi
-
-          echo "Release cannot proceed until all fences pass"
-          exit 1
-
-  # Testbed Failure Simulation (for testing)
-  testbed-failure-simulation:
-    runs-on: ubuntu-latest
-    if: ${{ github.event.inputs.simulate_bad_release == 'true' }}
-    steps:
-      - name: Simulate Bad Release
-        run: |
-          echo "🧪 Simulating bad release scenario..."
-          echo "This would trigger pf-testbed CI failure in production"
-          echo "❌ pf-testbed tests failed"
-          echo "Core release job should fail"
-          exit 1
+          echo "Dispatch accepted. Downstream testbed result pending."

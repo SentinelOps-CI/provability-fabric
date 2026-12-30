@@ -73,6 +73,34 @@ X-PF-Total-ms: 1245
 - **Component Budgets**: All within limits (blocking)
 - **CI Job**: [release-fence](/.github/workflows/release.yaml)
 
+### Signed release report
+
+The release workflow verifies the exact UTF-8 bytes of a production metrics
+report signed by the external collector. Provision the raw Ed25519 public key
+as `PF_RELEASE_PUBLIC_KEY` and supply the report and detached signature as
+`PF_RELEASE_REPORT` and `PF_RELEASE_SIGNATURE`. These three Actions variables
+use standard padded base64. Keep the signing key with the collector. Limit
+access to the verification key configuration independently of report generation.
+
+Each report is a JSON object with the following fields. Include all fields
+exactly once. No fixture or default values are supplied at release time.
+
+| Fields | Meaning |
+| --- | --- |
+| `schema`, `repository`, `sha`, `version` | `pf-release/v1`, owner/repository, full Git commit and v-prefixed release tag |
+| `start`, `end` | UTC epoch seconds covering 24 hours, ending within one hour before validation |
+| `certificates`, `ni_passed` | All observed certificates must pass non-interference checks |
+| `requests`, `errors`, `p95_ms`, `p99_ms` | End-to-end counts and integer latency percentiles in milliseconds, rounded up |
+| `component_ms` | Object containing peak observed milliseconds for `plan`, `retrieval`, `policy`, `egress` and `replay` |
+| `sessions`, `complete_sessions` | At least 99% of sessions have complete evidence |
+| `injection_cases`, `blocked_cases`, `abac_violations`, `pii_detected` | Existing limits of at least 95% blocked, zero ABAC violations and at most 50,000 PII detections |
+
+Counts are nonnegative integers. Empty populations fail. A dry run still
+checks the signed report. The collector is responsible for data coverage
+and provenance. Dispatch acceptance leaves the downstream result pending.
+Release signing, live KMS qualification and representative timing evidence
+remain separate requirements.
+
 ## Monitoring and Alerting
 
 ### Grafana Dashboards
