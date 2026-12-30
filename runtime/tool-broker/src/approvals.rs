@@ -459,6 +459,14 @@ impl ApprovalManager {
 mod tests {
     use super::*;
 
+    #[test]
+    fn malformed_and_elapsed_deadlines_fail_closed() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        assert!(approval_expired("invalid", now));
+        assert!(approval_expired("1970-01-01T01:00:00+01:00", now));
+        assert!(!approval_expired("1970-01-01T00:00:00.001Z", now));
+    }
+
     #[tokio::test]
     async fn test_create_approval_request() {
         let config = ApprovalConfig::default();

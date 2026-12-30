@@ -82,6 +82,9 @@ jobs:
         with:
           key-suffix: "-workspace-libs"
 
+      - name: Test generated Rust SDK and client bindings
+        run: cargo test --locked -p provability-fabric-core-sdk-rust
+
       - name: Test workspace libraries
         env:
           FULL: ${{ needs.resolve.outputs.full_workspace }}

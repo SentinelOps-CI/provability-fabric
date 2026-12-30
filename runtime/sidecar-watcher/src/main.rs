@@ -588,16 +588,18 @@ impl Watcher {
     async fn sign_with_kms(&self, data: &str) -> Result<String> {
         let start_time = Instant::now();
 
+        let token = env::var("ATTESTATION_TOKEN")?;
+        let claims: serde_json::Value = serde_json::from_str(&token)?;
         let request_body = serde_json::json!({
             "operation": "sign",
             "key_id": self.signing_key_id,
             "data": data,
             "attestation_token": {
-                "token": std::env::var("ATTESTATION_TOKEN").unwrap_or_else(|_| "test-attestation-token".to_string()),
+                "token": token,
                 "pod_identity": self.tenant_id,
                 "policy_hash": self.spec_sig,
-                "timestamp": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
-                "signature": std::env::var("ATTESTATION_SIG").unwrap_or_else(|_| "test-attestation-sig".to_string())
+                "timestamp": claims["timestamp"],
+                "signature": env::var("ATTESTATION_SIG")?
             }
         });
 

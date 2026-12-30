@@ -1,17 +1,17 @@
 //! gRPC client implementations for Provability Fabric Core services
 
-use tonic::transport::{Channel, Endpoint};
 use tonic::metadata::MetadataValue;
 use tonic::service::{interceptor::InterceptedService, Interceptor};
+use tonic::transport::{Channel, Endpoint};
 
 pub type ClientTransport = InterceptedService<Channel, AuthInterceptor>;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::generated::{
-    policy_kernel_service_client::PolicyKernelServiceClient,
     access_receipt_service_client::AccessReceiptServiceClient,
     egress_firewall_service_client::EgressFirewallServiceClient,
+    policy_kernel_service_client::PolicyKernelServiceClient,
     safety_case_service_client::SafetyCaseServiceClient,
 };
 
@@ -29,14 +29,21 @@ impl AuthInterceptor {
         let mut value = MetadataValue::try_from(format!("Bearer {}", token))
             .map_err(|_| Error::invalid_argument("Invalid bearer token"))?;
         value.set_sensitive(true);
-        Ok(Self { auth_token: Some(value) })
+        Ok(Self {
+            auth_token: Some(value),
+        })
     }
 }
 
 impl Interceptor for AuthInterceptor {
-    fn call(&mut self, mut request: tonic::Request<()>) -> std::result::Result<tonic::Request<()>, tonic::Status> {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> std::result::Result<tonic::Request<()>, tonic::Status> {
         if let Some(token) = &self.auth_token {
-            request.metadata_mut().insert("authorization", token.clone());
+            request
+                .metadata_mut()
+                .insert("authorization", token.clone());
         }
         Ok(request)
     }
@@ -57,7 +64,10 @@ impl PolicyKernelClient {
             .connect()
             .await?;
 
-        let client = PolicyKernelServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None });
+        let client = PolicyKernelServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor { auth_token: None },
+        );
         Ok(Self { client })
     }
 
@@ -69,7 +79,8 @@ impl PolicyKernelClient {
             .connect()
             .await?;
 
-        let client = PolicyKernelServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
+        let client =
+            PolicyKernelServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
         Ok(Self { client })
     }
 
@@ -99,7 +110,10 @@ impl AccessReceiptClient {
             .connect()
             .await?;
 
-        let client = AccessReceiptServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None });
+        let client = AccessReceiptServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor { auth_token: None },
+        );
         Ok(Self { client })
     }
 
@@ -111,7 +125,10 @@ impl AccessReceiptClient {
             .connect()
             .await?;
 
-        let client = AccessReceiptServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
+        let client = AccessReceiptServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor::new(auth_token)?,
+        );
         Ok(Self { client })
     }
 
@@ -141,7 +158,10 @@ impl EgressFirewallClient {
             .connect()
             .await?;
 
-        let client = EgressFirewallServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None });
+        let client = EgressFirewallServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor { auth_token: None },
+        );
         Ok(Self { client })
     }
 
@@ -153,7 +173,10 @@ impl EgressFirewallClient {
             .connect()
             .await?;
 
-        let client = EgressFirewallServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
+        let client = EgressFirewallServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor::new(auth_token)?,
+        );
         Ok(Self { client })
     }
 
@@ -183,7 +206,10 @@ impl SafetyCaseClient {
             .connect()
             .await?;
 
-        let client = SafetyCaseServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None });
+        let client = SafetyCaseServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor { auth_token: None },
+        );
         Ok(Self { client })
     }
 
@@ -195,7 +221,8 @@ impl SafetyCaseClient {
             .connect()
             .await?;
 
-        let client = SafetyCaseServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
+        let client =
+            SafetyCaseServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
         Ok(Self { client })
     }
 
@@ -309,12 +336,17 @@ impl ClientBuilder {
         let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(self.config.request_timeout)
             .connect_timeout(self.config.connect_timeout)
-            .connect().await?;
-        let mut client = PolicyKernelServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None })
-            .max_decoding_message_size(self.config.max_message_size)
-            .max_encoding_message_size(self.config.max_message_size);
+            .connect()
+            .await?;
+        let mut client = PolicyKernelServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor { auth_token: None },
+        )
+        .max_decoding_message_size(self.config.max_message_size)
+        .max_encoding_message_size(self.config.max_message_size);
         if self.config.enable_compression {
-            client = client.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            client = client
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                 .send_compressed(tonic::codec::CompressionEncoding::Gzip);
         }
         Ok(PolicyKernelClient { client })
@@ -325,12 +357,17 @@ impl ClientBuilder {
         let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(self.config.request_timeout)
             .connect_timeout(self.config.connect_timeout)
-            .connect().await?;
-        let mut client = AccessReceiptServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None })
-            .max_decoding_message_size(self.config.max_message_size)
-            .max_encoding_message_size(self.config.max_message_size);
+            .connect()
+            .await?;
+        let mut client = AccessReceiptServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor { auth_token: None },
+        )
+        .max_decoding_message_size(self.config.max_message_size)
+        .max_encoding_message_size(self.config.max_message_size);
         if self.config.enable_compression {
-            client = client.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            client = client
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                 .send_compressed(tonic::codec::CompressionEncoding::Gzip);
         }
         Ok(AccessReceiptClient { client })
@@ -341,12 +378,17 @@ impl ClientBuilder {
         let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(self.config.request_timeout)
             .connect_timeout(self.config.connect_timeout)
-            .connect().await?;
-        let mut client = EgressFirewallServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None })
-            .max_decoding_message_size(self.config.max_message_size)
-            .max_encoding_message_size(self.config.max_message_size);
+            .connect()
+            .await?;
+        let mut client = EgressFirewallServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor { auth_token: None },
+        )
+        .max_decoding_message_size(self.config.max_message_size)
+        .max_encoding_message_size(self.config.max_message_size);
         if self.config.enable_compression {
-            client = client.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            client = client
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                 .send_compressed(tonic::codec::CompressionEncoding::Gzip);
         }
         Ok(EgressFirewallClient { client })
@@ -357,12 +399,17 @@ impl ClientBuilder {
         let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(self.config.request_timeout)
             .connect_timeout(self.config.connect_timeout)
-            .connect().await?;
-        let mut client = SafetyCaseServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None })
-            .max_decoding_message_size(self.config.max_message_size)
-            .max_encoding_message_size(self.config.max_message_size);
+            .connect()
+            .await?;
+        let mut client = SafetyCaseServiceClient::with_interceptor(
+            channel,
+            AuthInterceptor { auth_token: None },
+        )
+        .max_decoding_message_size(self.config.max_message_size)
+        .max_encoding_message_size(self.config.max_message_size);
         if self.config.enable_compression {
-            client = client.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            client = client
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                 .send_compressed(tonic::codec::CompressionEncoding::Gzip);
         }
         Ok(SafetyCaseClient { client })

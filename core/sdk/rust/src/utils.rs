@@ -230,7 +230,7 @@ pub fn parse_bytes(bytes_str: &str) -> Result<u64> {
     let number: f64 = number_str.parse()
         .map_err(|_| Error::invalid_argument("Invalid number format"))?;
     
-    let multiplier = match unit.to_uppercase().as_str() {
+    let multiplier: u64 = match unit.trim().to_uppercase().as_str() {
         "B" | "" => 1,
         "KB" => 1024,
         "MB" => 1024 * 1024,
@@ -265,7 +265,11 @@ pub fn truncate_string(s: &str, max_length: usize) -> String {
     if s.len() <= max_length {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_length - 3])
+        if max_length <= 3 {
+            return ".".repeat(max_length);
+        }
+        let end = s.floor_char_boundary(max_length - 3);
+        format!("{}...", &s[..end])
     }
 }
 
@@ -408,6 +412,14 @@ mod tests {
     }
 
     #[test]
+    fn accepts_supported_timestamp_encodings() {
+        assert!(validate_timestamp("2026-01-02T03:04:05.001Z"));
+        assert!(validate_timestamp("Fri, 02 Jan 2026 03:04:05 +0000"));
+        assert!(validate_timestamp("0"));
+        assert!(!validate_timestamp("2026-02-31T03:04:05Z"));
+    }
+
+    #[test]
     fn test_parse_duration() {
         assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
         assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1800));
@@ -444,6 +456,8 @@ mod tests {
     fn test_truncate_string() {
         assert_eq!(truncate_string("Hello World", 8), "Hello...");
         assert_eq!(truncate_string("Short", 10), "Short");
+        assert_eq!(truncate_string("école", 4), "...");
+        assert_eq!(truncate_string("text", 0), "");
     }
 
     #[test]
@@ -473,13 +487,13 @@ mod tests {
     async fn test_retry_with_backoff() {
         let mut attempts = 0;
         let result = retry_with_backoff(
-            || async {
+            || {
                 attempts += 1;
-                if attempts < 3 {
+                std::future::ready(if attempts < 3 {
                     Err("temporary failure")
                 } else {
                     Ok("success")
-                }
+                })
             },
             3,
             Duration::from_millis(10),

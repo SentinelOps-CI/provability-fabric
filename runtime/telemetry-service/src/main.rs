@@ -305,18 +305,13 @@ async fn handle_request(
     match (method.as_str(), path) {
         ("POST", "/telemetry/collect") => {
             let body_bytes = Bytes::from_request(req, &()).await?;
-            let telemetry_data: TelemetryData = serde_json::from_slice(&body_bytes)
-                .unwrap_or_else(|_| TelemetryData {
-                    time_to_first_cert_samples: Vec::new(),
-                    replay_total_tests: 0,
-                    replay_passed_tests: 0,
-                    latency_samples: Vec::new(),
-                    cert_issuance_total: 0,
-                    cert_issuance_failures: 0,
-                    tenant_id_hash: String::new(),
-                    timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64,
-                    version: "1.0".to_string(),
-                });
+            let Ok(telemetry_data) = serde_json::from_slice::<TelemetryData>(&body_bytes) else {
+                return Ok(Response::builder()
+                    .status(400)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"success":false,"message":"Invalid telemetry payload"}"#))
+                    .expect("static response"));
+            };
 
             match service.collect_telemetry(telemetry_data).await {
                 Ok(response) => {
@@ -393,4 +388,21 @@ async fn main() -> Result<()> {
     info!("Telemetry Service listening on {}", addr);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn reject_invalid_or_oversized_samples() {
+        let service = Arc::new(TelemetryService::new());
+        let post = |body| Request::post("/telemetry/collect").body(body).unwrap();
+        let reply = handle_request(post(Body::from("{}")), service.clone()).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        let rejection = handle_request(post(Body::from(vec![0_u8; 2 * 1024 * 1024 + 1])), service)
+            .await.unwrap_err();
+        assert_eq!(rejection.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }
