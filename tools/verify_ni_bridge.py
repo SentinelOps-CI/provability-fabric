@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
-NI Bridge Verification Script
+Check flat NI reference records against the policy sources in this checkout.
 
-This script verifies that the runtime's local checks match the proof
-preconditions required by Theorem ni-bridge. It checks N random certificates
-against hashes and acceptance conditions to ensure the bridge guarantee holds.
+This does not authenticate a certificate, replay event labels, or check a
+deployed PAB. Use the egress certificate verifier for that distinct format.
 
 Usage:
     python tools/verify_ni_bridge.py [--num-certs N] [--strict] [--verbose]
@@ -32,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 
 class NIBridgeVerifier:
-    """Verifies NI bridge guarantees in certificates"""
+    """Check recorded decisions and source identities for consistency."""
 
     def __init__(self, strict_mode: bool = True, verbose: bool = False):
         self.strict_mode = strict_mode
@@ -49,56 +48,25 @@ class NIBridgeVerifier:
         self.expected_hashes = self._load_expected_hashes()
 
     def _load_expected_hashes(self) -> Dict[str, str]:
-        """Load expected proof hashes from files"""
-        hashes = {}
+        """Hash exact bytes, including line endings, as in Rust ProofHashes."""
+        def digest(path: Path) -> bytes:
+            return hashlib.sha256(path.read_bytes()).digest()
 
-        try:
-            # Policy.lean hash
-            policy_file = self.proofs_dir / "Policy.lean"
-            if policy_file.exists():
-                with open(policy_file, "r", encoding="utf-8") as f:
-                    content = f.read()
-                    hashes["policy_proof_hash"] = hashlib.sha256(
-                        content.encode()
-                    ).hexdigest()
-
-            # DFA hash (if exists)
-            dfa_file = self.repo_root / "artifact" / "dfa" / "dfa.json"
-            if dfa_file.exists():
-                with open(dfa_file, "r", encoding="utf-8") as f:
-                    content = f.read()
-                    hashes["automata_hash"] = hashlib.sha256(
-                        content.encode()
-                    ).hexdigest()
-
-            # Labeler hash (if exists)
-            labeler_file = self.repo_root / "core" / "lean-tools" / "LabelerGen.lean"
-            if labeler_file.exists():
-                with open(labeler_file, "r", encoding="utf-8") as f:
-                    content = f.read()
-                    hashes["labeler_hash"] = hashlib.sha256(
-                        content.encode()
-                    ).hexdigest()
-
-            # NI bridge theorem hash
-            ni_bridge_content = (
-                "theorem ni_bridge : ∀ (u : Principal) (a : Action) (γ : Ctx) "
-                "(monitor : NIMonitor) (prefixes : List NIPrefix), "
-                "permitD u a γ = true → "
-                "(∀ prefix ∈ prefixes, monitor.accepts_prefix prefix) → "
-                "GlobalNonInterference monitor prefixes"
-            )
-            hashes["ni_bridge_hash"] = hashlib.sha256(
-                ni_bridge_content.encode()
-            ).hexdigest()
-
-        except Exception as e:
-            logger.warning(f"Failed to load expected hashes: {e}")
-
-        return hashes
+        policy = digest(self.proofs_dir / "Policy.lean")
+        types = digest(self.repo_root / "core/lean-libs/RolePolicy/Types.lean")
+        return {
+            "policy_proof_hash": policy.hex(),
+            "automata_hash": digest(self.repo_root / "artifact/dfa/dfa.json").hex(),
+            "labeler_hash": digest(self.repo_root / "core/lean-tools/LabelerGen.lean").hex(),
+            "ni_bridge_hash": hashlib.sha256(
+                b"PF-NI-BRIDGE-1\x00" + types + policy
+            ).hexdigest(),
+        }
 
     def _get_random_certificates(self, num_certs: int) -> List[Path]:
         """Get N random certificates from the evidence directory"""
+        if num_certs <= 0:
+            raise ValueError("The sample size must be positive")
         if not self.certs_dir.exists():
             logger.error(f"Certificate directory not found: {self.certs_dir}")
             return []
@@ -163,60 +131,34 @@ class NIBridgeVerifier:
                     permit_decision in ["accept", "reject", "error"]
                 )
 
-            # Verify witness and label derivation
-            if "path_witness_ok" in cert_data:
-                verification_result["bridge_conditions"]["path_witness_ok"] = cert_data[
-                    "path_witness_ok"
-                ]
+            for field in ("path_witness_ok", "label_derivation_ok"):
+                value = cert_data.get(field)
+                verification_result["bridge_conditions"][field] = value is True
+                if not isinstance(value, bool) or (
+                    cert_data.get("permit_decision") == "accept" and not value
+                ):
+                    verification_result["errors"].append(f"Invalid decision evidence: {field}")
 
-            if "label_derivation_ok" in cert_data:
-                verification_result["bridge_conditions"]["label_derivation_ok"] = (
-                    cert_data["label_derivation_ok"]
-                )
+            epoch = cert_data.get("epoch")
+            valid_epoch = type(epoch) is int and epoch > 0
+            verification_result["bridge_conditions"]["epoch_valid"] = valid_epoch
+            if not valid_epoch:
+                verification_result["errors"].append("Expected a positive integer epoch")
 
-            # Verify epoch
-            if "epoch" in cert_data:
-                try:
-                    epoch = int(cert_data["epoch"])
-                    verification_result["bridge_conditions"]["epoch_valid"] = epoch > 0
-                except (ValueError, TypeError):
-                    verification_result["verification_passed"] = False
-                    verification_result["errors"].append(
-                        f"Invalid epoch: {cert_data['epoch']}"
-                    )
-
-            # Check for proof hashes if present
-            if "proof_hashes" in cert_data:
-                proof_hashes = cert_data["proof_hashes"]
-                hash_verification = {}
-
-                for hash_type, expected_hash in self.expected_hashes.items():
-                    if hash_type in proof_hashes:
-                        actual_hash = proof_hashes[hash_type]
-                        hash_match = actual_hash == expected_hash
-                        hash_verification[hash_type] = {
-                            "expected": expected_hash,
-                            "actual": actual_hash,
-                            "match": hash_match,
-                        }
-
-                        if not hash_match:
-                            verification_result["warnings"].append(
-                                f"Hash mismatch for {hash_type}"
-                            )
-                            if self.strict_mode:
-                                verification_result["verification_passed"] = False
-                    else:
-                        hash_verification[hash_type] = {
-                            "expected": expected_hash,
-                            "actual": "missing",
-                            "match": False,
-                        }
-                        verification_result["warnings"].append(
-                            f"Missing hash for {hash_type}"
-                        )
-
-                verification_result["hash_verification"] = hash_verification
+            proof_hashes = cert_data.get("proof_hashes", {})
+            if not isinstance(proof_hashes, dict):
+                verification_result["errors"].append("Expected a proof_hashes object")
+                proof_hashes = {}
+            for key, expected in self.expected_hashes.items():
+                actual = proof_hashes.get(key)
+                verification_result["hash_verification"][key] = {
+                    "expected": expected,
+                    "actual": actual if key in proof_hashes else "missing",
+                    "match": actual == expected,
+                }
+                if actual != expected:
+                    category = "errors" if self.strict_mode else "warnings"
+                    verification_result[category].append(f"Missing or mismatched {key}")
 
             # Check for ni_monitor status if present
             if "ni_monitor" in cert_data:
@@ -264,6 +206,20 @@ class NIBridgeVerifier:
                             global_claim == "global_non_interference"
                         )
 
+                    if self.strict_mode:
+                        if not ni_status.get("theorem_reference_correct"):
+                            verification_result["errors"].append("Expected the ni-bridge reference")
+                        if not ni_status.get("global_ni_claim_correct"):
+                            verification_result["errors"].append("Unexpected or missing NI claim")
+                        if cert_data.get("permit_decision") == "accept" and (
+                            ni_status.get("local_checks_ok") is not True
+                            or bridge_guarantee.get("proof_verification") is not True
+                        ):
+                            verification_result["errors"].append("Unconfirmed bridge checks")
+                        for key, value in self.expected_hashes.items():
+                            if bridge_guarantee.get("proof_hashes", {}).get(key) != value:
+                                verification_result["errors"].append(f"Invalid bridge {key}")
+
                 verification_result["ni_monitor_status"] = ni_status
 
             # Check for break_glass marking if present
@@ -277,6 +233,8 @@ class NIBridgeVerifier:
                     if self.strict_mode:
                         verification_result["verification_passed"] = False
 
+            if verification_result["errors"]:
+                verification_result["verification_passed"] = False
             return verification_result
 
         except Exception as e:
@@ -453,7 +411,7 @@ class NIBridgeVerifier:
 def main():
     """Main entry point"""
     parser = argparse.ArgumentParser(
-        description="Verify NI bridge guarantees in certificates",
+        description="Check sampled NI records and source references",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -499,7 +457,12 @@ Examples:
     args = parser.parse_args()
 
     # Create verifier
-    verifier = NIBridgeVerifier(strict_mode=args.strict, verbose=args.verbose)
+    if args.num_certs <= 0:
+        parser.error("--num-certs must be positive")
+    try:
+        verifier = NIBridgeVerifier(strict_mode=args.strict, verbose=args.verbose)
+    except OSError as exc:
+        parser.error(f"Cannot read the reference source files: {exc}")
 
     # Verify certificates
     verification_summary = verifier.verify_certificates(args.num_certs)

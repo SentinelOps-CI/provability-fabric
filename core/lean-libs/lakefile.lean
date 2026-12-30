@@ -23,6 +23,11 @@ lean_lib Fabric {
   roots := #[`Fabric]
 }
 
+lean_lib SampleSpec
+
+lean_lib RolePolicy where
+  roots := #[`RolePolicy.Types]
+
 lean_lib Capability {
   -- add library configuration options here
 }

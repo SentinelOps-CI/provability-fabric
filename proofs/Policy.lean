@@ -14,100 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 
+import RolePolicy.Types
+
 namespace Fabric
 
-/-- Principal represents a user, service, or agent -/
-structure Principal where
-  id : String
-  roles : List String
-  org : String
-  attributes : List (String × String)
-
-/-- Document identifier -/
-structure DocId where
-  uri : String
-  version : Nat
-
-/-- Tool represents a capability or service -/
-inductive Tool where
-  | SendEmail
-  | LogSpend
-  | LogAction
-  | NetworkCall
-  | FileRead
-  | FileWrite
-  | Custom (name : String)
-
-/-- Action represents what can be done -/
-inductive Action where
-  | Call (tool : Tool)
-  | Read (doc : DocId) (path : List String)
-  | Write (doc : DocId) (path : List String)
-  | Grant (principal : Principal) (action : Action)
-
-/-- Context contains runtime information -/
-structure Ctx where
-  session : String
-  epoch : Nat
-  attributes : List (String × String)
-  tenant : String
-  timestamp : Nat
-
-/-- Label represents security classification -/
-inductive Label where
-  | Public
-  | Internal
-  | Confidential
-  | Secret
-  | Custom (name : String)
-
-/-- Label ordering for information flow control -/
-def Label.le (l1 l2 : Label) : Prop :=
-  match l1, l2 with
-  | Label.Public, _ => True
-  | Label.Internal, Label.Public => False
-  | Label.Internal, _ => True
-  | Label.Confidential, Label.Public => False
-  | Label.Confidential, Label.Internal => False
-  | Label.Confidential, _ => True
-  | Label.Secret, Label.Public => False
-  | Label.Secret, Label.Internal => False
-  | Label.Secret, Label.Confidential => False
-  | Label.Secret, _ => True
-  | Label.Custom _, _ => False
-
-/-- Document metadata -/
-structure DocMeta where
-  label : Label
-  owner : Principal
-  acl : List (Principal × List String)
-  created_at : Nat
-  modified_at : Nat
-
-/-- World interface for document metadata and labels -/
-class World (α : Type) where
-  getLabel : α → DocId → Option Label
-  getMeta : α → DocId → Option DocMeta
-  getFieldLabel : α → DocId → List String → Option Label
-
-/-- Declassification rule -/
-structure DeclassRule where
-  principal : Principal
-  source_label : Label
-  target_label : Label
-  conditions : List (String × String)
-  expires_at : Nat
-
-/-- Check if label flows or is declassified -/
-def flowsOrDeclassified (user_label : Label) (doc_label : Label) (attributes : List (String × String)) : Bool :=
-  -- Label flows if user's label dominates document's label
-  match user_label, doc_label with
-  | _, Label.Public => true
-  | Label.Internal, Label.Internal => true
-  | Label.Confidential, Label.Internal => true
-  | Label.Confidential, Label.Confidential => true
-  | Label.Secret, _ => true
-  | _, _ => false
+/-- This predicate currently implements label dominance only. There is no
+attribute-based exception in the field policy. -/
+def flowsOrDeclassified (user_label doc_label : Label) (attributes : List (String × String)) : Bool :=
+  doc_label.flowsTo user_label
 
 /-- Check if user can read a specific field -/
 def CanReadField (u : Principal) (doc : DocId) (path : List String) (γ : Ctx) (world : World α) (w : α) : Prop :=
@@ -180,33 +94,6 @@ def permitD (u : Principal) (a : Action) (γ : Ctx) : Bool :=
   | Action.Grant _ _ =>
     u.roles.contains "admin"
 
-/-- Non-interference monitor state -/
-structure NIMonitor where
-  prefixes : List String
-  active_sessions : List String
-  violation_count : Nat
-  last_audit : Nat
-
-/-- Non-interference event -/
-structure NIEvent where
-  event_id : String
-  timestamp : Nat
-  session_id : String
-  user_id : String
-  operation : String
-  input_labels : List Label
-  output_labels : List Label
-  data_paths : List String
-
-/-- Non-interference prefix -/
-structure NIPrefix where
-  prefix_id : String
-  events : List NIEvent
-  input_label : Label
-  output_label : Label
-  created_at : Nat
-  last_updated : Nat
-
 /-- Check if a prefix violates non-interference -/
 def NIPrefix.violates_ni (pfx : NIPrefix) : Prop :=
   (∃ (event : NIEvent), List.Mem event pfx.events ∧
@@ -215,6 +102,42 @@ def NIPrefix.violates_ni (pfx : NIPrefix) : Prop :=
   (∃ (event : NIEvent), List.Mem event pfx.events ∧
     ∃ (output_label : Label), List.Mem output_label event.output_labels ∧
       ¬pfx.output_label.le output_label)
+
+/-- Executable check of both event bounds for one prefix. -/
+def NIPrefix.within_bounds (pfx : NIPrefix) : Bool :=
+  pfx.events.all fun event =>
+    event.input_labels.all (fun input => input.flowsTo pfx.input_label) &&
+    event.output_labels.all (fun output => pfx.output_label.flowsTo output)
+
+theorem NIPrefix.within_bounds_iff (pfx : NIPrefix) :
+    pfx.within_bounds = true ↔ ¬pfx.violates_ni := by
+  simp only [within_bounds, List.all_eq_true, Bool.and_eq_true]
+  constructor
+  · intro valid h
+    rcases h with ⟨event, he, input, hi, hbad⟩ | ⟨event, he, output, ho, hbad⟩
+    · exact hbad ((valid event he).1 input hi)
+    · exact hbad ((valid event he).2 output ho)
+  · intro valid event he
+    constructor
+    · intro input hi
+      exact Decidable.byContradiction fun h => valid (.inl ⟨event, he, input, hi, h⟩)
+    · intro output ho
+      exact Decidable.byContradiction fun h => valid (.inr ⟨event, he, output, ho, h⟩)
+
+/-- Ordered prefix bounds and the absence of a local violation imply that
+every recorded input flows to every recorded output, even across events.
+The bound ordering is a separate premise of this result. -/
+theorem NIPrefix.all_inputs_flow (pfx : NIPrefix)
+    (ordered : pfx.input_label.le pfx.output_label)
+    (valid : ¬pfx.violates_ni)
+    {src dst : NIEvent} (hsrc : src ∈ pfx.events) (hdst : dst ∈ pfx.events)
+    {input output : Label} (hin : input ∈ src.input_labels) (hout : output ∈ dst.output_labels) :
+    input.le output := by
+  have bounds := pfx.within_bounds_iff.mpr valid
+  simp only [within_bounds, List.all_eq_true, Bool.and_eq_true] at bounds
+  have lower : input.le pfx.input_label := (bounds src hsrc).1 input hin
+  have upper : pfx.output_label.le output := (bounds dst hdst).2 output hout
+  exact Label.le_trans lower (Label.le_trans ordered upper)
 
 /-- Non-interference monitor accepts a prefix -/
 def NIMonitor.accepts_prefix (monitor : NIMonitor) (pfx : NIPrefix) : Prop :=
@@ -232,6 +155,51 @@ def GlobalNonInterference (monitor : NIMonitor) (prefixes : List NIPrefix) : Pro
     List.Mem pfx1 prefixes → List.Mem pfx2 prefixes →
     pfx1.input_label = pfx2.input_label →
     pfx1.output_label = pfx2.output_label)
+
+/-- Reference check on the supplied snapshot. Inspect every pair of prefix
+bounds for coherence, independently of event order or prefix identifiers. -/
+def NIMonitor.check_prefixes (monitor : NIMonitor) (prefixes : List NIPrefix) : Bool :=
+  decide (monitor.active_sessions.length > 0) &&
+  decide (monitor.violation_count < 1000) &&
+  prefixes.all (fun p => p.input_label.flowsTo p.output_label && p.within_bounds) &&
+  prefixes.all (fun p => prefixes.all fun q =>
+    decide (p.input_label = q.input_label → p.output_label = q.output_label))
+
+/-- Exact specification. The active-session and count checks apply even to
+an empty snapshot. The additional ordering assumption rules out downward flow
+within a prefix even when its recorded events meet both local bounds. -/
+theorem NIMonitor.check_prefixes_iff (monitor : NIMonitor) (prefixes : List NIPrefix) :
+    monitor.check_prefixes prefixes = true ↔
+      monitor.active_sessions.length > 0 ∧ monitor.violation_count < 1000 ∧
+      (∀ p ∈ prefixes, p.input_label.le p.output_label) ∧
+      GlobalNonInterference monitor prefixes := by
+  simp only [check_prefixes, Bool.and_eq_true, decide_eq_true_eq,
+    List.all_eq_true, NIPrefix.within_bounds_iff]
+  constructor
+  · rintro ⟨⟨⟨active, count⟩, bounds⟩, coherent⟩
+    exact ⟨active, count, fun p hp => (bounds p hp).1,
+      fun p hp => ⟨active, (bounds p hp).2, count⟩,
+      fun p q hp hq => coherent p hp q hq⟩
+  · rintro ⟨active, count, ordered, accepts, coherent⟩
+    exact ⟨⟨⟨active, count⟩, fun p hp => ⟨ordered p hp, (accepts p hp).2.1⟩⟩,
+      fun p hp q hq => coherent p q hp hq⟩
+
+/-- The executable check discharges both conjuncts, including coherence. -/
+theorem NIMonitor.check_prefixes_sound (monitor : NIMonitor) (prefixes : List NIPrefix)
+    (h : monitor.check_prefixes prefixes = true) :
+    GlobalNonInterference monitor prefixes :=
+  ((monitor.check_prefixes_iff prefixes).mp h).2.2.2
+
+/-- On acceptance every recorded input flows to every recorded output of
+the same prefix, with no further assumption on the prefix bounds. -/
+theorem NIMonitor.checked_inputs_flow (monitor : NIMonitor) (prefixes : List NIPrefix)
+    (h : monitor.check_prefixes prefixes = true)
+    {p : NIPrefix} (hp : p ∈ prefixes)
+    {src dst : NIEvent} (hsrc : src ∈ p.events) (hdst : dst ∈ p.events)
+    {input output : Label} (hin : input ∈ src.input_labels) (hout : output ∈ dst.output_labels) :
+    input.le output := by
+  obtain ⟨_, _, ordered, accepts, _⟩ := (monitor.check_prefixes_iff prefixes).mp h
+  exact p.all_inputs_flow (ordered p hp) (accepts p hp).2.1 hsrc hdst hin hout
 
 /-- Soundness theorem: if permitD returns true, then Permit holds -/
 theorem soundness : ∀ (u : Principal) (a : Action) (γ : Ctx),
@@ -323,7 +291,8 @@ theorem ni_monitor_acceptance
     ∀ (pfx : NIPrefix), List.Mem pfx prefixes → monitor.accepts_prefix pfx :=
   h
 
-/-- Bridge theorem: if permitD accepts and the NI monitor accepts all prefixes, then global NI holds -/
+/-- Global NI packages monitor acceptance and an independent assumption of
+cross-prefix label coherence. The role check alone implies neither premise. -/
 theorem ni_bridge : ∀ (u : Principal) (a : Action) (γ : Ctx) (monitor : NIMonitor) (prefixes : List NIPrefix),
   permitD u a γ = true →
   (∀ (pfx : NIPrefix), List.Mem pfx prefixes → monitor.accepts_prefix pfx) →

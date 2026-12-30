@@ -29,6 +29,42 @@ research files outside these targets remain separate. The proofs concern
 the Lean definitions. Evidence about compiled services comes from their
 own build and test jobs.
 
+The standalone policy imports `RolePolicy.Types` from `core/lean-libs`.
+Its action type differs from the DSL's `Fabric.Action`, so the build
+checks those modules in separate environments. The standalone and v1
+sample specifications import `SampleSpec` and share the same per-purchase
+limit of 300. Only the DSL budget enforces a cumulative limit.
+
+## Recorded non-interference checks
+
+`Fabric.NIMonitor.check_prefixes_iff` characterizes a successful Boolean
+check on a supplied monitor snapshot. The session list must be nonempty,
+the violation count must be below 1,000 and every prefix must have ordered
+input and output bounds. Every recorded event must meet its bounds, and
+prefixes with equal input labels must have equal output labels.
+`check_prefixes_sound` establishes `GlobalNonInterference` in this model.
+`checked_inputs_flow` proves that each recorded input flows to each
+recorded output in the same prefix, including across events.
+
+The reference implementation checks every pair of prefixes. The sidecar
+records the first output seen for each input. In `tests/lean/NIFirstOutput.lean`,
+`check_eq` proves that a single pass with an abstract lookup table returns
+the same decision as the reference for every snapshot. Reordering the
+prefixes or repeating an identical prefix leaves the decision unchanged.
+This proof assumes the supplied snapshot faithfully records the events.
+It does not verify the Rust map implementation or the event collector.
+The Lean regression cases cover both sides of the violation threshold,
+inactive sessions, downward flow, individual event bounds and disagreement
+between otherwise valid prefixes.
+
+## Comparing Lean and Rust
+
+The offline check regenerates `runtime/sidecar-watcher/ni-label-order.jsonl`
+from Lean and compares it with the committed fixture. It covers the 36
+ordered pairs of four built-in labels and two distinct custom labels.
+The custom-label theorem applies to arbitrary names. The Rust comparison
+uses only those representative names.
+
 The import filter has a separate conformance check. Lean proves an exact
 membership criterion for arbitrary namespace and operation strings, then
 exports the four possible flag combinations. The offline check compares

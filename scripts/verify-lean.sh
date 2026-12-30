@@ -9,6 +9,8 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 export LEAN_PATH="$out"
 pin=$(tr -d '\r\n' < lean-toolchain)
+# Negative controls run outside this checkout, beyond Elan's directory override.
+export ELAN_TOOLCHAIN="$pin"
 version=$(lean --version)
 echo "$version"
 if [[ $version != "Lean (version ${pin##*:v},"* ]]; then
@@ -34,10 +36,20 @@ audit() {
 
 # The role policy and the DSL define distinct Fabric.Action types. Keep their
 # environments separate. Each agent and template also owns a module named Spec.
+compile core/lean-libs RolePolicy.Types
+compile core/lean-libs SampleSpec
 compile proofs Policy
 compile proofs Spec
-audit Policy
+compile tests/lean NIPrefixChecks
+compile tests/lean NIFirstOutput
+audit RolePolicy.Types Policy SampleSpec NIPrefixChecks NIFirstOutput
 audit Spec require Spec.example_theorem
+lean -DwarningAsError=true --run tests/lean/NILabelOrder.lean > "$out/ni-label-order.jsonl"
+diff -u runtime/sidecar-watcher/ni-label-order.jsonl "$out/ni-label-order.jsonl"
+compile tests/lean AdapterSyscalls
+audit AdapterSyscalls
+lean -DwarningAsError=true --run tests/lean/AdapterSyscalls.lean > "$out/syscall-names.json"
+diff -u adapters/common/syscall-names.json "$out/syscall-names.json"
 modules=(ActionDSL ActionDSL.Safety ActionDSL.Extended Budget Capability Sandbox
          Runtime.MicroInterp
          Runtime.Refinement Runtime.ResponseBound Runtime.WasiImports Runtime.ExtendedAdapter)

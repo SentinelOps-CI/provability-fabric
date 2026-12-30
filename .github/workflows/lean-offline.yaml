@@ -18,6 +18,12 @@ on:
       - "scripts/vendor-mathlib.sh"
       - "scripts/verify-lean.sh"
       - "runtime/wasm-sandbox/**"
+      - "adapters/common/**"
+      - "runtime/sidecar-watcher/ni-label-order.jsonl"
+      - "runtime/sidecar-watcher/src/ni_monitor.rs"
+      - "tools/verify_ni_bridge.py"
+      - "tests/test_ni_reference_hashes.py"
+      - "artifact/dfa/dfa.json"
       - "**/lean-toolchain"
       - ".github/workflows/lean-offline.yaml"
   pull_request:
@@ -29,6 +35,12 @@ on:
       - "scripts/vendor-mathlib.sh"
       - "scripts/verify-lean.sh"
       - "runtime/wasm-sandbox/**"
+      - "adapters/common/**"
+      - "runtime/sidecar-watcher/ni-label-order.jsonl"
+      - "runtime/sidecar-watcher/src/ni_monitor.rs"
+      - "tools/verify_ni_bridge.py"
+      - "tests/test_ni_reference_hashes.py"
+      - "artifact/dfa/dfa.json"
       - "**/lean-toolchain"
       - ".github/workflows/lean-offline.yaml"
   schedule:
@@ -86,6 +98,9 @@ jobs:
 
       - name: Rebuild policy, DSL, runtime and agent proofs and check axioms
         run: bash scripts/verify-lean.sh
+
+      - name: Verify the bundled NI source references
+        run: python3 -m unittest discover -s tests -p test_ni_reference_hashes.py
 
       - name: Compile Runtime.MicroInterp
         working-directory: core/lean-libs

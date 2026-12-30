@@ -11,8 +11,17 @@ open Lean Lean.Elab.Command
 results explicitly to detect deletion or replacement by an assumption. -/
 private def required (name : Name) : List Name :=
   match name with
+  | `RolePolicy.Types => [`Fabric.Label.le_refl, `Fabric.Label.le_trans, `Fabric.Label.custom_le_iff]
+  | `SampleSpec => [`Spec.budget_ok_iff]
+  | `AdapterSyscalls => [`AdapterSyscalls.separated, `AdapterSyscalls.separate_rules,
+      `AdapterSyscalls.file_excludes_network]
+  | `NIPrefixChecks => [`NIPrefixChecks.threshold, `NIPrefixChecks.local_bounds, `NIPrefixChecks.coherence]
+  | `NIFirstOutput => [`NIFirstOutput.scan_iff, `NIFirstOutput.check_eq, `NIFirstOutput.check_order_independent]
   | `Policy => [`Fabric.soundness, `Fabric.completeness, `Fabric.permitD_denied_iff,
-      `Fabric.read_denied_without_grant, `Fabric.field_access_evidence]
+      `Fabric.read_denied_without_grant, `Fabric.field_access_evidence,
+      `Fabric.NIPrefix.within_bounds_iff, `Fabric.NIPrefix.all_inputs_flow, `Fabric.ni_bridge,
+      `Fabric.NIMonitor.check_prefixes_iff, `Fabric.NIMonitor.check_prefixes_sound,
+      `Fabric.NIMonitor.checked_inputs_flow]
   | `ActionDSL => [`Fabric.evaluatePermission_iff, `Fabric.forbid_wins, `Fabric.deny_without_allow]
   | `ActionDSL.Safety => [`Fabric.ActionDSL.readonly_denies_write, `Fabric.ActionDSL.call_requires_tenant]
   | `ActionDSL.Extended => [`PF.ActionDSL.isAllowed_iff, `PF.ActionDSL.forbid_wins,

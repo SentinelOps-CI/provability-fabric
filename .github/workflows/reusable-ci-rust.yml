@@ -141,6 +141,14 @@ jobs:
       - name: Ledger any regression gate (F27)
         run: python scripts/count_ledger_any.py --max 20
 
+      - name: Compare the sidecar with Lean labels and independent reference hashes
+        run: |
+          set -euo pipefail
+          expected=$(python3 -c 'import json; from tools.verify_ni_bridge import NIBridgeVerifier; print(json.dumps(NIBridgeVerifier().expected_hashes))')
+          PF_NI_EXPECTED_HASHES="$expected" cargo test --locked -p sidecar-watcher --bin sidecar-watcher -- \
+            ni_monitor::tests:: deterministic_egress::tests:: privacy::epsilon_guard::tests:: \
+            dfa::tests::sparse_ids_and_named_calls dfa::tests::numeric_selectors_keep_rare_and_wide_edges
+
       - name: Curated sidecar and related crate tests
         run: |
           set -euo pipefail

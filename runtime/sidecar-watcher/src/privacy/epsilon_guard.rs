@@ -103,9 +103,7 @@ impl EpsilonGuard {
                     (None, None)
                 }
                 Err(_) => {
-                    warn!(
-                        "Kubernetes client init timed out; EpsilonGuard running in dev mode"
-                    );
+                    warn!("Kubernetes client init timed out; EpsilonGuard running in dev mode");
                     (None, None)
                 }
             };
@@ -288,6 +286,47 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn loads_namespaced_v1_config_map() -> Result<()> {
+        // Exercise the real Kubernetes client and deserializer without
+        // depending on a cluster, the caller's kubeconfig or cloud credentials.
+        let route = "/api/v1/namespaces/example/configmaps/privacy-config";
+        let app = axum::Router::new().route(
+            route,
+            axum::routing::get(|| async {
+                let config = serde_json::json!({
+                    "tenant_id": "alpha", "epsilon_limit": 1.0,
+                    "delta_limit": 0.125, "reset_period_hours": 24
+                });
+                axum::Json(serde_json::json!({
+                    "apiVersion": "v1", "kind": "ConfigMap",
+                    "metadata": {"name": "privacy-config", "namespace": "example"},
+                    "data": {"alpha": config.to_string()}
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let mut config = kube::Config::new(url.parse()?);
+        config.default_namespace = "example".to_owned();
+        let client = Client::try_from(config)?;
+        let guard = EpsilonGuard {
+            config_map_api: Some(Api::default_namespaced(client.clone())),
+            kube_client: Some(client),
+            accountants: Default::default(),
+            configs: Default::default(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), guard.load_configs()).await;
+        server.abort();
+        result??;
+        assert!(guard.check_query("alpha", 1.0, 0.125).await?);
+        assert!(!guard.check_query("alpha", 0.1, 0.01).await?);
+        assert!(guard.check_query("unknown", 0.1, 0.01).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_moments_accountant() {
         let mut accountant = MomentsAccountant::new(0.0, 0.0);
 
@@ -295,16 +334,23 @@ mod tests {
         accountant.add_query(0.1, 0.01).unwrap();
         accountant.add_query(0.2, 0.02).unwrap();
 
-        assert_eq!(accountant.epsilon, 0.3);
-        assert_eq!(accountant.delta, 0.03);
+        // The binary64 sum of the charges differs from the literal 0.3.
+        let epsilon = 0.1_f64 + 0.2;
+        let delta = 0.01_f64 + 0.02;
+        assert_eq!(accountant.epsilon, epsilon);
+        assert_eq!(accountant.delta, delta);
+        assert_eq!(accountant.queries.len(), 2);
+        assert!(accountant.is_exhausted(epsilon, 0.1));
+        assert!(accountant.is_exhausted(1.0, delta));
+        assert_eq!(accountant.remaining_budget(epsilon, delta), (0.0, 0.0));
 
         // Check budget limits
         assert!(!accountant.is_exhausted(1.0, 0.1));
         assert!(accountant.is_exhausted(0.2, 0.1));
 
         let (remaining_epsilon, remaining_delta) = accountant.remaining_budget(1.0, 0.1);
-        assert_eq!(remaining_epsilon, 0.7);
-        assert_eq!(remaining_delta, 0.07);
+        assert_eq!(remaining_epsilon, 1.0 - epsilon);
+        assert_eq!(remaining_delta, 0.1 - delta);
     }
 
     #[tokio::test]
@@ -354,7 +400,10 @@ mod tests {
         );
         drop(configs);
 
-        let _ = guard.check_query("metrics-tenant", 0.1, 0.01).await.unwrap();
+        let _ = guard
+            .check_query("metrics-tenant", 0.1, 0.01)
+            .await
+            .unwrap();
         let metrics = guard.export_metrics().await.unwrap();
         assert!(metrics.contains_key("metrics-tenant"));
     }

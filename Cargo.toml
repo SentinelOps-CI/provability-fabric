@@ -35,3 +35,7 @@ strip = "symbols"
 panic = "abort"
 
 
+# The sidecar includes timing assertions for its hot paths. Keep debug
+# assertions enabled and optimize the package under test, not its dependencies.
+[profile.test.package.sidecar-watcher]
+opt-level = 3

@@ -132,3 +132,35 @@ just up full       # → make full-up
 - Env schema: [`schemas/pf-env.schema.json`](https://github.com/SentinelOps-CI/provability-fabric/blob/main/schemas/pf-env.schema.json)
 - Contributing overview: [CONTRIBUTING.md](https://github.com/SentinelOps-CI/provability-fabric/blob/main/CONTRIBUTING.md)
 - Dev Mode (console `/dev`): [dev-mode-e4.md](../features/dev-mode-e4.md)
+
+## Sidecar and adapter checks
+
+Run the sidecar binary tests on an idle host. Cargo optimizes this package
+under the test profile with debug assertions enabled. The two wall-clock
+benchmarks retain their original limits and are sensitive to competing work.
+
+```bash
+make lean-offline
+python3 -m unittest discover -s tests -p test_ni_reference_hashes.py
+export PF_NI_EXPECTED_HASHES=$(python3 -c 'import json; from tools.verify_ni_bridge import NIBridgeVerifier; print(json.dumps(NIBridgeVerifier().expected_hashes))')
+cargo test --locked -p sidecar-watcher --bin sidecar-watcher -- --test-threads=1
+```
+
+The optional Linux x86-64 adapter filters use the system libseccomp library.
+Install its development package before compiling with the feature enabled.
+Test both CLI binaries with a disposable local file and loopback HTTP server.
+
+```bash
+cargo test --locked -p fileread-adapter -p httpget-adapter --features seccomp --bins
+cargo build --locked -p fileread-adapter -p httpget-adapter --features seccomp
+python3 tests/test_adapter_seccomp_cli.py
+```
+
+The filters apply before adapter work starts. File-read terminates on
+unlisted calls. HTTP denies them with EPERM to allow hostname resolution
+to handle unavailable facilities. It returns ENOSYS for clone3 to select
+the filtered thread creation path. New opens are constrained to read-only
+access. File-read writes are restricted to descriptors 1 and 2. HTTP needs
+networking and socket writes. Deployment must separately restrict mounted
+paths, credentials, inherited descriptors and network destinations. Default
+builds leave this opt-in feature disabled.

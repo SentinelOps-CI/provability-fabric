@@ -57,3 +57,50 @@ separate environments. Bundles also have independent modules named `Spec`.
   packages and deployment configuration. These need separate validation.
   Neither dependency versions nor the equivalence of a deployed service to a
   Lean model follows from the kernel checks.
+
+## Checking recorded information flow
+
+`NIMonitor.check_prefixes_iff` characterizes a Boolean decision on a supplied
+snapshot. It checks an active session, fewer than 1,000 violations, ordered
+prefix bounds, and the repository's `GlobalNonInterference` predicate. That
+predicate combines acceptance of every prefix with equal output bounds for
+prefixes with equal input bounds. On acceptance, `checked_inputs_flow` proves
+that every recorded input flows to every recorded output of the same prefix,
+including pairs of different events.
+
+[The single-pass model](../tests/lean/NIFirstOutput.lean) proves that a table
+retaining the first output for each input gives the same answer as the pairwise
+check, independently of traversal order. The sidecar implements that check
+with a Rust map and adds audit, monitoring, strict-mode and source-identity
+conditions. The Lean build regenerates 36 label comparisons. Rust tests check
+all of them, including two distinct custom labels. Event collection, the
+correctness of assigned labels, the Rust compiler and the map implementation
+remain outside these proofs.
+
+### Source references
+
+For the bundled NI monitor, the policy, automaton and labeler identifiers are
+SHA-256 digests of the exact bytes of `proofs/Policy.lean`,
+`artifact/dfa/dfa.json` and `core/lean-tools/LabelerGen.lean`, respectively.
+The versioned `ni_bridge_hash` is SHA-256 over the following concatenation.
+
+1. ASCII `PF-NI-BRIDGE-1` followed by a single zero byte
+2. The raw 32-byte SHA-256 digest of `core/lean-libs/RolePolicy/Types.lean`
+3. The raw 32-byte SHA-256 digest of `proofs/Policy.lean`
+
+The four output fields use lowercase hexadecimal. File line endings are
+significant. Historical records based on the previous theorem text need the
+verifier from their original revision. Check the flat monitor record format
+with `python3 tools/verify_ni_bridge.py --strict`. Its sample only checks
+reference identity and decision fields. It does not authenticate the record
+or validate the separate deployed egress certificate or PAB format.
+
+## Linux adapter profiles
+
+[AdapterSyscalls](../tests/lean/AdapterSyscalls.lean) proves that the shared
+and HTTP-specific syscall name groups are disjoint, that the shared group
+excludes the listed network operations, and that calls with separate rules
+are absent from both groups. The optional Rust profile tests compare both
+tables against the Lean export. Conditional flag and descriptor filters,
+OS syscall resolution and kernel enforcement are outside this model.
+The WASI network-silence result above does not apply to the native HTTP client.
