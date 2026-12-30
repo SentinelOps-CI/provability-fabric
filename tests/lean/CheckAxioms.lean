@@ -13,6 +13,11 @@ private def required (name : Name) : List Name :=
   match name with
   | `RolePolicy.Types => [`Fabric.Label.le_refl, `Fabric.Label.le_trans, `Fabric.Label.custom_le_iff]
   | `SampleSpec => [`Spec.budget_ok_iff]
+  | `ReplayChunks => [`ReplayChunks.open_bounded, `ReplayChunks.events_intact,
+      `ReplayChunks.bytes_conserved, `ReplayChunks.oversize_singleton]
+  | `AdapterPolicy => [`AdapterPolicy.allowed_iff, `AdapterPolicy.epoch_matches,
+      `AdapterPolicy.field_evidence_required, `AdapterPolicy.revocation_denies,
+      `AdapterPolicy.shadow_preserves_epoch]
   | `AdapterSyscalls => [`AdapterSyscalls.separated, `AdapterSyscalls.separate_rules,
       `AdapterSyscalls.file_excludes_network]
   | `NIPrefixChecks => [`NIPrefixChecks.threshold, `NIPrefixChecks.local_bounds, `NIPrefixChecks.coherence]

@@ -50,6 +50,9 @@ compile tests/lean AdapterSyscalls
 audit AdapterSyscalls
 lean -DwarningAsError=true --run tests/lean/AdapterSyscalls.lean > "$out/syscall-names.json"
 diff -u adapters/common/syscall-names.json "$out/syscall-names.json"
+compile tests/lean ReplayChunks
+compile tests/lean AdapterPolicy
+audit ReplayChunks AdapterPolicy
 modules=(ActionDSL ActionDSL.Safety ActionDSL.Extended Budget Capability Sandbox
          Runtime.MicroInterp
          Runtime.Refinement Runtime.ResponseBound Runtime.WasiImports Runtime.ExtendedAdapter)

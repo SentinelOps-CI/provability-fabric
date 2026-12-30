@@ -104,3 +104,21 @@ are absent from both groups. The optional Rust profile tests compare both
 tables against the Lean export. Conditional flag and descriptor filters,
 OS syscall resolution and kernel enforcement are outside this model.
 The WASI network-silence result above does not apply to the native HTTP client.
+
+## Adapter decisions and replay buffers
+
+[AdapterPolicy](../tests/lean/AdapterPolicy.lean) checks the decision after
+a role result, a revocation result and a current epoch have been supplied.
+When epoch validation is active, an accepted action must use the current
+epoch even in shadow mode. An active revocation precludes acceptance.
+For the current context without field evidence, any document permission
+that needs this evidence implies that shadow operation is explicitly enabled.
+
+[ReplayChunks](../tests/lean/ReplayChunks.lean) models arbitrary sequences
+of whole events with given byte sizes, timer decisions and explicit flushes.
+The input order and total byte count are preserved in the model. For a
+positive chunk target, the open buffer stays below the target and a group
+larger than the target contains exactly one oversized event. The model
+assumes successful serialization and buffer operations. It does not prove
+wire encoding or delivery. Exports group by size independently of live
+flush timing, with each chunk timestamp taken from its first event.

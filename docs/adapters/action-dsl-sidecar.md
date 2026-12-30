@@ -99,166 +99,63 @@ A comprehensive example policy demonstrates the new capabilities:
 
 ## Item 4: Sidecar Integration
 
-### Policy Adapter
+### Policy adapter
 
-A comprehensive policy adapter has been implemented that maps runtime information to policy evaluation:
+The Rust `PolicyAdapter` evaluates runtime events using a role evaluator
+implemented in Rust. The `LeanInterface` name refers to the policy model.
+The adapter does not invoke compiled Lean code.
+
+Revocation is checked first. When `epoch_validation` is enabled, the context
+epoch must equal the current permission snapshot. Both stale and future
+epochs are rejected before the enforcement mode is consulted. Enabling
+`witness_validation` or `high_assurance_mode` makes document reads and writes
+depend on field evidence. The current context supplies a session ID and
+attributes. It does not carry a trusted path witness or label derivation.
+The adapter reports both checks as unavailable for these requests.
+
+### Enforcement modes
+
+Enforce and Monitor require both the permission decision and the applicable
+evidence checks. Shadow only permits a failed decision when the runtime
+explicitly enables shadow operation. Revocations and epoch mismatches still
+reject requests. Consumers must read `allowed` for the final outcome.
+`permit_decision` records the underlying decision before mode handling.
+
+### Policy evaluation
+
+The following pseudocode describes the decision after translating an event
+to an action and context.
 
 ```rust
-pub struct PolicyAdapter {
-    config: PolicyConfig,
-    lean_interface: Option<LeanInterface>,
-    epoch_manager: EpochManager,
-    witness_validator: WitnessValidator,
+if revoked || (validate_epoch && context_epoch != current_epoch) {
+    return false;
 }
+let needs_evidence = (validate_witness || high_assurance) && document_action;
+let checks_ok = permit && !needs_evidence;
+checks_ok || (shadow && shadow_enabled)
 ```
 
-### PermitD Enforcement Hooks
-
-The sidecar now includes comprehensive enforcement hooks for every runtime event:
-
-```rust
-pub struct PermitEnforcementHook {
-    policy_adapter: PolicyAdapter,
-    enforcement_stats: EnforcementStats,
-    feature_flags: HashMap<String, bool>,
-}
-```
-
-### Event Processing
-
-The enforcement hook processes different event types with appropriate validation:
-
-- **Call Events**: Tool validation and permission checks
-- **Read Events**: Witness validation and label flow checks
-- **Write Events**: Witness validation and label derivation checks
-- **Declassify Events**: Label flow validation according to rules
-
-### Witness Validation
-
-For high-assurance mode, the sidecar validates:
-
-- **Merkle Path Witnesses**: Cryptographic proof of field access
-- **Label Derivation**: Information flow control compliance
-- **Epoch Validation**: Permission revocation tracking
-
-### Enforcement Modes
-
-The sidecar supports three enforcement modes:
-
-1. **Enforce**: Block denied actions (production mode)
-2. **Shadow**: Log but allow all actions (testing mode)
-3. **Monitor**: Log and track violations (audit mode)
-
-### Feature Flags
-
-Comprehensive feature flag system for toggling functionality:
-
-```rust
-let mut feature_flags = HashMap::new();
-feature_flags.insert("permit_enforcement".to_string(), true);
-feature_flags.insert("witness_validation".to_string(), true);
-feature_flags.insert("label_derivation".to_string(), true);
-feature_flags.insert("epoch_validation".to_string(), true);
-```
-
-## Integration Points
-
-### Runtime Event Processing
-
-The sidecar processes runtime events and enforces permitD:
-
-```rust
-pub fn process_event(&mut self, event: &RuntimeEvent) -> Result<EnforcementResult> {
-    // Evaluate permission using policy adapter
-    let permission_result = self.policy_adapter.process_event(event);
-    
-    // Update enforcement statistics
-    if permission_result.allowed {
-        self.enforcement_stats.allowed_events += 1;
-    } else {
-        self.enforcement_stats.denied_events += 1;
-        self.enforcement_stats.violations_recorded += 1;
-    }
-    
-    // Create enforcement result
-    let enforcement_result = EnforcementResult { ... };
-    
-    Ok(enforcement_result)
-}
-```
-
-### Policy Evaluation
-
-The policy adapter evaluates permissions using the Lean permitD function:
-
-```rust
-pub fn evaluate_action(
-    &mut self,
-    principal: &Principal,
-    action: &Action,
-    ctx: &Ctx,
-) -> PermissionResult {
-    // Check if principal is revoked
-    if self.epoch_manager.is_revoked(&principal.id) {
-        return PermissionResult { allowed: false, ... };
-    }
-    
-    // Validate epoch
-    if self.config.epoch_validation && ctx.epoch < self.epoch_manager.get_current_epoch() {
-        return PermissionResult { allowed: false, ... };
-    }
-    
-    // Evaluate permitD
-    let permit_allowed = if let Some(ref lean_interface) = self.lean_interface {
-        lean_interface.evaluate_permit(principal, action, ctx)
-    } else {
-        false
-    };
-    
-    // Validate witness and label derivation
-    let (path_witness_ok, label_derivation_ok) = if self.config.witness_validation {
-        // Witness validation logic
-    } else {
-        (true, true)
-    };
-    
-    // Determine final decision
-    let final_allowed = match self.config.enforcement_mode {
-        EnforcementMode::Enforce => permit_allowed && path_witness_ok && label_derivation_ok,
-        EnforcementMode::Shadow => true, // Always allow in shadow mode
-        EnforcementMode::Monitor => permit_allowed && path_witness_ok && label_derivation_ok,
-    };
-    
-    PermissionResult { ... }
-}
-```
+`tests/lean/AdapterPolicy.lean`
+models these decisions with the role result, revocation status and environment
+permission as inputs. It proves the acceptance criterion, rejection after
+revocation, equality of checked epochs, and the condition for allowing a
+document action with missing evidence. The proofs assume correct event
+translation and an accurate snapshot.
 
 ## Testing
 
-### Test Suite
+From the repository root, run the source proofs and the Rust regression cases.
 
-A comprehensive test suite has been created:
+```bash
+make lean-offline
+cargo test --locked -p sidecar-watcher --lib policy_adapter::tests::
+cargo test --locked -p sidecar-watcher --test integration_tests --test declassify_engine
+```
 
-- **ActionDSL Extension Tests**: Policy parsing, ABAC evaluation, DFA generation
-- **Sidecar Integration Tests**: PermitD evaluation, witness validation, feature flags
-
-### Test Coverage
-
-The test suite covers:
-
-- Policy parsing and validation
-- ABAC expression evaluation
-- Read/write operation definitions
-- DFA generation and structure
-- Enforcement mode behavior
-- Feature flag configuration
-- Rate limiting parameters
-- Deny-wins semantics
-- Epoch validation
-- PermitD evaluation
-- Witness validation
-- Label derivation
-- Feature flag toggling
+The tests cover matching, stale and future epochs, missing evidence for
+reads and writes, and rejection of label-widening rules. A deployment that
+accepts evidence-bearing requests still needs a trusted source of document
+proofs and an integration check for that source.
 
 ## Next Steps
 
@@ -274,19 +171,3 @@ The test suite covers:
 2. **Policy Optimization**: Efficient DFA generation for large policies
 3. **Real-time Updates**: Dynamic policy updates without restart
 4. **Advanced Witnessing**: Support for zero-knowledge proofs
-
-## Conclusion
-
-The implementation of Items 3 and 4 provides a solid foundation for:
-
-- **Comprehensive Policy Language**: Rich DSL supporting read/write operations and ABAC
-- **Runtime Enforcement**: Sidecar integration with permitD evaluation
-- **High Assurance**: Witness validation and label flow control
-- **Operational Flexibility**: Multiple enforcement modes and feature flags
-
-This implementation follows state-of-the-art software engineering practices with:
-- **Formal Verification**: Lean proofs for core properties
-- **Comprehensive Testing**: Unit and integration test coverage
-- **Modular Design**: Clean separation of concerns
-- **Performance Optimization**: Efficient DFA-based evaluation
-- **Operational Excellence**: Comprehensive monitoring and feature flags
