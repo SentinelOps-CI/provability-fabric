@@ -1,19 +1,12 @@
-/-
-  ProofBench: Property-Based Testing for Lean Proofs
-
-  Runs 10k test cases per lemma and reports counterexamples.
-  Integrates with GenTrace for trace generation and shrinking.
--/
-
+-- SPDX-License-Identifier: Apache-2.0
+import Lean.Data.HashSet
 import GenTrace
-import ActionDSL
-import Capability
-import Privacy
-import Sandbox
+import Budget
 
 namespace ProofBench
 
-/-- Configuration for proof benchmarking --/
+open GenTrace
+
 structure BenchConfig where
   testCases : Nat := 10000
   maxTraceLength : Nat := 10
@@ -21,90 +14,129 @@ structure BenchConfig where
   seed : Option Nat := none
   maxShrinkAttempts : Nat := 100
 
-/-- Property: All traces should have valid actions --/
-def validActionProperty (trace : Trace) : Bool :=
-  trace.actions.all (fun action =>
-    match action with
-    | Action.read _ => true
-    | Action.write _ _ => true
-    | Action.ifThenElse _ t f => true
-    | Action.sequence _ => true
-    | Action.parallel _ => true)
+def BenchConfig.generator (cfg : BenchConfig) : GenConfig :=
+  ⟨cfg.maxTraceLength, cfg.maxActionDepth, cfg.seed, cfg.maxShrinkAttempts⟩
 
-/-- Property: All traces should respect privacy constraints --/
-def privacyProperty (trace : Trace) : Bool :=
-  -- Simplified privacy check - in practice would check actual privacy logic
-  trace.actions.length <= 50
+/-- Decode one action per digit. Rotate the action alphabet by position
+so leading zero digits do not always give the same action. -/
+private def actionsFor (base : Nat) : Nat → Nat → List Fabric.Action
+  | 0, _ => []
+  | n+1, rank =>
+    let digit := (rank + n) % base
+    let a := if digit % 2 == 0 then Fabric.Action.SendEmail (digit / 2)
+      else Fabric.Action.LogSpend (100 * (digit / 2))
+    a :: actionsFor base n (rank / base)
 
-/-- Property: All traces should have bounded resource usage --/
-def resourceProperty (trace : Trace) : Bool :=
-  -- Simplified resource check
-  trace.actions.length <= 20
+private theorem actionsFor_length (base n rank : Nat) : (actionsFor base n rank).length = n := by
+  induction n generalizing rank <;> simp [actionsFor, *]
 
-/-- Property: All traces should be deterministic --/
-def deterministicProperty (trace : Trace) : Bool :=
-  -- Simplified determinism check
-  trace.actions.length > 0
+/-- Vary the three tools, three privacy levels and two syscalls independently
+of action generation. Interleave lengths. After exhausting the words at a
+shorter length, use the longest length and the full word index instead.
+Small user-configured domains can still repeat, so report distinct counts. -/
+def benchmarkCase (cfg : BenchConfig) (i : Nat) : Trace :=
+  let index := cfg.seed.getD 0 + i
+  let word := index / 18
+  let base := 2 * (cfg.maxActionDepth + 1)
+  let width := cfg.maxTraceLength + 1
+  let len := word % width
+  let rank := word / width
+  let actions := if len < cfg.maxTraceLength && rank < base ^ len
+    then actionsFor base len rank else actionsFor base cfg.maxTraceLength word
+  { actions
+    capability := match index % 3 with
+      | 0 => .SendEmail
+      | 1 => .LogSpend
+      | _ => .FileRead
+    level := match (index / 3) % 3 with
+      | 0 => .publicData
+      | 1 => .privateData
+      | _ => .confidential
+    syscall := if (index / 9) % 2 == 0 then .MemoryAlloc 1 else .FileRead 0 }
 
-/-- Property: All traces should respect capability constraints --/
-def capabilityProperty (trace : Trace) : Bool :=
-  -- Simplified capability check
-  trace.actions.length <= 30
+theorem benchmarkCase_bounded (cfg : BenchConfig) (i : Nat) :
+    (benchmarkCase cfg i).actions.length ≤ cfg.maxTraceLength := by
+  simp only [benchmarkCase]
+  split <;> rw [actionsFor_length]
+  · exact Nat.le_of_lt_succ (Nat.mod_lt _ (Nat.succ_pos _))
+  · exact Nat.le_refl _
 
-/-- Property: All traces should respect sandbox isolation --/
-def sandboxProperty (trace : Trace) : Bool :=
-  -- Simplified sandbox check
-  trace.actions.length <= 25
+deriving instance Hashable for Fabric.Action, Fabric.Tool, Fabric.Sys, PrivacyLevel, Trace
 
-/-- Run a single property test --/
-def runPropertyTest (name : String) (prop : Trace → Bool) (config : BenchConfig) : IO Unit := do
-  IO.println s!"🎯 Testing property: {name}"
+def distinctCount (cases : List Trace) : Nat :=
+  ((Lean.mkHashSet : Lean.HashSet Trace).insertMany cases).size
 
-  let genConfig := GenConfig.mk config.maxTraceLength config.maxActionDepth config.seed config.maxShrinkAttempts
+/-- Cases are indexed, with possible repeats. Zero requests produce no evidence. -/
+def casesFor (cfg : BenchConfig) : List Trace :=
+  (List.range cfg.testCases).map (benchmarkCase cfg)
 
-  let counterexample := GenTrace.findCounterexample prop genConfig
-  match counterexample with
-  | none =>
-    IO.println s!"✅ {name}: No counterexamples found in {config.testCases} cases"
-  | some trace =>
-    IO.println s!"❌ {name}: Found counterexample!"
-    IO.println s!"   Length: {trace.actions.length}"
-    IO.println s!"   Actions: {trace.actions}"
+theorem cases_count (cfg : BenchConfig) : (casesFor cfg).length = cfg.testCases := by
+  rw [casesFor, List.length_map, range_length]
 
-    let minimal := GenTrace.shrink trace prop genConfig
-    IO.println s!"   Minimal: {minimal.actions.length} actions"
-    IO.println s!"   Minimal actions: {minimal.actions}"
+def validActionProperty := validActionProp
+def privacyProperty := privacyRespectProp
 
-/-- Run all property tests --/
-def runAllTests (config : BenchConfig) : IO Unit := do
-  IO.println "🚀 ProofBench: Property-Based Testing for Lean Proofs"
-  IO.println "=" * 60
-  IO.println s!"📊 Configuration:"
-  IO.println s!"   Test cases: {config.testCases}"
-  IO.println s!"   Max trace length: {config.maxTraceLength}"
-  IO.println s!"   Max action depth: {config.maxActionDepth}"
-  IO.println s!"   Seed: {config.seed}"
-  IO.println s!"   Max shrink attempts: {config.maxShrinkAttempts}"
-  IO.println ""
+def resourceProperty (t : Trace) : Bool :=
+  Fabric.total_spend t.actions ≤ Fabric.defaultBudgetCfg.dailyLimit
 
-  let properties := [
-    ("Valid Actions", validActionProperty),
-    ("Privacy Constraints", privacyProperty),
-    ("Resource Bounds", resourceProperty),
-    ("Determinism", deterministicProperty),
-    ("Capability Constraints", capabilityProperty),
-    ("Sandbox Isolation", sandboxProperty)
-  ]
+theorem resource_iff (t : Trace) :
+    resourceProperty t = true ↔ Fabric.budget_ok Fabric.defaultBudgetCfg t.actions := by
+  rw [Fabric.budget_ok_iff]
+  simp [resourceProperty]
 
-  for (name, prop) in properties do
-    runPropertyTest name prop config
-    IO.println ""
+/-- Independently accumulate spend in forward order for a replay check. -/
+def replay (spent : Nat) : List Fabric.Action → Nat
+  | [] => spent
+  | .SendEmail _ :: rest => replay spent rest
+  | .LogSpend usd :: rest => replay (spent + usd) rest
 
-  IO.println "✅ All property tests completed"
+def deterministicProperty (t : Trace) : Bool := replay 0 t.actions == Fabric.total_spend t.actions
 
-/-- Main entry point --/
-def main : IO Unit := do
-  let config := BenchConfig.mk 10000 10 5 none 100
-  runAllTests config
+theorem replay_eq (spent : Nat) (xs : List Fabric.Action) :
+    replay spent xs = spent + Fabric.total_spend xs := by
+  induction xs generalizing spent with
+  | nil => rfl
+  | cons a xs ih => cases a <;> simp [replay, Fabric.total_spend, ih, Nat.add_assoc]
+
+def canUse : Fabric.Tool → Fabric.Action → Bool
+  | .SendEmail, .SendEmail _ | .LogAction, .SendEmail _ | .LogSpend, .LogSpend _ => true
+  | _, _ => false
+
+def capabilityProperty (t : Trace) : Bool := t.actions.all (canUse t.capability)
+
+theorem capability_iff (t : Trace) :
+    capabilityProperty t = true ↔ ∀ a ∈ t.actions, Fabric.CanUse t.capability a := by
+  have check (tool : Fabric.Tool) (a : Fabric.Action) :
+      canUse tool a = true ↔ Fabric.CanUse tool a := by
+    cases tool <;> cases a <;> simp [canUse, Fabric.CanUse]
+  simp only [capabilityProperty, List.all_eq_true, check]
+
+def sandboxProperty (t : Trace) : Bool :=
+  match t.syscall with
+  | .MemoryAlloc _ | .MemoryFree _ => true
+  | _ => false
+
+theorem sandbox_iff (t : Trace) :
+    sandboxProperty t = true ↔ Fabric.AllowedSyscall t.syscall := by
+  unfold sandboxProperty
+  cases t.syscall <;> simp [Fabric.AllowedSyscall]
+
+def runPropertyTest (name : String) (prop : Trace → Bool) (cfg : BenchConfig) : IO Unit := do
+  let cases := casesFor cfg
+  let failed := cases.filter fun t => !prop t
+  IO.println s!"{name} tested {cases.length}, failed {failed.length}"
+  if let some t := failed.head? then
+    IO.println s!"First failure {repr t}\nReduced failure {repr (shrink t prop cfg.generator)}"
+
+def runAllTests (cfg : BenchConfig) : IO Unit := do
+  IO.println s!"Seed {cfg.seed.getD 0}, length bound {cfg.maxTraceLength}, depth {cfg.maxActionDepth}"
+  IO.println s!"Distinct fixtures {distinctCount (casesFor cfg)} of {cfg.testCases}"
+  for (name, prop) in [("Per-spend limit", validActionProperty),
+      ("Public email fixture", privacyProperty), ("Cumulative budget", resourceProperty),
+      ("Spend replay", deterministicProperty), ("Tool permission", capabilityProperty),
+      ("Syscall permission", sandboxProperty)] do
+    runPropertyTest name prop cfg
+
+def main : IO Unit := runAllTests {}
 
 end ProofBench

@@ -7,12 +7,12 @@ package Fabric {
 
 @[default_target]
 lean_lib ActionDSL {
-  roots := #[`ActionDSL, `ActionDSL.Safety, `ActionDSL.Extended]
+  roots := #[`ActionDSL, `ActionDSL.Safety, `ActionDSL.Extended, `ActionDSL.Windows]
 }
 
 /-- Runtime micro-interpreter + ActionDSL↔DFA coupling (F33 / P4). -/
 lean_lib Runtime {
-  roots := #[`Runtime.MicroInterp, `Runtime.Refinement, `Runtime.ResponseBound, `Runtime.WasiImports, `Runtime.ExtendedAdapter]
+  roots := #[`Runtime.MicroInterp, `Runtime.Refinement, `Runtime.ResponseBound, `Runtime.WasiImports, `Runtime.ExtendedAdapter, `Runtime.Schedule]
 }
 
 lean_lib Budget {
@@ -51,6 +51,12 @@ lean_lib GenTrace {
 lean_lib Invariants {
   roots := #[`Invariants]
 }
+
+lean_lib Plan
+lean_lib ProofBench
+lean_lib ART
+lean_lib Delta where
+  roots := #[`Delta.Typing]
 
 -- ExportDFA executable
 lean_exe ExportDFA {

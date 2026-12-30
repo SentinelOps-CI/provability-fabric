@@ -1,7 +1,7 @@
 name: Lean Offline Build
 
 # Two tracks:
-# 1) lean-offline-smoke compiles policy, DSL, runtime and first-level bundles
+# 1) lean-offline-smoke checks tracked Lean sources including generated bundles
 #    without Mathlib and checks theorem dependencies.
 # 2) lean-offline-full (schedule + dispatch full=true): vendored-mathlib offline
 #    path (ActionDSL.Extended + Runtime.ExtendedAdapter). Cache keys/paths
@@ -22,6 +22,8 @@ on:
       - "runtime/sidecar-watcher/ni-label-order.jsonl"
       - "runtime/sidecar-watcher/src/ni_monitor.rs"
       - "tools/verify_ni_bridge.py"
+      - "tools/art_fetch.py"
+      - "bundles/art/*/spec.yaml"
       - "tests/test_ni_reference_hashes.py"
       - "artifact/dfa/dfa.json"
       - "**/lean-toolchain"
@@ -39,6 +41,8 @@ on:
       - "runtime/sidecar-watcher/ni-label-order.jsonl"
       - "runtime/sidecar-watcher/src/ni_monitor.rs"
       - "tools/verify_ni_bridge.py"
+      - "tools/art_fetch.py"
+      - "bundles/art/*/spec.yaml"
       - "tests/test_ni_reference_hashes.py"
       - "artifact/dfa/dfa.json"
       - "**/lean-toolchain"

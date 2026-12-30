@@ -117,8 +117,8 @@ The adapter reports both checks as unavailable for these requests.
 
 Enforce and Monitor require both the permission decision and the applicable
 evidence checks. Shadow only permits a failed decision when the runtime
-explicitly enables shadow operation. Revocations and epoch mismatches still
-reject requests. Consumers must read `allowed` for the final outcome.
+explicitly enables shadow operation. Revocations still reject requests. Epoch mismatches
+also reject requests when epoch validation is enabled. Consumers must read `allowed` for the final outcome.
 `permit_decision` records the underlying decision before mode handling.
 
 ### Policy evaluation

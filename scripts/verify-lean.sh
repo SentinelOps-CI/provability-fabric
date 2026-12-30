@@ -26,6 +26,9 @@ compile() {
     exit 1
   fi
   echo "Compiling $dir/$path.lean"
+  if [[ $dir != "$out" ]]; then
+    printf '%s\n' "${dir#./}/$path.lean" | sed 's|^\./||' >> "$out/checked"
+  fi
   mkdir -p "$(dirname "$out/$path.olean")"
   (cd "$dir" && lean -o "$out/$path.olean" "$path.lean")
 }
@@ -36,6 +39,7 @@ audit() {
 
 # The role policy and the DSL define distinct Fabric.Action types. Keep their
 # environments separate. Each agent and template also owns a module named Spec.
+compile . Fabric
 compile core/lean-libs RolePolicy.Types
 compile core/lean-libs SampleSpec
 compile proofs Policy
@@ -53,7 +57,8 @@ diff -u adapters/common/syscall-names.json "$out/syscall-names.json"
 compile tests/lean ReplayChunks
 compile tests/lean AdapterPolicy
 audit ReplayChunks AdapterPolicy
-modules=(ActionDSL ActionDSL.Safety ActionDSL.Extended Budget Capability Sandbox
+modules=(ActionDSL ActionDSL.Safety ActionDSL.Extended ActionDSL.Windows Budget Capability Sandbox
+         Plan Redaction Invariants Privacy Delta.Typing Runtime.Schedule GenTrace ProofBench
          Runtime.MicroInterp
          Runtime.Refinement Runtime.ResponseBound Runtime.WasiImports Runtime.ExtendedAdapter)
 for module in "${modules[@]}"; do
@@ -64,6 +69,34 @@ audit "${modules[@]}"
 lean -DwarningAsError=true --run tests/lean/WasiImportTables.lean > "$out/import-tables.jsonl"
 diff -u runtime/wasm-sandbox/import-tables.jsonl "$out/import-tables.jsonl"
 compile core/lean-libs Fabric
+# The compatibility wrapper shares its filename with the original exporter.
+# Give it a distinct module path to prevent it from importing itself.
+compile core/lean-libs ExportDFA
+mkdir -p "$out/lean-tools"
+lean --root=core -o "$out/lean-tools/ExportDFA.olean" core/lean-tools/ExportDFA.lean
+audit '«lean-tools».ExportDFA' require Fabric.ExportDFA.cli_forms_agree
+compile core/lean-tools LabelerGen
+audit LabelerGen
+compile tests/lean gentrace_spec
+audit gentrace_spec
+lean -DwarningAsError=true --run tests/lean/gentrace_spec.lean
+compile core/lean-libs ART
+audit ART
+# Recreate sample sources in isolation. A stale or missing fixture is a failure.
+mkdir -p "$out/generated"
+(cd "$out/generated" && python3 "$root/tools/art_fetch.py")
+for sample in "$out"/generated/bundles/art/*; do
+  name=${sample##*/}
+  for file in spec.yaml proofs/{Spec.lean,lakefile.lean,lean-toolchain}; do
+    diff -u "bundles/art/$name/$file" "$sample/$file"
+  done
+done
+for dir in bundles/art/*/proofs; do
+  name=${dir%/proofs}
+  name=${name##*/}
+  compile "$dir" Spec
+  audit Spec require "ART.${name//_/}.behavior"
+done
 compile tests/lean trace_props
 compile tests/lean capability_props
 audit trace_props capability_props
@@ -87,6 +120,22 @@ for dir in bundles/*/proofs; do
     *) audit Spec ;;
   esac
 done
+
+# Check the package descriptions as Lean sources too. This does not fetch
+# dependencies or run Lake build actions.
+for package in . core/lean-libs proofs spec-templates/v1/proofs bundles/*/proofs bundles/art/*/proofs; do
+  lean "$package/lakefile.lean"
+  printf '%s\n' "$package/lakefile.lean" | sed 's|^\./||' >> "$out/checked"
+done
+# Sources elaborated directly above as programs or under a separate module root.
+printf '%s\n' tests/lean/{CheckAxioms,NILabelOrder,WasiImportTables}.lean \
+  core/lean-tools/ExportDFA.lean >> "$out/checked"
+LC_ALL=C sort -u "$out/checked" > "$out/sources"
+if [[ -e .git ]]; then
+  git ls-files -- '*.lean' | LC_ALL=C sort > "$out/tracked"
+  diff -u "$out/tracked" "$out/sources"
+fi
+echo "Checked $(wc -l < "$out/sources") Lean source files including package descriptions"
 
 # Negative controls. An unrelated error (for example a missing import) must
 # never be mistaken for rejection of the specific invalid proof dependency.

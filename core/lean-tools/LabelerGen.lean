@@ -14,11 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 
-import Mathlib.Data.List.Basic
-import Mathlib.Data.String.Basic
-import Mathlib.Data.HashMap
-import Mathlib.Data.Json
-import Mathlib.Data.Json.Basic
+import Lean.Data.Json
+import Lean.Data.HashMap
+
+open Lean
 
 namespace PF.LabelerGen
 
@@ -27,6 +26,19 @@ inductive JsonPath where
   | Root : JsonPath
   | Field (parent : JsonPath) (name : String) : JsonPath
   | Index (parent : JsonPath) (idx : Nat) : JsonPath
+  deriving DecidableEq
+
+/-- Use dotted names for ordinary fields. Quote delimiters, empty names and
+other non-identifier fields so a literal key remains a single component. -/
+def JsonPath.render : JsonPath → String
+  | .Root => "$"
+  | .Field parent name =>
+    if !name.isEmpty && name.toList.all (fun c => c.isAlphanum || c == '_') then
+      parent.render ++ "." ++ name
+    else parent.render ++ "[" ++ (Json.str name).compress ++ "]"
+  | .Index parent i => parent.render ++ "[" ++ toString i ++ "]"
+
+instance : ToString JsonPath := ⟨JsonPath.render⟩
 
 /-- Taint rule for labeling -/
 structure TaintRule where
@@ -38,7 +50,7 @@ structure TaintRule where
 structure LabelerConfig where
   (rules : List TaintRule)
   (default_label : String)
-  (unknown_fields_mode : Bool) -- true = reject unknown fields
+  (unknown_fields_mode : Bool) -- exported metadata for consumers
 
 /-- Labeler state -/
 structure LabelerState where
@@ -46,8 +58,9 @@ structure LabelerState where
   (labels : HashMap String String)
   (witnesses : List String)
 
-/-- Generate labeler from schema and taint rules -/
-def generateLabeler (schema : Json) (rules : List TaintRule) : LabelerConfig :=
+/-- Preserve the schema parameter for callers. This tool labels by path only.
+It does not interpret schema constraints or evaluate condition strings. -/
+def generateLabeler (_schema : Json) (rules : List TaintRule) : LabelerConfig :=
   {
     rules := rules
     default_label := "untrusted"
@@ -55,41 +68,103 @@ def generateLabeler (schema : Json) (rules : List TaintRule) : LabelerConfig :=
   }
 
 /-- Apply taint rule to JSON path -/
-def applyTaintRule (rule : TaintRule) (path : JsonPath) (value : Json) : Option String :=
+def applyTaintRule (rule : TaintRule) (path : JsonPath) (_value : Json) : Option String :=
   if rule.path = path then
     some rule.label
   else
     none
 
-/-- Label JSON value with taint rules -/
-def labelJsonValue (config : LabelerConfig) (state : LabelerState) (value : Json) : LabelerState × String :=
-  match value with
-  | Json.null => (state, "untrusted")
-  | Json.bool _ => (state, "untrusted")
-  | Json.number _ => (state, "untrusted")
-  | Json.string s =>
-    -- Check if string contains JSON paths that need special handling
-    if s.contains "{" && s.contains "}" then
-      -- Potential JSON-in-string, keep as data
-      (state, "data")
-    else
-      (state, "untrusted")
-  | Json.array arr =>
-    let (new_state, labels) := arr.foldl (fun (acc_state, acc_labels) item =>
-      let (item_state, item_label) := labelJsonValue config acc_state item
-      (item_state, item_label :: acc_labels)
-    ) (state, [])
-    (new_state, "array")
-  | Json.object obj =>
-    let (new_state, labels) := obj.foldl (fun (acc_state, acc_labels) (key, value) =>
-      let new_path := JsonPath.Field acc_state.current_path key
-      let new_state := { acc_state with current_path := new_path }
-      let (item_state, item_label) := labelJsonValue config new_state value
-      (item_state, (key, item_label) :: acc_labels)
-    ) (state, [])
-    (new_state, "object")
+theorem applyTaintRule_iff (rule : TaintRule) (path : JsonPath) (value : Json) (label : String) :
+    applyTaintRule rule path value = some label ↔ rule.path = path ∧ rule.label = label := by
+  by_cases h : rule.path = path <;> simp [applyTaintRule, h]
 
-/-- Deterministic string hash as hex (Lean `hash`, not cryptographic). -/
+private def fallback (defaultLabel : String) : Json → String
+  | .arr _ => "array"
+  | .obj _ => "object"
+  | .str s => if s.contains '{' && s.contains '}' then "data" else defaultLabel
+  | _ => defaultLabel
+
+/-- Later exact path bindings override earlier ones. No suffix matching. -/
+def labelAt (config : LabelerConfig) (path : JsonPath) (value : Json) : String :=
+  let bindings := config.rules.map (fun r => (r.path, r.label))
+  bindings.foldl (fun prior rule => if rule.1 = path then rule.2 else prior)
+    (fallback config.default_label value)
+
+theorem appended_rule (config : LabelerConfig) (rule : TaintRule) (path : JsonPath) (value : Json) :
+    labelAt { config with rules := config.rules ++ [rule] } path value =
+      (applyTaintRule rule path value).getD (labelAt config path value) := by
+  by_cases h : rule.path = path <;>
+    simp [labelAt, List.foldl_append, applyTaintRule, h]
+
+/- Collect paths before updating the state. Siblings always receive the
+same parent path, and array positions start at zero for every array. -/
+mutual
+  def visit (path : JsonPath) : Json → List (JsonPath × Json)
+    | .arr ⟨xs⟩ => (path, .arr ⟨xs⟩) :: visitArray path 0 xs
+    | .obj tree => (path, .obj tree) :: visitObject path tree
+    | value => [(path, value)]
+
+  def visitArray (path : JsonPath) (i : Nat) : List Json → List (JsonPath × Json)
+    | [] => []
+    | x :: xs => visit (.Index path i) x ++ visitArray path (i+1) xs
+
+  def visitObject (path : JsonPath) : RBNode String (fun _ => Json) → List (JsonPath × Json)
+    | .leaf => []
+    | .node _ left key x right =>
+      visitObject path left ++ visit (.Field path key) x ++ visitObject path right
+end
+
+theorem visit_self (path : JsonPath) (value : Json) :
+    (path, value) ∈ visit path value := by
+  cases value with
+  | arr elems => cases elems <;> simp [visit]
+  | _ => simp [visit]
+
+/-- Every occurrence, including repeated values, has its own array index. -/
+theorem visit_array_entry (path : JsonPath) (values : List Json) (base i : Nat)
+    {value : Json} (h : values.get? i = some value) :
+    (JsonPath.Index path (base + i), value) ∈ visitArray path base values := by
+  induction values generalizing base i with
+  | nil => simp at h
+  | cons x xs ih =>
+    rw [visitArray]
+    cases i with
+    | zero =>
+      have eq : x = value := Option.some.inj h
+      subst value
+      exact List.mem_append_of_mem_left _ (visit_self _ _)
+    | succ i =>
+      rw [show base + (i + 1) = base + 1 + i from by omega]
+      exact List.mem_append_of_mem_right _ (ih (base+1) i h)
+
+/-- A binding at any position in the JSON object's tree. -/
+inductive HasField (name : String) (value : Json) : RBNode String (fun _ => Json) → Prop
+  | here {c l r} : HasField name value (.node c l name value r)
+  | left {c l k x r} : HasField name value l → HasField name value (.node c l k x r)
+  | right {c l k x r} : HasField name value r → HasField name value (.node c l k x r)
+
+theorem visit_object_entry (path : JsonPath) {tree : RBNode String (fun _ => Json)}
+    {name : String} {value : Json} (h : HasField name value tree) :
+    (JsonPath.Field path name, value) ∈ visitObject path tree := by
+  induction h with
+  | here =>
+    rw [visitObject]
+    exact List.mem_append_of_mem_left _ (List.mem_append_of_mem_right _ (visit_self _ _))
+  | left _ ih =>
+    rw [visitObject]
+    exact List.mem_append_of_mem_left _ (List.mem_append_of_mem_left _ ih)
+  | right _ ih =>
+    rw [visitObject]
+    exact List.mem_append_of_mem_right _ ih
+
+def labelJsonValue (config : LabelerConfig) (state : LabelerState) (value : Json) :
+    LabelerState × String :=
+  let labels := (visit state.current_path value).foldl (fun acc entry =>
+    acc.insert entry.1.render (labelAt config entry.1 entry.2)) state.labels
+  ({ state with labels := labels }, labelAt config state.current_path value)
+
+/-- Legacy name. Returns the decimal rendering of Lean's deterministic
+tool hash. No cryptographic guarantee is intended. -/
 def hexHash (s : String) : String :=
   toString (hash s)
 
@@ -99,12 +174,24 @@ def pairLeaves : List String → List String
   | [x] => [hexHash (x ++ "|" ++ x)]
   | x :: y :: rest => hexHash (x ++ "|" ++ y) :: pairLeaves rest
 
-/-- Pairwise-reduce leaf hashes into a Merkle root. -/
-partial def merkleRoot (leaves : List String) : String :=
-  match leaves with
+private theorem pairLeaves_le : ∀ xs, (pairLeaves xs).length ≤ xs.length
+  | [] => by simp [pairLeaves]
+  | [_] => by simp [pairLeaves]
+  | _ :: _ :: xs => by
+    have ih := pairLeaves_le xs
+    simp [pairLeaves]
+    omega
+
+/-- Pairwise reduction terminates because each nontrivial layer shrinks. -/
+def merkleRoot : List String → String
   | [] => hexHash "merkle:empty"
   | [h] => h
-  | _ => merkleRoot (pairLeaves leaves)
+  | a :: b :: xs => merkleRoot (pairLeaves (a :: b :: xs))
+termination_by xs => xs.length
+decreasing_by
+  simp_wf
+  simp only [pairLeaves, List.length_cons]
+  exact Nat.succ_lt_succ (Nat.lt_succ_of_le (pairLeaves_le _))
 
 /-- Sorted (path, label) entries from labeler state. -/
 def sortedLabelEntries (state : LabelerState) : List (String × String) :=
@@ -128,44 +215,50 @@ def generateBloomWitness (state : LabelerState) : String :=
   let bits := state.witnesses.foldl mix fromLabels
   "bloom:" ++ toString bits
 
-/-- Export labeler to JSON -/
+/-- Export the metadata without evaluating condition strings. -/
 def exportLabeler (config : LabelerConfig) : Json :=
-  Json.object [
-    ("rules", Json.array (config.rules.map (fun rule =>
-      Json.object [
-        ("path", Json.string (toString rule.path)),
-        ("label", Json.string rule.label),
-        ("condition", Json.string rule.condition)
-      ]
-    ))),
-    ("default_label", Json.string config.default_label),
-    ("unknown_fields_mode", Json.bool config.unknown_fields_mode)
-  ]
+  Json.mkObj [
+    ("rules", Json.arr (config.rules.map (fun rule => Json.mkObj [
+      ("path", .str rule.path.render), ("label", .str rule.label),
+      ("condition", .str rule.condition)])).toArray),
+    ("default_label", .str config.default_label),
+    ("unknown_fields_mode", .bool config.unknown_fields_mode)]
 
-/-- Validate labeler configuration -/
 def validateLabelerConfig (config : LabelerConfig) : Bool :=
-  -- All rules must have non-empty paths and labels
-  config.rules.all (fun rule =>
-    rule.path ≠ JsonPath.Root &&
-    rule.label ≠ "" &&
-    rule.condition ≠ ""
-  )
+  config.rules.all fun r => decide (r.path ≠ .Root ∧ r.label ≠ "" ∧ r.condition ≠ "")
 
-/-- Theorem: Labeler preserves path structure -/
-theorem labeler_preserves_path_structure
-  (config : LabelerConfig) (state : LabelerState) (value : Json) :
-  let (new_state, _) := labelJsonValue config state value
-  new_state.current_path = state.current_path := by
-  -- This follows from the fact that labelJsonValue doesn't modify the current path
-  exact (by assumption)
+theorem validateLabelerConfig_iff (config : LabelerConfig) :
+    validateLabelerConfig config = true ↔
+      ∀ r ∈ config.rules, r.path ≠ .Root ∧ r.label ≠ "" ∧ r.condition ≠ "" := by
+  simp [validateLabelerConfig, List.all_eq_true]
 
-/-- Theorem: Labeler is deterministic -/
-theorem labeler_deterministic
-  (config : LabelerConfig) (state : LabelerState) (value : Json) :
-  let result1 := labelJsonValue config state value
-  let result2 := labelJsonValue config state value
-  result1 = result2 := by
-  -- This follows from the fact that labelJsonValue is pure
-  rfl
+theorem labeler_preserves_path_structure (config : LabelerConfig) (state : LabelerState)
+    (value : Json) : (labelJsonValue config state value).1.current_path = state.current_path := rfl
+
+/-- Results depend only on bindings and the default label. Metadata is opaque. -/
+theorem labeler_deterministic (a b : LabelerConfig) (state : LabelerState) (value : Json)
+    (bindings : a.rules.map (fun r => (r.path, r.label)) = b.rules.map (fun r => (r.path, r.label)))
+    (defaults : a.default_label = b.default_label) :
+    labelJsonValue a state value = labelJsonValue b state value := by
+  simp only [labelJsonValue, labelAt, bindings, defaults]
+
+/- Executable controls for nested arrays, sibling fields, duplicate rules
+and literal delimiters in field names. -/
+private def fixture : LabelerState :=
+  let base := JsonPath.Field .Root "ctx"
+  let path := JsonPath.Index (.Field base "items") 1
+  let rules := [TaintRule.mk path "previous" "opaque", TaintRule.mk path "chosen" "opaque"]
+  let state : LabelerState := ⟨base, {}, ["prior"]⟩
+  let value := Json.mkObj [("items", .arr #[.null, .str "x"]),
+    ("items[1]", .str "literal"), ("next", .str "{}")]
+  (labelJsonValue (generateLabeler .null rules) state value).1
+
+#guard fixture.current_path.render == "$.ctx"
+#guard fixture.labels.find? "$.ctx.items[0]" == some "untrusted"
+#guard fixture.labels.find? "$.ctx.items[1]" == some "chosen"
+#guard fixture.labels.find? "$.ctx[\"items[1]\"]" == some "untrusted"
+#guard fixture.labels.find? "$.ctx.next" == some "data"
+#guard fixture.witnesses == ["prior"]
+#guard merkleRoot ["a", "b", "c"] == hexHash (hexHash "a|b" ++ "|" ++ hexHash "c|c")
 
 end PF.LabelerGen

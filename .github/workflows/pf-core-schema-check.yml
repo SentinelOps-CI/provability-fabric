@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
@@ -48,10 +48,15 @@ jobs:
             --file pf-core-ref/pf-core/examples/valid/mcp_sidecar_observation.json \
             --output /tmp/event.json
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+
       - name: Sidecar runtime_observation unit tests
         run: |
           cd runtime/sidecar-watcher
-          cargo test --lib runtime_observation
+          cargo +1.98.1 test --locked --lib runtime_observation
 
       - name: Admission audit normalize parity (PR-4)
         env:

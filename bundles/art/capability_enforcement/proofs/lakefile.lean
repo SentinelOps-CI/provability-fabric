@@ -10,4 +10,4 @@ lean_lib Spec {
   -- add library configuration options here
 }
 
-require mathlib from "../../../../vendor/mathlib"
+require Fabric from "../../../../core/lean-libs"
