@@ -58,3 +58,9 @@ opt-level = 3
 
 [profile.test.package."cbor4ii"]
 opt-level = 3
+
+[profile.test.package."crossbeam-queue"]
+opt-level = 3
+
+[profile.test.package."crossbeam-utils"]
+opt-level = 3

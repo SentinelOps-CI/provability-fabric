@@ -15,7 +15,8 @@
  */
 
 use arc_swap::ArcSwap;
-use parking_lot::{Mutex, RwLock};
+use crossbeam_queue::ArrayQueue;
+use parking_lot::RwLock;
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -23,23 +24,21 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bounded FIFO. The historical type name is retained for API compatibility.
-/// Operations serialize on one mutex. Removing an item transfers ownership
-/// to the consumer without cloning or retaining the value in a vacated slot.
+/// Bounded multi-producer, multi-consumer FIFO. Preserve the historical
+/// reserved slot, including the zero-usable-slot case (ArrayQueue requires
+/// a nonzero capacity). Values move through the queue without cloning.
 pub struct LockFreeRingBuffer<T> {
-    queue: Mutex<std::collections::VecDeque<T>>,
+    queue: Option<ArrayQueue<T>>,
     capacity: usize,
 }
 
 impl<T> LockFreeRingBuffer<T> {
-    /// Round up to a power of two and preserve the original reserved slot.
-    /// A request of zero or one therefore has no usable slots.
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity
             .checked_next_power_of_two()
             .expect("ring capacity overflow");
         Self {
-            queue: Mutex::new(std::collections::VecDeque::with_capacity(capacity - 1)),
+            queue: (capacity > 1).then(|| ArrayQueue::new(capacity - 1)),
             capacity,
         }
     }
@@ -52,23 +51,21 @@ impl<T> LockFreeRingBuffer<T> {
     /// Return the unmodified item if the queue is full.
     #[inline]
     pub fn push(&self, item: T) -> Result<(), T> {
-        let mut queue = self.queue.lock();
-        if queue.len() == self.capacity - 1 {
-            return Err(item);
+        match &self.queue {
+            Some(queue) => queue.push(item),
+            None => Err(item),
         }
-        queue.push_back(item);
-        Ok(())
     }
 
     #[inline]
     pub fn pop(&self) -> Option<T> {
-        self.queue.lock().pop_front()
+        self.queue.as_ref()?.pop()
     }
 
-    /// Snapshot under the same lock as insertion and removal.
+    /// Snapshot only. Concurrent producers and consumers can change it immediately.
     #[inline]
     pub fn len(&self) -> usize {
-        self.queue.lock().len()
+        self.queue.as_ref().map_or(0, ArrayQueue::len)
     }
 
     #[inline]

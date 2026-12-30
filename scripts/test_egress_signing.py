@@ -3,7 +3,7 @@
 """Exercise the built watcher and signing proxy with disposable local services.
 
 Run on an isolated Linux test host with ports 8082 and 9090 free. Requires
-Python 3.11+, cryptography, and OpenSSL. No production configuration is read.
+Python 3.11+, cryptography, OpenSSL, psql and a fresh loopback PostgreSQL database.
 """
 import base64
 import contextlib
@@ -13,12 +13,12 @@ import json
 import os
 import pathlib
 import socket
-import sqlite3
 import ssl
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -110,6 +110,10 @@ def check_profiles(binary, watcher, opener):
 
 
 def run(work):
+    database = os.environ["PF_TEST_KMS_FLOW_URL"]
+    endpoint = urllib.parse.urlsplit(database)
+    if endpoint.hostname != "127.0.0.1" or endpoint.path != "/pf_kms_flow" or endpoint.query:
+        raise ValueError("use a disposable loopback pf_kms_flow database")
     issuer = Ed25519PrivateKey.generate()
     provider = Ed25519PrivateKey.generate()
     wrong_key = Ed25519PrivateKey.generate()
@@ -159,7 +163,7 @@ def run(work):
             "KMS_ISSUER_PUBLIC_KEY_HEX": issuer.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex(),
             "KMS_POD_IDENTITY": "fixture-pod", "KMS_KEY_ID": "test-key",
             "KMS_POLICY_HASH": "policy", "KMS_ENDPOINT": gateway,
-            "KMS_REPLAY_DB": str(work / "grants.sqlite"),
+            "KMS_REPLAY_DATABASE_URL": database,
         }
         subprocess.run([binaries / "kms-proxy", "--init-replay-db"], env=settings,
                        timeout=10, check=True)
@@ -194,9 +198,17 @@ def run(work):
                 raise RuntimeError(f"expected one verified issuance and one rejection: {metrics}")
             print("Two distinct grants, one verified response, one rejected key, no duplicate reads")
         # Inspect the database only after the actual proxy process has exited.
-        with contextlib.closing(sqlite3.connect(settings["KMS_REPLAY_DB"])) as db:
-            if db.execute("SELECT COUNT(*) FROM reservations").fetchone() != (2,):
-                raise RuntimeError("expected two durable reservations after proxy exit")
+        count = subprocess.check_output(
+            ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-c",
+             "SELECT COUNT(*) FROM pf_kms.reservations"],
+            env={"PATH": os.environ["PATH"], "HOME": str(work), "PGDATABASE": "pf_kms_flow",
+                 "PGHOST": "127.0.0.1", "PGPORT": str(endpoint.port or 5432),
+                 "PGUSER": urllib.parse.unquote(endpoint.username or "postgres"),
+                 "PGPASSWORD": urllib.parse.unquote(endpoint.password or "")},
+            text=True, timeout=10,
+        )
+        if count.strip() != "2":
+            raise RuntimeError("expected two durable reservations after proxy exit")
         with launch(binaries / "kms-proxy", settings, 8082):
             print("Proxy reopened the persistent grant database")
 

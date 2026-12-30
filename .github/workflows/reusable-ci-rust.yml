@@ -117,6 +117,17 @@ jobs:
     if: needs.resolve.outputs.run_sidecar_curated == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: local_fixture
+          POSTGRES_DB: pf_kms_flow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pf_kms_flow"
+          --health-interval 5s --health-timeout 5s --health-retries 15
     env:
       CARGO_TERM_COLOR: always
       PF_SHADOW_MODE: "1"
@@ -126,7 +137,7 @@ jobs:
       - name: Install protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler python3-cryptography
+          sudo apt-get install -y protobuf-compiler python3-cryptography postgresql-client
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -153,8 +164,15 @@ jobs:
             dfa::tests::sparse_ids_and_named_calls dfa::tests::numeric_selectors_keep_rare_and_wide_edges
 
       - name: Verify egress signing through the watcher and proxy
+        env:
+          PF_TEST_KMS_DATABASE_URL: postgres://postgres:local_fixture@127.0.0.1:5432/postgres
+          PF_TEST_KMS_FLOW_URL: postgres://postgres:local_fixture@127.0.0.1:5432/pf_kms_flow
         run: |
+          set -euo pipefail
           cargo test --locked -p kms-proxy
+          CARGO_TERM_COLOR=never cargo test --locked -p kms-proxy -- \
+            tests::postgres_reservations_survive_reconnect --exact --ignored | tee "$RUNNER_TEMP/kms-db.log"
+          grep -q '^test result: ok. 1 passed;' "$RUNNER_TEMP/kms-db.log"
           cargo build --locked -p sidecar-watcher --bin sidecar-watcher -p kms-proxy --bin kms-proxy
           /usr/bin/python3 scripts/test_egress_signing.py
 

@@ -2724,7 +2724,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlx",
- "tempfile",
  "time",
  "tokio",
  "tracing",
@@ -2892,7 +2891,6 @@ version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
- "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -4618,6 +4616,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "cbor4ii",
+ "crossbeam-queue",
  "ed25519-dalek",
  "jsonschema",
  "k8s-openapi",

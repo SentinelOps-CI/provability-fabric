@@ -39,11 +39,13 @@ Use HTTPS except for IP loopback. Redirects and ambient HTTP proxies are disable
 
 For each certificate the watcher posts audience, pod_identity, policy_hash, key_id and data_sha256 to KMS_GRANT_URL. The issuer adds timestamp and returns a JSON object with token and signature as described above. Static ATTESTATION_TOKEN and ATTESTATION_SIG are no longer used. A grant authorizes one specific signing input. The proxy checks the pinned issuer, policy, identity, key, payload and 60-second lifetime.
 
-The ledger reserves each verified token before contacting the provider. HTTP 409 means the grant was already consumed. HTTP 503 means clock rollback or ledger unavailability, including 65,536 active reservations. No active entry is evicted to create room. Provider failures consume the grant and return HTTP 502. Obtain a new authorization after resolving an ambiguous outcome. Reservations and the clock high-water mark persist across restarts in SQLite. An immediate write transaction commits with synchronous FULL before the provider call. Processes must share the same local file on a filesystem with reliable locking and sync. Separate hosts, database copies and restored snapshots do not share this guarantee.
+The ledger reserves each verified token before contacting the provider. HTTP 409 means the grant was already consumed. HTTP 503 means clock rollback or ledger unavailability, including 65,536 active reservations. No active entry is evicted to create room. Provider failures consume the grant and return HTTP 502. Obtain a new authorization after resolving an ambiguous outcome. All proxy replicas use the same PostgreSQL primary. Each reservation locks the clock row, checks freshness, prunes expired grants and commits with synchronous commit enabled before contacting the provider. A clock behind the last committed sample causes a temporary refusal. Keep replica clocks synchronized.
 
 ### Replay storage
 
-Set `KMS_REPLAY_DB` to an absolute path on a persistent local volume. Create an owner-only directory and run `kms-proxy --init-replay-db` once as the service account with umask 077. Initialization refuses an existing path. Normal startup refuses a missing or uninitialized database. Preserve the journal and the database together. Never initialize on every container start. Stop issuance and drain outstanding grants before switching storage. Keep issuance stopped after state loss until every prior grant has expired and the clock has been checked.
+Set `KMS_REPLAY_DATABASE_URL` using the deployment secret store. Use a dedicated PostgreSQL database with verified TLS (`sslmode=verify-full` except for IP loopback). Run `kms-proxy --init-replay-db` once with a provisioning role that can create the `pf_kms` schema. The command refuses to overwrite a schema. Grant the runtime role schema usage, SELECT and UPDATE on `pf_kms.replay_clock`, and SELECT, INSERT and DELETE on `pf_kms.reservations`. Do not give the runtime role schema ownership. Normal startup refuses missing tables.
+
+Use durable storage with fsync enabled. A lagging failover target or restored snapshot can lose reservations. Require synchronous replication for automatic failover or stop issuance during recovery until prior grants have expired and clocks are checked. Storage failure leaves signing unavailable. The reservation covers a grant, not every future authorization for the same payload.
 
 For production acceptance use a dedicated workload identity and test key with the deployment issuer and provider. Confirm the provider's audit log records one operation per grant, verify the signature against the separately provisioned key, and confirm restart persistence and provider-error handling before enabling traffic. The loopback fixtures do not qualify an external deployment.
 
@@ -59,11 +61,12 @@ The log cursor processes complete newline-terminated records up to 1 MiB. It rec
 
 ## Qualification
 
-Run `cargo test --locked -p kms-proxy`. On an isolated Linux test host with TCP ports 8082 and 9090 free, Python 3.11+, cryptography and OpenSSL, run the following from the repository root.
+Run `cargo test --locked -p kms-proxy`. On an isolated Linux test host with TCP ports 8082 and 9090 free, Python 3.11+, cryptography, OpenSSL and psql, provision two disposable PostgreSQL databases. Set `PF_TEST_KMS_DATABASE_URL` to an empty test database and `PF_TEST_KMS_FLOW_URL` to a separate fresh `pf_kms_flow` database at 127.0.0.1. Both tests create a schema. Never use a deployment database. Run the following from the repository root.
 
 ```sh
+cargo test --locked -p kms-proxy -- tests::postgres_reservations_survive_reconnect --exact --ignored
 cargo build --locked -p sidecar-watcher --bin sidecar-watcher -p kms-proxy --bin kms-proxy
 python3 scripts/test_egress_signing.py
 ```
 
-The test uses disposable keys, a loopback grant issuer and an HTTPS provider fixture. It expects two distinct payloads, one accepted response and one wrong-key rejection. It also checks that a missing privacy budget and an incomplete charge do not reach the issuer. Production authorization, provider configuration, operational key rotation and distributed replay protection remain deployment obligations. Unsupported encryption, decryption, verification and rotation endpoints return HTTP 501.
+The test uses disposable keys, a loopback grant issuer and an HTTPS provider fixture. It expects two distinct payloads, one accepted response and one wrong-key rejection. It also checks that a missing privacy budget and an incomplete charge do not reach the issuer. Production authorization, provider configuration, operational key rotation and database failover qualification remain deployment obligations. Unsupported encryption, decryption, verification and rotation endpoints return HTTP 501.
