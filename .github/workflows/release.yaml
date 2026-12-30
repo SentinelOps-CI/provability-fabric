@@ -11,6 +11,8 @@ on:
       - "tests/test_release_metrics.py"
       - "scripts/qualify-sidecar-timing.sh"
       - "scripts/qualify-replay-failover.sh"
+      - "scripts/qualify_vault_rotation.py"
+      - "scripts/test_egress_signing.py"
       - "runtime/kms-proxy/**"
       - "runtime/sidecar-watcher/**"
       - "Cargo.toml"
@@ -73,7 +75,7 @@ jobs:
 
   replay-failover:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,13 +90,31 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y postgresql-16 postgresql-client-16 libpq-dev
+          sudo apt-get install -y postgresql-16 postgresql-client-16 libpq-dev python3-cryptography
           binary=$(cargo test --locked -p kms-proxy --bin kms-proxy --no-run --message-format=json |
             jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "kms-proxy" and .profile.test and .executable) | .executable] | if length == 1 then .[0] else error("expected one test binary") end')
           sudo unshare --net bash -ec '
             ip link set lo up
             exec setpriv --reuid="$1" --regid="$2" --clear-groups bash scripts/qualify-replay-failover.sh "$3"
           ' _ "$(id -u)" "$(id -g)" "$binary"
+      - name: Verify Vault Transit rotation and audit counts with disposable keys
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          cargo build --locked -p kms-proxy --bin kms-proxy
+          tools=$(mktemp -d)
+          trap 'rm -rf "$tools"' EXIT
+          curl --fail --silent --show-error --retry 3 --max-time 180 \
+            https://releases.hashicorp.com/vault/2.2.3/vault_2.2.3_linux_amd64.zip -o "$tools/vault.zip"
+          echo "20510e55f84c231b78d216539fa0fc8e0116ce1e67ddd6b0f6d57eb730fc3216  $tools/vault.zip" | sha256sum -c
+          unzip -q "$tools/vault.zip" vault -d "$tools"
+          sudo unshare --net bash -ec '
+            ip link set lo up
+            export PATH="$3:/usr/lib/postgresql/16/bin:$PATH"
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups /usr/bin/python3 scripts/qualify_vault_rotation.py
+          ' _ "$(id -u)" "$(id -g)" "$tools"
 
   release-decision:
     needs: [validator-contract, sidecar-timing, replay-failover]

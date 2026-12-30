@@ -82,3 +82,21 @@ persisted clock, replay denial, expiry and fresh grant acceptance. Both nodes
 run on one CI host. This exercises the database protocol and proxy ledger.
 Deployment sign-off still needs independent failure domains, fencing of the
 former writer, verified TLS, endpoint switching and provider-backed signing.
+
+### Vault Transit rotation test
+
+Build `cargo build --locked -p kms-proxy --bin kms-proxy` and run
+`python3 scripts/qualify_vault_rotation.py` from the repository root as an
+unprivileged user on an isolated Linux test host with port 8082 free.
+Install Python 3.11+ with cryptography and put Vault 2.2.3, initdb and
+pg_ctl on PATH. The release workflow pins the Linux amd64 Vault checksum
+and runs the test in a loopback-only network namespace.
+
+The test provisions a temporary PostgreSQL cluster and an in-memory TLS
+Vault instance. Only the test controller holds the development root token.
+The proxy receives a short-lived token scoped to signing with one Transit
+key. The test verifies both signature versions, checks the old key rejects
+the new signature, and counts provider audit requests across replay and
+proxy restart. It rotates the key through Transit while the proxy is stopped.
+Production key distribution, watcher cutover and recovery still need a
+deployment rehearsal with the actual issuer and workload identity.
