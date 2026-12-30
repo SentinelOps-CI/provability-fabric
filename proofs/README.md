@@ -115,6 +115,15 @@ epoch even in shadow mode. An active revocation precludes acceptance.
 For the current context without field evidence, any document permission
 that needs this evidence implies that shadow operation is explicitly enabled.
 
+[BucketMap](../tests/lean/BucketMap.lean) models the list of entries protected
+by each bucket lock. Starting from empty, updates preserve unique keys.
+A lookup sees the latest insertion and finds no entry after removal.
+Other keys in the same bucket retain their values. Routing assumes a stable
+function of the key and lawful equality. Rust tests exercise equal keys
+across threads and force collisions in one bucket. The model assumes
+serialized operations within each bucket and does not prove the lock
+implementation or the Rust memory model.
+
 [CertWire](../tests/lean/CertWire.lean) proves that a fixed-width big-endian
 encoding produces the requested number of octets, each below 256, and
 decodes to the original natural number whenever it fits. The chosen width

@@ -55,6 +55,10 @@ pub struct MorphInfo {
 
 pub fn validate_cert(cert: &CertV1) -> Result<()> {
     let compiled = jsonschema::JSONSchema::compile(cert_schema()?)?;
+    validate_against(cert, &compiled)
+}
+
+fn validate_against(cert: &CertV1, compiled: &jsonschema::JSONSchema) -> Result<()> {
     let data = serde_json::to_value(cert)?;
     let result = compiled.validate(&data);
     if let Err(errors) = result {
@@ -137,6 +141,37 @@ mod tests {
             morph: None,
             sig: "unconfigured".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn resolves_certificate_schema_over_http() -> Result<()> {
+        // Use the same synchronous resolver as validate_cert, off the async executor.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/decision.json", listener.local_addr()?);
+        let app = axum::Router::new().route(
+            "/decision.json",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({"enum": ["accept", "reject"]}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            let schema = serde_json::json!({
+                "type": "object",
+                "required": ["permit_decision"],
+                "properties": {"permit_decision": {"$ref": url}}
+            });
+            let compiled = jsonschema::JSONSchema::compile(&schema).expect("fixture schema");
+            let mut cert = sample_cert();
+            validate_against(&cert, &compiled)?;
+            cert.permit_decision = "unknown".into();
+            let error = validate_against(&cert, &compiled).expect_err("invalid decision");
+            assert!(error.to_string().contains("unknown"), "{error}");
+            Ok(())
+        })
+        .await;
+        server.abort();
+        result?
     }
 
     #[test]

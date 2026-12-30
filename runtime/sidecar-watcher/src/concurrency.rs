@@ -16,6 +16,7 @@
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -270,15 +271,17 @@ impl<T: Clone> EpochPolicyManager<T> {
 
 type BucketEntries<K, V> = Vec<(K, V)>;
 
-/// High-performance concurrent hash map with lock-free reads
+/// Concurrent map with a reader-writer lock per bucket. The historical
+/// type name is retained for callers. Equal keys must hash identically.
 pub struct LockFreeHashMap<K, V> {
     buckets: Vec<Arc<RwLock<BucketEntries<K, V>>>>,
+    hasher: RandomState,
     bucket_count: usize,
     mask: usize,
 }
 
-impl<K: Clone + PartialEq, V: Clone> LockFreeHashMap<K, V> {
-    /// Create new lock-free hash map
+impl<K, V> LockFreeHashMap<K, V> {
+    /// Create a map with at least one bucket.
     pub fn new(capacity: usize) -> Self {
         let bucket_count = capacity.next_power_of_two();
         let buckets = (0..bucket_count)
@@ -287,6 +290,7 @@ impl<K: Clone + PartialEq, V: Clone> LockFreeHashMap<K, V> {
 
         Self {
             buckets,
+            hasher: RandomState::new(),
             bucket_count,
             mask: bucket_count - 1,
         }
@@ -296,8 +300,10 @@ impl<K: Clone + PartialEq, V: Clone> LockFreeHashMap<K, V> {
     pub fn bucket_count(&self) -> usize {
         self.bucket_count
     }
+}
 
-    /// Get value by key (lock-free read)
+impl<K: PartialEq + Hash, V: Clone> LockFreeHashMap<K, V> {
+    /// Get a snapshot of the value under the bucket read lock.
     #[inline(always)]
     pub fn get(&self, key: &K) -> Option<V> {
         let bucket_index = self.hash_key(key) & self.mask;
@@ -351,8 +357,8 @@ impl<K: Clone + PartialEq, V: Clone> LockFreeHashMap<K, V> {
     /// Hash key to bucket index
     #[inline(always)]
     fn hash_key(&self, key: &K) -> usize {
-        // Simple hash function - in production would use a proper hash
-        std::ptr::addr_of!(key) as usize
+        // All operations on this map must share the same random seed.
+        self.hasher.hash_one(key) as usize
     }
 }
 
@@ -510,6 +516,36 @@ mod tests {
         let policy = manager.get_policy();
         assert_eq!(*policy, "updated_policy");
         assert_eq!(manager.current_epoch(), 1);
+    }
+
+    #[test]
+    fn test_lock_free_hash_map_across_threads() {
+        let map = LockFreeHashMap::new(1024);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..256 {
+                    map.insert(format!("key-{i}"), i);
+                }
+            });
+        });
+        for i in 0..256 {
+            let key = format!("key-{i}");
+            assert_eq!(map.get(&key), Some(i));
+            map.insert(key.clone(), i + 1);
+            assert_eq!(map.remove(&key), Some(i + 1));
+            assert_eq!(map.get(&key), None);
+        }
+    }
+
+    #[test]
+    fn test_lock_free_hash_map_collisions() {
+        let map = LockFreeHashMap::new(1);
+        map.insert("first", 1);
+        map.insert("second", 2);
+        map.insert("first", 3);
+        assert_eq!(map.remove(&"first"), Some(3));
+        assert_eq!(map.get(&"first"), None);
+        assert_eq!(map.get(&"second"), Some(2));
     }
 
     #[test]

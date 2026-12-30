@@ -54,6 +54,8 @@ compile tests/lean AdapterSyscalls
 audit AdapterSyscalls
 lean -DwarningAsError=true --run tests/lean/AdapterSyscalls.lean > "$out/syscall-names.json"
 diff -u adapters/common/syscall-names.json "$out/syscall-names.json"
+compile tests/lean BucketMap
+audit BucketMap
 compile tests/lean CertWire
 audit CertWire
 lean -DwarningAsError=true --run tests/lean/CertWire.lean > "$out/cert-wire.json"

@@ -1289,6 +1289,8 @@ impl EgressFirewall {
         // Create optimized HTTP client with connection pooling
         lazy_static! {
             static ref HTTP_CLIENT: reqwest::Client = reqwest::Client::builder()
+                // Workspace builds also enable native TLS for other clients.
+                .use_rustls_tls()
                 .pool_max_idle_per_host(10) // Optimize for typical load
                 .pool_idle_timeout(Duration::from_secs(90)) // Keep connections alive
                 .http2_prior_knowledge() // Force HTTP/2 for better performance

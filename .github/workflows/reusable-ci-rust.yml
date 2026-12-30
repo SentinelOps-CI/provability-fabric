@@ -156,6 +156,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p sidecar-watcher --lib -- --test-threads=1 \
+            concurrency::tests::test_lock_free_hash_map cert_v1::tests::resolves_certificate_schema_over_http \
             queue_manager::tests:: replay::tests:: policy_adapter::tests:: declassify::tests:: \
             crypto::tests::test_backpressure_handling crypto::tests::test_batch_verification_workflow crypto::tests::test_cose_sign1_structure
           cargo test --locked -p sidecar-watcher --test declassify_engine
