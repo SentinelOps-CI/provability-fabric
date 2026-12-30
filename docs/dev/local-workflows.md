@@ -7,7 +7,7 @@ Lean / mathlib builds are out of scope here — see [lean-build.md](lean-build.m
 The local Compose sidecar uses `PF_PROFILE=demo`. It observes events without
 issuing signed egress certificates. Shadow mode, fallback tools, placeholder
 evidence and unbudgeted privacy charges remain disabled. Production needs
-[the complete signing configuration](../../runtime/kms-proxy/README.md).
+[the complete signing configuration](https://github.com/SentinelOps-CI/provability-fabric/blob/74511f801089e2904e3c7e41bad9549d049c753e/runtime/kms-proxy/README.md).
 
 ## Quick reference
 
