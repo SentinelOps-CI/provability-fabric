@@ -54,6 +54,8 @@ pub struct OptimizedIFCManager {
     next_label_id: LabelId,
     // Bitsets for fast AllowΔ operations
     allow_bitsets: HashMap<(LabelId, LabelPrefix), u128>, // Compact bitset for N≤128
+    // Write-through cache for repeated grants to the same output and prefix.
+    last_grant: Option<((LabelId, LabelPrefix), u128)>,
     // Precomputed joins for common operations
     join_cache: HashMap<(LabelId, LabelId), u128>,
     // Rate limiting for declassify operations
@@ -118,6 +120,7 @@ impl OptimizedIFCManager {
             label_id_map,
             next_label_id,
             allow_bitsets: HashMap::new(),
+            last_grant: None,
             join_cache: HashMap::new(),
             declassify_limits: HashMap::new(),
         })
@@ -165,11 +168,19 @@ impl OptimizedIFCManager {
         to_label: LabelId,
         prefix: LabelPrefix,
     ) -> bool {
-        // Set the corresponding bit in allow bitset
+        let Some(bit) = 1u128.checked_shl(from_label) else {
+            return false;
+        };
         let key = (to_label, prefix);
-        let current_bitset = self.allow_bitsets.get(&key).copied().unwrap_or(0);
-        let new_bitset = current_bitset | (1u128 << from_label);
-        self.allow_bitsets.insert(key, new_bitset);
+        if self
+            .last_grant
+            .is_some_and(|(cached, bits)| cached == key && bits & bit != 0)
+        {
+            return true;
+        }
+        let bits = self.allow_bitsets.entry(key).or_default();
+        *bits |= bit;
+        self.last_grant = Some((key, *bits));
         true
     }
 
@@ -181,19 +192,14 @@ impl OptimizedIFCManager {
         prefix: LabelPrefix,
         required_labels: &[LabelId],
     ) -> bool {
-        let key = (label, prefix);
-        if let Some(&allow_bitset) = self.allow_bitsets.get(&key) {
-            // Check if all required labels are in the allow set
-            for &required_label in required_labels {
-                if allow_bitset & (1u128 << required_label) == 0 {
-                    return false;
-                }
-            }
-            true
-        } else {
-            // No allow bitset means no declassifications allowed
-            required_labels.is_empty()
+        let bits = self.get_allow_bitset(label, prefix).unwrap_or_default();
+        // Singleton requests need no iterator or aggregate mask.
+        if let [id] = required_labels {
+            return *id < u128::BITS && (bits >> *id) & 1 != 0;
         }
+        required_labels
+            .iter()
+            .all(|&id| 1u128.checked_shl(id).is_some_and(|bit| bits & bit != 0))
     }
 
     /// Compute label join with caching
@@ -253,14 +259,22 @@ impl OptimizedIFCManager {
             .is_none_or(|&limit| current_count < limit)
     }
 
-    /// Get allow bitset for debugging
+    /// Return the complete grant set for this exact output and prefix.
+    #[inline(always)]
     pub fn get_allow_bitset(&self, label: LabelId, prefix: LabelPrefix) -> Option<u128> {
-        self.allow_bitsets.get(&(label, prefix)).copied()
+        let key = (label, prefix);
+        if let Some((cached, bits)) = self.last_grant {
+            if cached == key {
+                return Some(bits);
+            }
+        }
+        self.allow_bitsets.get(&key).copied()
     }
 
     /// Clear all declassifications (for testing)
     pub fn clear_declassifications(&mut self) {
         self.allow_bitsets.clear();
+        self.last_grant = None;
     }
 
     /// Get statistics
@@ -590,6 +604,34 @@ mod tests {
     }
 
     #[test]
+    fn grants_are_scoped_and_cleared() {
+        let mut manager = OptimizedIFCManager::new().unwrap();
+        assert!(manager.declassify(3, 0, 7));
+        assert!(manager.declassify(3, 0, 7));
+        assert!(manager.declassify(2, 0, 7));
+        assert!(!manager.is_output_allowed(1, 7, &[3]));
+        assert!(!manager.is_output_allowed(0, 8, &[3]));
+        assert!(manager.declassify(2, 1, 7));
+        assert!(manager.is_output_allowed(0, 7, &[2, 3]));
+        assert!(!manager.is_output_allowed(1, 7, &[2, 3]));
+        manager.clear_declassifications();
+        assert!(!manager.is_output_allowed(0, 7, &[3]));
+        assert!(!manager.is_output_allowed(1, 7, &[2]));
+        assert!(manager.is_output_allowed(0, 7, &[]));
+    }
+
+    #[test]
+    fn grant_bitset_checks_its_width() {
+        let mut manager = OptimizedIFCManager::new().unwrap();
+        assert!(manager.declassify(127, 0, 7));
+        assert!(manager.is_output_allowed(0, 7, &[127]));
+        assert!(!manager.declassify(128, 0, 7));
+        assert!(!manager.is_output_allowed(0, 7, &[0]));
+        assert!(!manager.is_output_allowed(0, 7, &[255]));
+        assert_eq!(manager.get_allow_bitset(0, 7), Some(1u128 << 127));
+    }
+
+    #[test]
     fn test_label_join_caching() {
         let mut manager = OptimizedIFCManager::new().unwrap();
 
@@ -637,7 +679,7 @@ mod tests {
         // Benchmark declassify operations
         let start = std::time::Instant::now();
         for _ in 0..100_000 {
-            manager.declassify(secret_id, internal_id, 0);
+            std::hint::black_box(manager.declassify(secret_id, internal_id, 0));
         }
         let duration = start.elapsed();
 
@@ -653,7 +695,7 @@ mod tests {
         let start = std::time::Instant::now();
         let required_labels = vec![secret_id];
         for _ in 0..100_000 {
-            let _ = manager.is_output_allowed(internal_id, 0, &required_labels);
+            std::hint::black_box(manager.is_output_allowed(internal_id, 0, &required_labels));
         }
         let duration = start.elapsed();
 

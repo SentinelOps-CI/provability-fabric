@@ -142,7 +142,8 @@ pub struct FinancialTransaction {
     /// Currency code (ISO 4217)
     pub currency: String,
     /// Transaction timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: time::OffsetDateTime,
     /// Additional metadata
     pub metadata: HashMap<String, String>,
     /// Regulatory flags
@@ -225,7 +226,8 @@ pub struct AuditInfo {
     /// Participating parties
     pub parties: Vec<u32>,
     /// Operation timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: time::OffsetDateTime,
     /// Hash of input data
     pub input_hash: String,
     /// Hash of output data
@@ -261,7 +263,8 @@ pub struct ComplianceVerification {
     /// Regulatory approval status
     pub regulatory_approved: bool,
     /// Verification timestamp
-    pub verification_timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub verification_timestamp: time::OffsetDateTime,
 }
 
 /// Main MPC Financial Service
@@ -521,7 +524,7 @@ impl MpcFinancialService {
         // Create audit information
         let audit_info = AuditInfo {
             parties: (0..self.config.party_count as u32).collect(),
-            timestamp: chrono::Utc::now(),
+            timestamp: time::OffsetDateTime::now_utc(),
             input_hash: self.hash_transaction(transaction),
             output_hash: self.hash_signature(&signature_data),
             consensus_info: ConsensusInfo {
@@ -535,7 +538,7 @@ impl MpcFinancialService {
                 aml_cleared: transaction.compliance_flags.requires_aml,
                 sanctions_cleared: transaction.compliance_flags.sanctions_screening,
                 regulatory_approved: true,
-                verification_timestamp: chrono::Utc::now(),
+                verification_timestamp: time::OffsetDateTime::now_utc(),
             },
         };
         
@@ -652,7 +655,7 @@ mod tests {
             to_account: "account-002".to_string(),
             amount: 1000000, // $10.00 in cents
             currency: "USD".to_string(),
-            timestamp: chrono::Utc::now(),
+            timestamp: time::OffsetDateTime::now_utc(),
             metadata: HashMap::new(),
             compliance_flags: ComplianceFlags {
                 requires_kyc: true,

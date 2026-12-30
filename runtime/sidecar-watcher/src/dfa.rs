@@ -111,17 +111,124 @@ impl Default for DFAState {
     }
 }
 
+/// A row retains the external state ID. Named calls distinguish tools that
+/// share a tag. Cold event kinds and wide numeric selectors use sparse storage.
+struct DispatchRow {
+    jumps: DFAState,
+    named_calls: Vec<(CallTag, String, StateId)>,
+    sparse: HashMap<(EventKind, u16), StateId>,
+}
+
+impl DispatchRow {
+    fn new(id: StateId) -> Self {
+        Self {
+            jumps: DFAState {
+                id,
+                default_state: id,
+                call_transitions: [id; 256],
+                emit_transitions: [id; 256],
+                is_accepting: false,
+            },
+            named_calls: Vec::new(),
+            sparse: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, event: &str, target: StateId) -> Result<(), String> {
+        let invalid = || format!("Unsupported optimized event: {event}");
+        let (kind, args) = match event.split_once('(') {
+            Some((kind, args)) => (kind, args.strip_suffix(')').ok_or_else(invalid)?),
+            None => (event, ""),
+        };
+        let kind = EventKind::from_str(kind).ok_or_else(invalid)?;
+        match kind {
+            EventKind::Call => {
+                let (first, second) = args.split_once(',').unwrap_or((args, ""));
+                // Retain the numeric call(tag) and call(tag,metadata) forms.
+                if let Ok(tag) = first.parse::<CallTag>() {
+                    if let Some(slot) = self.jumps.call_transitions.get_mut(usize::from(tag)) {
+                        *slot = target;
+                    } else {
+                        self.sparse.insert((kind, tag), target);
+                    }
+                } else {
+                    if first.is_empty() {
+                        return Err(invalid());
+                    }
+                    let tag = second.parse::<CallTag>().map_err(|_| invalid())?;
+                    self.named_calls.push((tag, first.to_owned(), target));
+                }
+            }
+            EventKind::Emit => {
+                let bucket = args
+                    .strip_prefix("plan")
+                    .unwrap_or(args)
+                    .parse::<EmitBucket>()
+                    .map_err(|_| invalid())?;
+                if let Some(slot) = self.jumps.emit_transitions.get_mut(usize::from(bucket)) {
+                    *slot = target;
+                } else {
+                    self.sparse.insert((kind, bucket), target);
+                }
+            }
+            _ => {
+                // Non-call, non-emit events only carry their kind in Event.
+                self.sparse.insert((kind, 0), target);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn step(&self, event: &Event) -> StateId {
+        let selector = match event.kind {
+            EventKind::Call => {
+                // Most exported rows have one named call. Compare it directly
+                // instead of computing a lexicographic ordering on every step.
+                match self.named_calls.as_slice() {
+                    [] => {}
+                    [(tag, tool, next)] => {
+                        if event.call_tag == *tag && event.tool_name == *tool {
+                            return *next;
+                        }
+                    }
+                    calls => {
+                        let key = (event.call_tag, event.tool_name.as_str());
+                        if let Ok(index) =
+                            calls.binary_search_by(|(tag, tool, _)| (*tag, tool.as_str()).cmp(&key))
+                        {
+                            return calls[index].2;
+                        }
+                    }
+                }
+                if let Some(&next) = self.jumps.call_transitions.get(usize::from(event.call_tag)) {
+                    return next;
+                }
+                event.call_tag
+            }
+            EventKind::Emit => {
+                if let Some(&next) = self
+                    .jumps
+                    .emit_transitions
+                    .get(usize::from(event.emit_bucket))
+                {
+                    return next;
+                }
+                event.emit_bucket
+            }
+            _ => 0,
+        };
+        self.sparse
+            .get(&(event.kind, selector))
+            .copied()
+            .unwrap_or(self.jumps.default_state)
+    }
+}
+
 /// High-performance DFA engine with zero-allocation hot path
 pub struct OptimizedDFA {
-    states: Vec<DFAState>,
+    states: Vec<DispatchRow>,
     start_state: StateId,
-    accepting_states: Vec<StateId>,
-    // Pre-computed jump tables for hot paths
-    call_jump_table: Vec<[StateId; 256]>,
-    emit_jump_table: Vec<[StateId; 256]>,
-    // Sparse dispatch for cold paths
-    sparse_transitions: HashMap<(StateId, EventKind), StateId>,
-    // Rate limiting data
     rate_limiters: HashMap<String, RateLimiter>,
 }
 
@@ -236,115 +343,70 @@ pub struct DFAInterpreter {
 }
 
 impl OptimizedDFA {
-    /// Create optimized DFA from table with Hopcroft minimization and product pruning
-    pub fn from_table(table: DFATable) -> Result<Self, Box<dyn Error>> {
-        // First create the basic DFA
-        let mut dfa = Self::from_table_basic(table)?;
-
-        // Apply Hopcroft minimization
-        dfa.minimize_hopcroft();
-
-        // Apply product pruning
-        dfa.apply_product_pruning();
-
-        Ok(dfa)
-    }
-
-    /// Create basic DFA from table representation (without optimization)
-    fn from_table_basic(table: DFATable) -> Result<Self, Box<dyn Error>> {
-        let mut states = Vec::new();
-        let mut call_jump_table = Vec::new();
-        let mut emit_jump_table = Vec::new();
-        let mut sparse_transitions = HashMap::new();
-        let mut rate_limiters = HashMap::new();
-
-        // Initialize states with jump tables
-        for &state_id in &table.states {
-            let dfa_state = DFAState {
-                id: state_id,
-                is_accepting: table.accepting.contains(&state_id),
-                ..Default::default()
-            };
-
-            // Initialize jump tables
-            let mut call_jumps = [0u32; 256];
-            let mut emit_jumps = [0u32; 256];
-
-            // Process transitions for this state
-            for transition in &table.transitions {
-                if transition.from_state == state_id {
-                    if let Some(event_kind) = Self::parse_event_kind(&transition.event) {
-                        match event_kind {
-                            EventKind::Call => {
-                                if let Some(tag) = Self::extract_call_tag(&transition.event) {
-                                    call_jumps[tag as usize] = transition.to_state;
-                                }
-                            }
-                            EventKind::Emit => {
-                                if let Some(bucket) = Self::extract_emit_bucket(&transition.event) {
-                                    emit_jumps[bucket as usize] = transition.to_state;
-                                }
-                            }
-                            _ => {
-                                // Store in sparse transitions for cold paths
-                                sparse_transitions
-                                    .insert((state_id, event_kind), transition.to_state);
-                            }
-                        }
-                    }
-                }
+    /// Compile each declared edge. The caller observes state IDs, including
+    /// destinations of rare edges, so IDs and transitions must remain stable.
+    pub fn from_table(mut table: DFATable) -> Result<Self, Box<dyn Error>> {
+        table.states.sort_unstable();
+        if table.states.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("Duplicate state ID".into());
+        }
+        let index = |id| {
+            table
+                .states
+                .binary_search(&id)
+                .map_err(|_| format!("Unknown DFA state {id}"))
+        };
+        index(table.start)?;
+        let mut states: Vec<_> = table.states.iter().copied().map(DispatchRow::new).collect();
+        for id in table.accepting {
+            states[index(id)?].jumps.is_accepting = true;
+        }
+        for edge in table.transitions {
+            index(edge.to_state)?;
+            states[index(edge.from_state)?].insert(&edge.event, edge.to_state)?;
+        }
+        for row in &mut states {
+            row.named_calls.sort_unstable();
+            if row.named_calls.windows(2).any(|pair| {
+                pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 && pair[0].2 != pair[1].2
+            }) {
+                return Err(format!("Conflicting named calls in state {}", row.jumps.id).into());
             }
-
-            states.push(dfa_state);
-            call_jump_table.push(call_jumps);
-            emit_jump_table.push(emit_jumps);
         }
-
-        // Initialize rate limiters
-        for rate_limit in &table.rate_limits {
-            rate_limiters.insert(
-                rate_limit.tool.clone(),
-                RateLimiter::new(rate_limit.window_ms, rate_limit.bound),
-            );
-        }
+        let rate_limiters = table
+            .rate_limits
+            .into_iter()
+            .map(|limit| (limit.tool, RateLimiter::new(limit.window_ms, limit.bound)))
+            .collect();
 
         Ok(Self {
             states,
             start_state: table.start,
-            accepting_states: table.accepting,
-            call_jump_table,
-            emit_jump_table,
-            sparse_transitions,
             rate_limiters,
         })
     }
 
-    /// Hot path: zero-allocation state transition
+    /// Dense state IDs use one direct lookup. Sparse IDs cost logarithmic time
+    /// and need storage proportional only to the number of declared states.
     #[inline(always)]
-    pub fn step(&self, state: StateId, event: &Event) -> StateId {
-        match event.kind {
-            EventKind::Call => {
-                if state < self.call_jump_table.len() as u32 {
-                    self.call_jump_table[state as usize][event.call_tag as usize]
-                } else {
-                    state
-                }
-            }
-            EventKind::Emit => {
-                if state < self.emit_jump_table.len() as u32 {
-                    self.emit_jump_table[state as usize][event.emit_bucket as usize]
-                } else {
-                    state
-                }
-            }
-            _ => {
-                // Cold path: sparse dispatch
-                self.sparse_transitions
-                    .get(&(state, event.kind))
-                    .copied()
-                    .unwrap_or(state)
+    fn row(&self, state: StateId) -> Option<&DispatchRow> {
+        if let Some(row) = self.states.get(state as usize) {
+            if row.jumps.id == state {
+                return Some(row);
             }
         }
+        let index = self
+            .states
+            .binary_search_by_key(&state, |row| row.jumps.id)
+            .ok()?;
+        Some(&self.states[index])
+    }
+
+    /// Missing edges leave the optimized cursor unchanged. The exact string
+    /// interpreter reports missing transitions as errors.
+    #[inline(always)]
+    pub fn step(&self, state: StateId, event: &Event) -> StateId {
+        self.row(state).map_or(state, |row| row.step(event))
     }
 
     /// Process event with rate limiting
@@ -364,10 +426,9 @@ impl OptimizedDFA {
     #[inline(always)]
     fn check_rate_limits(&mut self, event: &Event, current_time_ms: u32) -> bool {
         for (tool, limiter) in &mut self.rate_limiters {
-            if event.tool_name.contains(tool)
-                && !limiter.check(current_time_ms) {
-                    return false;
-                }
+            if event.tool_name.contains(tool) && !limiter.check(current_time_ms) {
+                return false;
+            }
         }
         true
     }
@@ -382,318 +443,20 @@ impl OptimizedDFA {
         }
     }
 
-    /// Parse event kind from string
-    fn parse_event_kind(event_str: &str) -> Option<EventKind> {
-        if let Some(open_paren) = event_str.find('(') {
-            let kind_str = &event_str[..open_paren];
-            EventKind::from_str(kind_str)
-        } else {
-            EventKind::from_str(event_str)
-        }
-    }
-
-    /// Extract call tag from event string
-    fn extract_call_tag(event_str: &str) -> Option<CallTag> {
-        if let Some(open_paren) = event_str.find('(') {
-            if let Some(close_paren) = event_str.find(')') {
-                let args = &event_str[open_paren + 1..close_paren];
-                if let Some(comma) = args.find(',') {
-                    let tag_str = &args[..comma];
-                    tag_str.parse().ok()
-                } else {
-                    args.parse().ok()
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Extract emit bucket from event string
-    fn extract_emit_bucket(event_str: &str) -> Option<EmitBucket> {
-        if let Some(open_paren) = event_str.find('(') {
-            if let Some(close_paren) = event_str.find(')') {
-                let args = &event_str[open_paren + 1..close_paren];
-                args.parse().ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Get current state
+    /// Initial cursor for callers of step.
     pub fn current_state(&self) -> StateId {
         self.start_state
     }
 
-    /// Check if state is accepting
     pub fn is_accepting(&self, state: StateId) -> bool {
-        self.accepting_states.contains(&state)
+        self.row(state).is_some_and(|row| row.jumps.is_accepting)
     }
 
-    /// Validate DFA integrity
+    /// Transition and accepting-state references are validated during compilation.
     pub fn validate(&self) -> Result<(), String> {
-        if self.start_state >= self.states.len() as u32 {
-            return Err("Start state out of bounds".to_string());
-        }
-
-        for &accepting_state in &self.accepting_states {
-            if accepting_state >= self.states.len() as u32 {
-                return Err(format!("Accepting state {} out of bounds", accepting_state));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Apply Hopcroft minimization algorithm to reduce DFA states
-    fn minimize_hopcroft(&mut self) {
-        if self.states.len() <= 1 {
-            return; // Nothing to minimize
-        }
-
-        // Initialize partitions: accepting and non-accepting states
-        let mut partitions = Vec::new();
-        let mut accepting_states = Vec::new();
-        let mut non_accepting_states = Vec::new();
-
-        for state in &self.states {
-            if state.is_accepting {
-                accepting_states.push(state.id);
-            } else {
-                non_accepting_states.push(state.id);
-            }
-        }
-
-        if !accepting_states.is_empty() {
-            partitions.push(accepting_states);
-        }
-        if !non_accepting_states.is_empty() {
-            partitions.push(non_accepting_states);
-        }
-
-        // Hopcroft algorithm main loop
-        let mut worklist = partitions.clone();
-        let mut partition_map = HashMap::new();
-
-        for (i, partition) in partitions.iter().enumerate() {
-            for &state in partition {
-                partition_map.insert(state, i);
-            }
-        }
-
-        while let Some(current_partition) = worklist.pop() {
-            if current_partition.is_empty() {
-                continue;
-            }
-
-            // Find all possible transitions from this partition
-            let mut transitions = HashMap::new();
-            for &state in &current_partition {
-                if let Some(state_idx) = self.states.iter().position(|s| s.id == state) {
-                    // Check call transitions
-                    for (call_tag, &next_state) in
-                        self.call_jump_table[state_idx].iter().enumerate()
-                    {
-                        if next_state != state {
-                            transitions
-                                .entry(('c', call_tag as u16, next_state))
-                                .or_insert_with(Vec::new)
-                                .push(state);
-                        }
-                    }
-                    // Check emit transitions
-                    for (emit_bucket, &next_state) in
-                        self.emit_jump_table[state_idx].iter().enumerate()
-                    {
-                        if next_state != state {
-                            transitions
-                                .entry(('e', emit_bucket as u16, next_state))
-                                .or_insert_with(Vec::new)
-                                .push(state);
-                        }
-                    }
-                }
-            }
-
-            // Split partitions based on transitions
-            for ((_event_type, _event_value, _next_state), states) in transitions {
-                if states.len() < current_partition.len() {
-                    // Split the partition
-                    let mut new_partition = Vec::new();
-                    let mut remaining_partition = current_partition.clone();
-
-                    for state in states {
-                        if let Some(pos) = remaining_partition.iter().position(|&s| s == state) {
-                            remaining_partition.remove(pos);
-                            new_partition.push(state);
-                        }
-                    }
-
-                    if !new_partition.is_empty() && !remaining_partition.is_empty() {
-                        // Update partition map
-                        let new_partition_id = partitions.len();
-                        for &state in &new_partition {
-                            partition_map.insert(state, new_partition_id);
-                        }
-                        for &state in &remaining_partition {
-                            partition_map.insert(state, partitions.len() - 1);
-                        }
-
-                        partitions.push(new_partition);
-                        worklist.push(remaining_partition);
-                    }
-                }
-            }
-        }
-
-        // Merge equivalent states
-        self.merge_equivalent_states(&partitions);
-    }
-
-    /// Apply product pruning to remove DFAs unrelated to current event kind
-    fn apply_product_pruning(&mut self) {
-        // Analyze event kind usage patterns
-        let mut event_usage = HashMap::new();
-
-        for state_idx in 0..self.states.len() {
-            // Count call transitions
-            for (call_tag, &next_state) in self.call_jump_table[state_idx].iter().enumerate() {
-                if next_state != self.states[state_idx].id {
-                    *event_usage.entry(('c', call_tag as u16)).or_insert(0) += 1;
-                }
-            }
-
-            // Count emit transitions
-            for (emit_bucket, &next_state) in self.emit_jump_table[state_idx].iter().enumerate() {
-                if next_state != self.states[state_idx].id {
-                    *event_usage.entry(('e', emit_bucket as u16)).or_insert(0) += 1;
-                }
-            }
-        }
-
-        // Prune rarely used transitions (threshold: < 5% of total transitions)
-        let total_transitions: usize = event_usage.values().sum();
-        let threshold = (total_transitions as f64 * 0.05) as usize;
-
-        for state_idx in 0..self.states.len() {
-            // Prune call transitions
-            for (call_tag, next_state) in self.call_jump_table[state_idx].iter_mut().enumerate() {
-                if *next_state != self.states[state_idx].id {
-                    let usage = event_usage.get(&('c', call_tag as u16)).unwrap_or(&0);
-                    if *usage < threshold {
-                        *next_state = self.states[state_idx].id; // Self-loop for unused transitions
-                    }
-                }
-            }
-
-            // Prune emit transitions
-            for (emit_bucket, next_state) in self.emit_jump_table[state_idx].iter_mut().enumerate()
-            {
-                if *next_state != self.states[state_idx].id {
-                    let usage = event_usage.get(&('e', emit_bucket as u16)).unwrap_or(&0);
-                    if *usage < threshold {
-                        *next_state = self.states[state_idx].id; // Self-loop for unused transitions
-                    }
-                }
-            }
-        }
-    }
-
-    /// Merge equivalent states after Hopcroft minimization
-    fn merge_equivalent_states(&mut self, partitions: &[Vec<StateId>]) {
-        if partitions.len() >= self.states.len() {
-            return; // No merging possible
-        }
-
-        // Create state mapping
-        let mut state_mapping = HashMap::new();
-        let mut new_states = Vec::new();
-        let mut new_call_jump_table = Vec::new();
-        let mut new_emit_jump_table = Vec::new();
-
-        for (new_id, partition) in partitions.iter().enumerate() {
-            if partition.is_empty() {
-                continue;
-            }
-
-            // Use the first state in the partition as the representative
-            let representative = partition[0];
-            state_mapping.insert(representative, new_id as StateId);
-
-            // Merge state properties
-            let merged_state = DFAState {
-                id: new_id as StateId,
-                is_accepting: partition.iter().any(|&state_id| {
-                    self.states
-                        .iter()
-                        .any(|s| s.id == state_id && s.is_accepting)
-                }),
-                ..Default::default()
-            };
-
-            // Merge jump tables
-            let mut call_jumps = [0u32; 256];
-            let mut emit_jumps = [0u32; 256];
-
-            for &state_id in partition {
-                if let Some(state_idx) = self.states.iter().position(|s| s.id == state_id) {
-                    for (i, &transition) in self.call_jump_table[state_idx].iter().enumerate() {
-                        if transition != state_id {
-                            call_jumps[i] = transition;
-                        }
-                    }
-                    for (i, &transition) in self.emit_jump_table[state_idx].iter().enumerate() {
-                        if transition != state_id {
-                            emit_jumps[i] = transition;
-                        }
-                    }
-                }
-            }
-
-            new_states.push(merged_state);
-            new_call_jump_table.push(call_jumps);
-            new_emit_jump_table.push(emit_jumps);
-        }
-
-        // Update state mappings in jump tables
-        for call_jumps in &mut new_call_jump_table {
-            for jump in call_jumps.iter_mut() {
-                if let Some(&mapped_state) = state_mapping.get(jump) {
-                    *jump = mapped_state;
-                }
-            }
-        }
-
-        for emit_jumps in &mut new_emit_jump_table {
-            for jump in emit_jumps.iter_mut() {
-                if let Some(&mapped_state) = state_mapping.get(jump) {
-                    *jump = mapped_state;
-                }
-            }
-        }
-
-        // Update the DFA with merged states
-        self.states = new_states;
-        self.call_jump_table = new_call_jump_table;
-        self.emit_jump_table = new_emit_jump_table;
-
-        // Update start state
-        if let Some(&new_start) = state_mapping.get(&self.start_state) {
-            self.start_state = new_start;
-        }
-
-        // Update accepting states
-        self.accepting_states = self
-            .states
-            .iter()
-            .filter(|s| s.is_accepting)
-            .map(|s| s.id)
-            .collect();
+        self.row(self.start_state)
+            .map(|_| ())
+            .ok_or_else(|| "Start state not in states list".to_owned())
     }
 }
 
@@ -766,8 +529,8 @@ impl DFAInterpreter {
         }
 
         Self {
+            current_state: table.start,
             table,
-            current_state: 0,
             transition_map,
             rate_limiters,
         }
@@ -810,10 +573,9 @@ impl DFAInterpreter {
     /// Check all applicable rate limits
     fn check_rate_limits(&self, event: &str, current_time: u64) -> bool {
         for (tool, limiter) in &self.rate_limiters {
-            if event.contains(tool)
-                && !limiter.check(current_time, event) {
-                    return false;
-                }
+            if event.contains(tool) && !limiter.check(current_time, event) {
+                return false;
+            }
         }
         true
     }
@@ -933,6 +695,120 @@ mod tests {
     }
 
     #[test]
+    fn sparse_ids_and_named_calls_match_declared_edges() {
+        let table = DFATable {
+            states: vec![42, 0, u32::MAX],
+            start: 42,
+            accepting: vec![u32::MAX],
+            transitions: vec![
+                Transition {
+                    from_state: 42,
+                    event: "call(x,1)".into(),
+                    to_state: 0,
+                },
+                Transition {
+                    from_state: 42,
+                    event: "call(y,1)".into(),
+                    to_state: u32::MAX,
+                },
+                Transition {
+                    from_state: 0,
+                    event: "emit(plan1)".into(),
+                    to_state: u32::MAX,
+                },
+                Transition {
+                    from_state: u32::MAX,
+                    event: "log(hash1)".into(),
+                    to_state: 42,
+                },
+            ],
+            rate_limits: vec![],
+        };
+        let mut exact = DFAInterpreter::from_table(table.clone());
+        let dfa = OptimizedDFA::from_table(table).unwrap();
+        dfa.validate().unwrap();
+        assert_eq!(exact.current_state(), 42);
+        assert_eq!(dfa.current_state(), 42);
+        assert_eq!(
+            dfa.step(42, &Event::new(EventKind::Call, 1, 0, "y".into())),
+            u32::MAX
+        );
+        assert_eq!(
+            dfa.step(42, &Event::new(EventKind::Call, 1, 0, "z".into())),
+            42
+        );
+        assert_eq!(
+            dfa.step(42, &Event::new(EventKind::Call, 2, 0, "x".into())),
+            42
+        );
+        assert!(exact.process_event("call(z,1)", 0).is_err());
+        let mut state = dfa.current_state();
+        for (text, event) in [
+            ("call(x,1)", Event::new(EventKind::Call, 1, 0, "x".into())),
+            (
+                "emit(plan1)",
+                Event::new(EventKind::Emit, 0, 1, String::new()),
+            ),
+            (
+                "log(hash1)",
+                Event::new(EventKind::Log, 0, 0, String::new()),
+            ),
+        ] {
+            exact.process_event(text, 0).unwrap();
+            state = dfa.step(state, &event);
+            assert_eq!(state, exact.current_state());
+            assert_eq!(dfa.is_accepting(state), exact.is_accepting());
+        }
+    }
+
+    #[test]
+    fn numeric_selectors_keep_rare_and_wide_edges() {
+        let mut transitions: Vec<_> = (0..256)
+            .map(|tag| Transition {
+                from_state: 0,
+                event: format!("call({tag})"),
+                to_state: 1,
+            })
+            .collect();
+        transitions.push(Transition {
+            from_state: 1,
+            event: "call(65535,meta)".into(),
+            to_state: 2,
+        });
+        transitions.push(Transition {
+            from_state: 2,
+            event: "emit(256)".into(),
+            to_state: 0,
+        });
+        let table = DFATable {
+            states: vec![0, 1, 2],
+            start: 0,
+            accepting: vec![0, 1, 2],
+            transitions,
+            rate_limits: vec![],
+        };
+        let dfa = OptimizedDFA::from_table(table).unwrap();
+        for tag in 0..256 {
+            assert_eq!(
+                dfa.step(0, &Event::new(EventKind::Call, tag, 0, String::new())),
+                1
+            );
+        }
+        assert_eq!(
+            dfa.step(1, &Event::new(EventKind::Call, u16::MAX, 0, String::new())),
+            2
+        );
+        assert_eq!(
+            dfa.step(2, &Event::new(EventKind::Emit, 0, 256, String::new())),
+            0
+        );
+        assert_eq!(
+            dfa.step(2, &Event::new(EventKind::Emit, 0, 0, String::new())),
+            2
+        );
+    }
+
+    #[test]
     fn test_rate_limiting() {
         let table = DFATable {
             states: vec![0, 1],
@@ -995,7 +871,7 @@ mod tests {
         // Benchmark hot path
         let start = Instant::now();
         for _ in 0..100_000 {
-            let _ = dfa.step(0, &event);
+            std::hint::black_box(dfa.step(0, &event));
         }
         let duration = start.elapsed();
 
@@ -1092,11 +968,25 @@ mod tests {
             states: vec![0, 1],
             start: 0,
             accepting: vec![0, 1],
-            transitions: vec![Transition {
-                from_state: 0,
-                event: "call(tool1,hash1)".to_string(),
-                to_state: 1,
-            }],
+            // All three events have legal edges. Only the time window
+            // determines whether the final transition is taken.
+            transitions: vec![
+                Transition {
+                    from_state: 0,
+                    event: "call(tool1,hash1)".to_string(),
+                    to_state: 1,
+                },
+                Transition {
+                    from_state: 1,
+                    event: "call(tool1,hash2)".to_string(),
+                    to_state: 1,
+                },
+                Transition {
+                    from_state: 1,
+                    event: "call(tool1,hash3)".to_string(),
+                    to_state: 0,
+                },
+            ],
             rate_limits: vec![RateLimit {
                 tool: "tool1".to_string(),
                 window_ms: 1000,
@@ -1118,6 +1008,9 @@ mod tests {
         let result = interpreter.process_event("call(tool1,hash3)", 2000);
         assert!(result.is_err());
         assert_eq!(result.unwrap_err(), "Rate limit exceeded");
+        assert_eq!(interpreter.current_state(), 1);
+        assert!(interpreter.process_event("call(tool1,hash3)", 2001).is_ok());
+        assert_eq!(interpreter.current_state(), 0);
     }
 
     #[test]

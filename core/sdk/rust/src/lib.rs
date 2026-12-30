@@ -13,7 +13,7 @@
 //!
 //! # Quick Start
 //!
-//! ```rust
+//! ```no_run
 //! use provability_fabric_core_sdk_rust::{
 //!     PolicyKernelClient,
 //!     AccessReceiptClient,
@@ -58,15 +58,18 @@ pub mod generated {
 }
 
 // Re-export common types from generated code
-pub use generated::{egress::*, kernel::*, plan::*, receipt::*, safety_case::*};
+pub use generated::{
+    access_receipt_service_client, egress_firewall_service_client, policy_kernel_service_client,
+    safety_case_service_client,
+};
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn test_sdk_compilation() {
-        // This test ensures the SDK compiles correctly
-        assert!(true);
+    use super::generated::policy_kernel_service_client::PolicyKernelServiceClient;
+    #[tokio::test]
+    async fn generated_client_accepts_lazy_channel() {
+        let channel =
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:50051").connect_lazy();
+        let _client = PolicyKernelServiceClient::new(channel);
     }
 }

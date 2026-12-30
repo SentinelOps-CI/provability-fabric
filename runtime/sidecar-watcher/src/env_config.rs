@@ -20,12 +20,28 @@ pub fn enforce_dsse() -> bool {
     }
 }
 
-/// Shadow bypass is dev-only: requires PF_SHADOW_MODE=1 and non-production profile.
+/// Only local development permits fallback tools, shadow mode and missing budgets.
+/// Keep the historical unset default. Unknown or invalid values fail closed.
+pub fn development_defaults_allowed() -> bool {
+    match env::var(ENV_PROFILE) {
+        Err(env::VarError::NotPresent) => true,
+        Ok(value) => matches!(value.to_ascii_lowercase().as_str(), "dev" | "development"),
+        Err(env::VarError::NotUnicode(_)) => false,
+    }
+}
+
+/// The local demo retains strict policy checks while observing unsigned events.
+pub fn signing_optional() -> bool {
+    development_defaults_allowed()
+        || env::var(ENV_PROFILE).is_ok_and(|value| value.eq_ignore_ascii_case("demo"))
+}
+
+/// Shadow bypass is dev-only and requires PF_SHADOW_MODE=1.
 pub fn shadow_mode_allowed() -> bool {
     if !env_flag(ENV_SHADOW_MODE) {
         return false;
     }
-    !is_production_profile()
+    development_defaults_allowed()
 }
 
 pub fn is_production_profile() -> bool {
@@ -72,7 +88,7 @@ pub fn is_placeholder_evidence_value(value: &str) -> bool {
 
 /// True when egress cert evidence must not use dev fallbacks.
 pub fn evidence_hash_enforced() -> bool {
-    enforce_dsse() || is_production_profile()
+    enforce_dsse() || !development_defaults_allowed()
 }
 
 /// Resolve an evidence hash env var, rejecting missing/placeholder values when enforced.
@@ -81,7 +97,7 @@ pub fn resolve_evidence_hash(name: &str, dev_default: &str) -> Result<String, St
         Ok(v) => v,
         Err(_) if evidence_hash_enforced() => {
             return Err(format!(
-                "missing {name} when DSSE enforcement is active or production profile"
+                "missing {name} when DSSE enforcement is active or development defaults are disabled"
             ));
         }
         Err(_) => {
@@ -96,7 +112,7 @@ pub fn resolve_evidence_hash(name: &str, dev_default: &str) -> Result<String, St
 
     if evidence_hash_enforced() && is_placeholder_evidence_value(&raw) {
         return Err(format!(
-            "rejecting placeholder {name}={raw:?} when DSSE enforcement is active or production profile"
+            "rejecting placeholder {name}={raw:?} when DSSE enforcement is active or development defaults are disabled"
         ));
     }
 

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use uuid::Uuid;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use std::sync::Arc;
 
 /// Represents a human approval request
@@ -112,6 +112,11 @@ pub struct ApprovalConfig {
     pub notification_channels: Vec<String>,
 }
 
+fn approval_expired(value: &str, now: time::OffsetDateTime) -> bool {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .map_or(true, |expiry| expiry <= now)
+}
+
 impl Default for ApprovalConfig {
     fn default() -> Self {
         Self {
@@ -146,7 +151,7 @@ impl ApprovalManager {
     /// Create a new approval request
     pub async fn create_approval_request(&self, tool_call: ToolCall, risk_score: f64, reason: String) -> Result<String> {
         let request_id = Uuid::new_v4().to_string();
-        let expires_at = Utc::now() + chrono::Duration::minutes(self.config.default_timeout_minutes as i64);
+        let expires_at = OffsetDateTime::now_utc() + time::Duration::minutes(self.config.default_timeout_minutes as i64);
 
         let approval_request = ApprovalRequest {
             request_id: request_id.clone(),
@@ -154,8 +159,8 @@ impl ApprovalManager {
             tool_call,
             risk_score,
             reason,
-            created_at: Utc::now().to_rfc3339(),
-            expires_at: expires_at.to_rfc3339(),
+            created_at: OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
+            expires_at: expires_at.format(&time::format_description::well_known::Rfc3339)?,
             status: ApprovalStatus::Pending,
             approver_id: None,
             approval_notes: None,
@@ -196,11 +201,9 @@ impl ApprovalManager {
             }
 
             // Check if request has expired
-            if let Ok(expires_at) = DateTime::parse_from_rfc3339(&request.expires_at) {
-                if Utc::now() > expires_at {
-                    request.status = ApprovalStatus::Expired;
-                    return Ok(false);
-                }
+            if approval_expired(&request.expires_at, time::OffsetDateTime::now_utc()) {
+                request.status = ApprovalStatus::Expired;
+                return Ok(false);
             }
 
             // Update request
@@ -375,10 +378,8 @@ impl ApprovalManager {
         
         if let Some(request) = requests.get(request_id) {
             // Check if expired
-            if let Ok(expires_at) = DateTime::parse_from_rfc3339(&request.expires_at) {
-                if Utc::now() > expires_at {
-                    return Ok(Some(ApprovalStatus::Expired));
-                }
+            if approval_expired(&request.expires_at, time::OffsetDateTime::now_utc()) {
+                return Ok(Some(ApprovalStatus::Expired));
             }
             Ok(Some(request.status.clone()))
         } else {
@@ -432,11 +433,9 @@ impl ApprovalManager {
         let mut expired_requests = Vec::new();
 
         for (request_id, request) in requests.iter() {
-            if let Ok(expires_at) = DateTime::parse_from_rfc3339(&request.expires_at) {
-                if Utc::now() > expires_at {
-                    expired_requests.push(request_id.clone());
-                    expired_count += 1;
-                }
+            if approval_expired(&request.expires_at, time::OffsetDateTime::now_utc()) {
+                expired_requests.push(request_id.clone());
+                expired_count += 1;
             }
         }
 
@@ -460,6 +459,14 @@ impl ApprovalManager {
 mod tests {
     use super::*;
 
+    #[test]
+    fn malformed_and_elapsed_deadlines_fail_closed() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        assert!(approval_expired("invalid", now));
+        assert!(approval_expired("1970-01-01T01:00:00+01:00", now));
+        assert!(!approval_expired("1970-01-01T00:00:00.001Z", now));
+    }
+
     #[tokio::test]
     async fn test_create_approval_request() {
         let config = ApprovalConfig::default();
@@ -472,7 +479,7 @@ mod tests {
             parameters: HashMap::new(),
             risk_score: 0.5,
             kernel_decision: None,
-            timestamp: Utc::now().to_rfc3339(),
+            timestamp: OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
         };
 
         let request_id = manager.create_approval_request(
@@ -498,7 +505,7 @@ mod tests {
             parameters: HashMap::new(),
             risk_score: 0.1,
             kernel_decision: None,
-            timestamp: Utc::now().to_rfc3339(),
+            timestamp: OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
         };
 
         let request_id = manager.create_approval_request(

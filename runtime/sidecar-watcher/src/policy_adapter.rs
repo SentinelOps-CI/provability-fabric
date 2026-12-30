@@ -81,7 +81,6 @@ pub struct PolicyAdapter {
     config: PolicyConfig,
     lean_interface: Option<LeanInterface>,
     epoch_manager: EpochManager,
-    witness_validator: WitnessValidator,
 }
 
 /// Configuration for the policy adapter
@@ -290,7 +289,6 @@ impl PolicyAdapter {
             config,
             lean_interface: Some(LeanInterface::new()),
             epoch_manager: EpochManager::new(),
-            witness_validator: WitnessValidator::new(),
         }
     }
 
@@ -313,12 +311,18 @@ impl PolicyAdapter {
             };
         }
 
-        // Validate epoch
-        if self.config.epoch_validation && ctx.epoch < self.epoch_manager.get_current_epoch() {
+        // Only the active permission snapshot is available to this adapter.
+        let current_epoch = self.epoch_manager.get_current_epoch();
+        if self.config.epoch_validation && ctx.epoch != current_epoch {
+            let reason = if ctx.epoch < current_epoch {
+                "Context epoch is outdated"
+            } else {
+                "Context epoch is ahead of the current epoch"
+            };
             return PermissionResult {
                 allowed: false,
-                reason: "Context epoch is outdated".to_string(),
-                epoch: self.epoch_manager.get_current_epoch(),
+                reason: reason.to_string(),
+                epoch: current_epoch,
                 path_witness_ok: false,
                 label_derivation_ok: false,
                 permit_decision: "reject".to_string(),
@@ -332,32 +336,13 @@ impl PolicyAdapter {
             false
         };
 
-        // Validate witness and label derivation for high assurance mode
-        let (path_witness_ok, label_derivation_ok) = if self.config.witness_validation {
-            match action {
-                Action::Read { doc: _, path } => {
-                    let witness_ok = self
-                        .witness_validator
-                        .validate_merkle_path(path, &ctx.session);
-                    let label_ok = self
-                        .witness_validator
-                        .validate_label_derivation("", "", &[]);
-                    (witness_ok, label_ok)
-                }
-                Action::Write { doc: _, path } => {
-                    let witness_ok = self
-                        .witness_validator
-                        .validate_merkle_path(path, &ctx.session);
-                    let label_ok = self
-                        .witness_validator
-                        .validate_label_derivation("", "", &[]);
-                    (witness_ok, label_ok)
-                }
-                _ => (true, true),
-            }
-        } else {
-            (true, true)
-        };
+        // Ctx carries a session identifier but no field witness, trusted root
+        // or label derivation. Report both checks as unavailable for document
+        // actions that require evidence. Calls and grants have no field path.
+        let evidence_required = (self.config.witness_validation || self.config.high_assurance_mode)
+            && matches!(action, Action::Read { .. } | Action::Write { .. });
+        let path_witness_ok = !evidence_required;
+        let label_derivation_ok = !evidence_required;
 
         // Determine final decision based on enforcement mode
         let final_allowed = match self.config.enforcement_mode {
@@ -477,8 +462,7 @@ impl PolicyAdapter {
 }
 
 /// Enforcement statistics for monitoring
-#[derive(Debug, Clone)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct EnforcementStats {
     pub total_requests: u64,
     pub allowed_requests: u64,
@@ -486,7 +470,6 @@ pub struct EnforcementStats {
     pub violations_recorded: u64,
     pub current_epoch: u64,
 }
-
 
 /// World state for permission evaluation
 #[derive(Debug, Clone)]
@@ -596,14 +579,14 @@ mod tests {
 
     #[test]
     fn test_epoch_validation() {
-        let mut config = PolicyConfig::default();
-        config.epoch_validation = true;
-        let mut adapter = PolicyAdapter::new(config);
+        let mut adapter = PolicyAdapter::new(PolicyConfig {
+            epoch_validation: true,
+            ..PolicyConfig::default()
+        });
 
-        let world = WorldState::new(5);
-        let context = Ctx {
+        let mut context = Ctx {
             session: "session-1".to_string(),
-            epoch: 15, // Too far from world epoch
+            epoch: 15,
             attributes: vec![],
             tenant: "test-tenant".to_string(),
             timestamp: 1234567890,
@@ -619,25 +602,40 @@ mod tests {
             tool: Tool::SendEmail,
         };
 
-        let result = adapter.evaluate_action(&principal, &action, &context);
-        assert!(!result.allowed);
-        assert_eq!(result.permit_decision, "reject");
+        let future = adapter.evaluate_action(&principal, &action, &context);
+        assert!(!future.allowed);
+        assert_eq!(future.permit_decision, "reject");
+        assert_eq!(future.epoch, 1);
+
+        context.epoch = adapter.get_current_epoch();
+        assert!(
+            adapter
+                .evaluate_action(&principal, &action, &context)
+                .allowed
+        );
+        adapter
+            .revoke_principal("other-user".into(), "test".into())
+            .unwrap();
+
+        let stale = adapter.evaluate_action(&principal, &action, &context);
+        assert!(!stale.allowed);
+        assert_eq!(stale.reason, "Context epoch is outdated");
+        assert_eq!(stale.epoch, 2);
+        context.epoch = adapter.get_current_epoch();
+        assert!(
+            adapter
+                .evaluate_action(&principal, &action, &context)
+                .allowed
+        );
     }
 
     #[test]
     fn test_high_assurance_mode() {
-        let mut config = PolicyConfig::default();
-        config.high_assurance_mode = true;
-        config.witness_validation = true;
-        let mut adapter = PolicyAdapter::new(config);
-
-        let world = WorldState::new(1);
         let doc = DocId {
             uri: "test://doc1".to_string(),
             version: 1,
         };
 
-        // Don't add document to world state, so witness validation will fail
         let context = Ctx {
             session: "session-1".to_string(),
             epoch: 1,
@@ -648,19 +646,43 @@ mod tests {
 
         let principal = Principal {
             id: "test-user".to_string(),
-            roles: vec!["reader".to_string()],
+            roles: vec!["reader".to_string(), "writer".to_string()],
             org: "test-org".to_string(),
         };
+        let path = vec!["field1".to_string()];
+        let actions = [
+            Action::Read {
+                doc: doc.clone(),
+                path: path.clone(),
+            },
+            Action::Write { doc, path },
+        ];
 
-        let action = Action::Read {
-            doc: doc.clone(),
-            path: vec!["field1".to_string()],
-        };
-
-        let result = adapter.evaluate_action(&principal, &action, &context);
-        assert!(!result.allowed);
-        assert_eq!(result.permit_decision, "reject");
-        assert!(!result.path_witness_ok);
+        for (high_assurance_mode, witness_validation) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut adapter = PolicyAdapter::new(PolicyConfig {
+                high_assurance_mode,
+                witness_validation,
+                ..PolicyConfig::default()
+            });
+            for action in &actions {
+                let result = adapter.evaluate_action(&principal, action, &context);
+                let evidence_required = high_assurance_mode || witness_validation;
+                assert_eq!(result.allowed, !evidence_required);
+                assert_eq!(result.path_witness_ok, !evidence_required);
+                assert_eq!(result.label_derivation_ok, !evidence_required);
+                // The role verdict precedes the independent witness gate.
+                assert_eq!(
+                    result.permit_decision,
+                    if high_assurance_mode {
+                        "reject"
+                    } else {
+                        "accept"
+                    }
+                );
+            }
+        }
     }
 }
 

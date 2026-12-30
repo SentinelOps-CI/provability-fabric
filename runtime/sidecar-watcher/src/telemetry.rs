@@ -101,7 +101,7 @@ impl TelemetryClient {
         
         let heartbeat = Heartbeat {
             capsule_hash: self.capsule_hash.clone(),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: time::OffsetDateTime::now_utc().unix_timestamp(),
             metrics: HeartbeatMetrics {
                 total_actions: metrics.total_actions,
                 violations: metrics.violations,
@@ -146,7 +146,7 @@ impl TelemetryClient {
         let start_time = std::time::Instant::now();
         let terminate = TerminateFrame {
             capsule_hash: self.capsule_hash.clone(),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: time::OffsetDateTime::now_utc().unix_timestamp(),
             reason,
         };
 

@@ -1,50 +1,62 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 Provability-Fabric Contributors
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::{RwLock, Semaphore};
-use wasmtime::{Engine, Instance, Linker, Module, Store};
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder};
-use tracing::{info, error};
-use metrics::{counter, histogram, gauge};
+use std::time::Instant;
+use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime_wasi::{
+    p2::pipe::MemoryInputPipe,
+    preview1::{self, WasiP1Ctx},
+    I32Exit, WasiCtxBuilder,
+};
+
+struct Host {
+    limits: StoreLimits,
+    wasi: WasiP1Ctx,
+}
+
+const MAX_MODULE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LINEAR_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TABLE_ELEMENTS: usize = 10_000;
 
 #[derive(Parser)]
 #[command(name = "wasm-sandbox")]
 #[command(about = "WebAssembly sandbox for third-party adapters")]
 struct Args {
-    /// Path to the WebAssembly module
+    /// Path to a WebAssembly module exporting _start: () -> ().
     #[arg(short, long)]
     module: PathBuf,
 
-    /// SHA256 hash of the module for verification
+    /// Expected SHA256 digest of the exact bytes to execute.
     #[arg(short, long)]
     expected_hash: Option<String>,
 
-    /// Fuel limit for execution (default: 1000000)
+    /// Fuel budget, including module instantiation and entrypoint execution.
     #[arg(short, long, default_value = "1000000")]
     fuel_limit: u64,
 
-    /// Allow network access (default: false)
+    /// Permit socket imports without granting access to the host network.
     #[arg(long)]
     allow_network: bool,
 
-    /// Allow file system access (default: false)
+    /// Permit path and descriptor imports without preopening host directories.
     #[arg(long)]
     allow_fs: bool,
 
-    /// Input data for the module
+    /// Provide UTF-8 bytes on guest stdin (fd_read needs --allow-fs).
     #[arg(short, long)]
     input: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct VerificationResult {
+#[derive(Debug, Serialize)]
+struct ExecutionResult {
     success: bool,
     witness: Option<serde_json::Value>,
     error: Option<String>,
@@ -52,291 +64,25 @@ struct VerificationResult {
     execution_time_ms: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[allow(dead_code)]
-struct Witness {
-    capsule_hash: String,
-    verification_result: bool,
-    proof_signature: String,
-    timestamp: String,
+fn read_module(path: &Path) -> Result<Vec<u8>> {
+    let file = File::open(path).context("open WebAssembly module")?;
+    ensure!(file.metadata()?.is_file(), "module must be a regular file");
+    let mut bytes = Vec::new();
+    file.take(MAX_MODULE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_MODULE_BYTES,
+        "module exceeds size limit"
+    );
+    Ok(bytes)
 }
 
-#[derive(Debug, Clone)]
-struct PooledInstance {
-    instance: Instance,
-    last_used: Instant,
-    health_status: InstanceHealth,
-    crash_count: u32,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)]
-enum InstanceHealth {
-    Healthy,
-    Degraded,
-    Crashed,
-}
-
-#[allow(dead_code)]
-struct InstancePool {
-    instances: Arc<RwLock<HashMap<String, Vec<PooledInstance>>>>,
-    max_pool_size: usize,
-    max_crashes: u32,
-    health_check_interval: Duration,
-    backpressure_semaphore: Arc<Semaphore>,
-}
-
-impl InstancePool {
-    fn new(max_pool_size: usize, max_crashes: u32) -> Self {
-        Self {
-            instances: Arc::new(RwLock::new(HashMap::new())),
-            max_pool_size,
-            max_crashes,
-            health_check_interval: Duration::from_secs(30),
-            backpressure_semaphore: Arc::new(Semaphore::new(max_pool_size * 2)),
-        }
-    }
-
-    async fn get_instance(&self, adapter_hash: &str, engine: &Engine, module_path: &PathBuf) -> Result<PooledInstance> {
-        let start_time = Instant::now();
-
-        let _permit = self.backpressure_semaphore.acquire().await
-            .context("Failed to acquire backpressure permit")?;
-
-        let mut instances = self.instances.write().await;
-        if let Some(adapter_instances) = instances.get_mut(adapter_hash) {
-            if let Some(index) = adapter_instances.iter().position(|inst| {
-                inst.health_status == InstanceHealth::Healthy
-                    && inst.last_used.elapsed() < Duration::from_secs(300)
-            }) {
-                let mut instance = adapter_instances.remove(index);
-                instance.last_used = Instant::now();
-                let latency = start_time.elapsed();
-                histogram!("instance_pool_get_duration_seconds", latency.as_secs_f64());
-                counter!("instance_pool_hits_total", 1);
-                return Ok(instance);
-            }
-        }
-
-        let current_pool_size = instances.get(adapter_hash).map(|v| v.len()).unwrap_or(0);
-        if current_pool_size < self.max_pool_size {
-            drop(instances);
-
-            let new_instance = self.create_instance(engine, module_path).await?;
-            let latency = start_time.elapsed();
-            histogram!("instance_pool_get_duration_seconds", latency.as_secs_f64());
-            counter!("instance_pool_misses_total", 1);
-            return Ok(new_instance);
-        }
-
-        drop(instances);
-        let instance = self.wait_for_instance(adapter_hash).await?;
-        let latency = start_time.elapsed();
-        histogram!("instance_pool_get_duration_seconds", latency.as_secs_f64());
-        counter!("instance_pool_wait_total", 1);
-        Ok(instance)
-    }
-
-    async fn return_instance(&self, adapter_hash: &str, instance: PooledInstance) {
-        let mut instances = self.instances.write().await;
-        let adapter_instances = instances.entry(adapter_hash.to_string()).or_insert_with(Vec::new);
-
-        if instance.health_status == InstanceHealth::Healthy {
-            adapter_instances.push(instance);
-            counter!("instance_pool_returns_total", 1);
-        } else {
-            counter!("instance_pool_replacements_total", 1);
-            let hash = adapter_hash.to_string();
-            drop(instances);
-            self.replace_unhealthy_instance(hash).await;
-            return;
-        }
-
-        gauge!("instance_pool_size", adapter_instances.len() as f64, "adapter" => adapter_hash.to_string());
-    }
-
-    async fn create_instance(&self, engine: &Engine, module_path: &PathBuf) -> Result<PooledInstance> {
-        let start_time = Instant::now();
-
-        let module = Module::from_file(engine, module_path)
-            .context("Failed to load WebAssembly module")?;
-
-        let wasi_ctx = WasiCtxBuilder::new()
-            .inherit_stdio()
-            .build();
-
-        let mut linker = Linker::new(engine);
-        wasmtime_wasi::add_to_linker(&mut linker, |ctx: &mut WasiCtx| ctx)
-            .context("Failed to add WASI to linker")?;
-
-        let mut store = Store::new(engine, wasi_ctx);
-        store.set_fuel(1_000_000)
-            .context("Failed to set fuel on store")?;
-
-        let instance = linker
-            .instantiate(&mut store, &module)
-            .context("Failed to instantiate WebAssembly module")?;
-
-        let latency = start_time.elapsed();
-        histogram!("instance_creation_duration_seconds", latency.as_secs_f64());
-        counter!("instance_creations_total", 1);
-
-        Ok(PooledInstance {
-            instance,
-            last_used: Instant::now(),
-            health_status: InstanceHealth::Healthy,
-            crash_count: 0,
-        })
-    }
-
-    async fn wait_for_instance(&self, adapter_hash: &str) -> Result<PooledInstance> {
-        let mut attempts = 0;
-        let max_attempts = 10;
-
-        while attempts < max_attempts {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
-            let instances = self.instances.read().await;
-            if let Some(adapter_instances) = instances.get(adapter_hash) {
-                if let Some(index) = adapter_instances.iter().position(|inst| {
-                    inst.health_status == InstanceHealth::Healthy
-                }) {
-                    let mut instances = self.instances.write().await;
-                    if let Some(adapter_instances) = instances.get_mut(adapter_hash) {
-                        let mut instance = adapter_instances.remove(index);
-                        instance.last_used = Instant::now();
-                        return Ok(instance);
-                    }
-                }
-            }
-            attempts += 1;
-        }
-
-        Err(anyhow::anyhow!("Failed to get instance after {} attempts", max_attempts))
-    }
-
-    async fn replace_unhealthy_instance(&self, adapter_hash: String) {
-        info!("Scheduling replacement for unhealthy instance in adapter: {}", adapter_hash);
-    }
-
-    async fn start_health_checker(self: Arc<Self>) {
-        let mut interval = tokio::time::interval(self.health_check_interval);
-        loop {
-            interval.tick().await;
-            let mut instances = self.instances.write().await;
-            for adapter_instances in instances.values_mut() {
-                let mut to_remove = Vec::new();
-                for (index, instance) in adapter_instances.iter_mut().enumerate() {
-                    if instance.last_used.elapsed() > Duration::from_secs(600) {
-                        to_remove.push(index);
-                    } else if instance.crash_count >= 3 {
-                        instance.health_status = InstanceHealth::Crashed;
-                        to_remove.push(index);
-                    }
-                }
-                for &index in to_remove.iter().rev() {
-                    adapter_instances.remove(index);
-                }
-            }
-        }
-    }
-}
-
-struct WasmSandbox {
-    engine: Engine,
-    instance_pool: Arc<InstancePool>,
-}
-
-impl WasmSandbox {
-    fn new(max_pool_size: usize) -> Result<Self> {
-        let mut config = wasmtime::Config::new();
-        config
-            .consume_fuel(true)
-            .wasm_simd(true)
-            .wasm_bulk_memory(true)
-            .wasm_reference_types(true);
-        let engine = Engine::new(&config)?;
-
-        let instance_pool = Arc::new(InstancePool::new(max_pool_size, 3));
-        let pool = Arc::clone(&instance_pool);
-        tokio::spawn(async move {
-            pool.start_health_checker().await;
-        });
-
-        Ok(Self {
-            engine,
-            instance_pool,
-        })
-    }
-
-    async fn execute_module(&self, module_path: &PathBuf, input: &str) -> Result<VerificationResult> {
-        let start_time = Instant::now();
-        let adapter_hash = self.compute_module_hash(module_path).await?;
-
-        let pooled_instance = self.instance_pool.get_instance(&adapter_hash, &self.engine, module_path).await?;
-        let result = self.execute_instance(&pooled_instance.instance, input).await?;
-        self.instance_pool.return_instance(&adapter_hash, pooled_instance).await;
-
-        let latency = start_time.elapsed();
-        histogram!("module_execution_duration_seconds", latency.as_secs_f64());
-        counter!("module_executions_total", 1);
-
-        Ok(result)
-    }
-
-    async fn execute_instance(&self, _instance: &Instance, input: &str) -> Result<VerificationResult> {
-        Ok(VerificationResult {
-            success: true,
-            witness: Some(serde_json::json!({
-                "input": input,
-                "execution_time": "mock"
-            })),
-            error: None,
-            fuel_consumed: 1000,
-            execution_time_ms: 5,
-        })
-    }
-
-    async fn compute_module_hash(&self, module_path: &PathBuf) -> Result<String> {
-        use sha2::{Sha256, Digest};
-        use std::fs;
-
-        let module_bytes = fs::read(module_path)?;
-        let mut hasher = Sha256::new();
-        hasher.update(&module_bytes);
-        let hash = hasher.finalize();
-        Ok(format!("{:x}", hash))
-    }
-
-    /// Scans the WASM module for imports that are prohibited by policy given the
-    /// current allow_network/allow_fs flags. Returns the list of prohibited import
-    /// names found.
-    fn scan_for_prohibited_ops(
-        &self,
-        module_path: &Path,
-        allow_network: bool,
-        allow_fs: bool,
-    ) -> Result<Vec<String>> {
-        let module = Module::from_file(&self.engine, module_path)
-            .context("Failed to load WASM module for prohibited-ops scan")?;
-        let prohibited = build_prohibited_set(allow_network, allow_fs);
-        let mut found = Vec::new();
-        for import in module.imports() {
-            let key = format!("{}::{}", import.module(), import.name());
-            if prohibited.contains(&key) {
-                found.push(key);
-            }
-        }
-        found.sort();
-        found.dedup();
-        Ok(found)
-    }
-}
-
-fn build_prohibited_set(allow_network: bool, allow_fs: bool) -> HashSet<String> {
+fn build_prohibited_set(
+    allow_network: bool,
+    allow_fs: bool,
+) -> HashSet<(&'static str, &'static str)> {
     let mut set = HashSet::new();
     if !allow_fs {
-        for name in &[
+        for name in [
             "path_open",
             "path_filestat_get",
             "path_symlink",
@@ -347,75 +93,285 @@ fn build_prohibited_set(allow_network: bool, allow_fs: bool) -> HashSet<String> 
             "fd_close",
             "fd_fdstat_get",
         ] {
-            set.insert(format!("wasi_snapshot_preview1::{}", name));
-            set.insert(format!("env::{}", name));
+            set.insert(("wasi_snapshot_preview1", name));
+            set.insert(("env", name));
         }
     }
     if !allow_network {
-        for name in &["sock_send", "sock_recv", "sock_connect", "sock_accept"] {
-            set.insert(format!("wasi_snapshot_preview1::{}", name));
-            set.insert(format!("env::{}", name));
+        for name in ["sock_send", "sock_recv", "sock_connect", "sock_accept"] {
+            set.insert(("wasi_snapshot_preview1", name));
+            set.insert(("env", name));
         }
     }
     set
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+fn verify_bytes(bytes: &[u8], expected: Option<&str>) -> Result<()> {
+    ensure!(
+        bytes.len() as u64 <= MAX_MODULE_BYTES,
+        "module exceeds size limit"
+    );
+    if let Some(expected) = expected {
+        let actual = hex::encode(Sha256::digest(bytes));
+        ensure!(expected == actual, "module SHA256 mismatch");
+    }
+    Ok(())
+}
 
-    let args = Args::parse();
+fn engine() -> Result<Engine> {
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    Engine::new(&config)
+}
 
-    info!("Starting WASM sandbox for module: {:?}", args.module);
+fn execute(engine: &Engine, module: &Module, args: &Args) -> Result<ExecutionResult> {
+    let fuel = args.fuel_limit;
+    ensure!(fuel > 0, "fuel limit must be positive");
+    let prohibited = build_prohibited_set(args.allow_network, args.allow_fs);
+    for import in module.imports() {
+        let key = (import.module(), import.name());
+        ensure!(
+            !prohibited.contains(&key),
+            "prohibited import: {}::{}",
+            key.0,
+            key.1
+        );
+    }
 
-    let sandbox = WasmSandbox::new(10)?;
+    // Only the explicit input is visible to the guest. Keep stdout exclusively
+    // for the host's JSON result, including when descriptor imports are allowed.
+    let input = args.input.as_deref().unwrap_or("{}");
+    let wasi = WasiCtxBuilder::new()
+        .stdin(MemoryInputPipe::new(input.as_bytes().to_vec()))
+        .allow_tcp(false)
+        .allow_udp(false)
+        .allow_ip_name_lookup(false)
+        .build_p1();
+    let mut linker = Linker::new(engine);
+    preview1::add_to_linker_sync(&mut linker, |host: &mut Host| &mut host.wasi)?;
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(MAX_LINEAR_MEMORY_BYTES)
+        .table_elements(MAX_TABLE_ELEMENTS)
+        .instances(1)
+        .memories(1)
+        .tables(1)
+        .trap_on_grow_failure(true)
+        .build();
+    let mut store = Store::new(engine, Host { limits, wasi });
+    store.limiter(|host| &mut host.limits);
+    store.set_fuel(fuel)?;
 
-    if let Some(expected_hash) = &args.expected_hash {
-        let actual_hash = sandbox.compute_module_hash(&args.module).await?;
-        if actual_hash != *expected_hash {
-            return Err(anyhow::anyhow!(
-                "Module hash verification failed. Expected {}, got {}",
-                expected_hash,
-                actual_hash
-            ));
+    let start = Instant::now();
+    let outcome = (|| -> Result<()> {
+        let instance = linker
+            .instantiate(&mut store, module)
+            .context("instantiate guest")?;
+        let entry = instance
+            .get_typed_func::<(), ()>(&mut store, "_start")
+            .context("guest must export _start: () -> ()")?;
+        match entry.call(&mut store, ()) {
+            Ok(()) => Ok(()),
+            Err(err) if matches!(err.downcast_ref::<I32Exit>(), Some(I32Exit(0))) => Ok(()),
+            Err(err) => Err(err).context("guest execution failed"),
         }
-        info!("Module hash verified successfully");
-    }
+    })();
+    let consumed = fuel
+        .checked_sub(store.get_fuel()?)
+        .context("invalid fuel accounting")?;
+    Ok(ExecutionResult {
+        success: outcome.is_ok(),
+        // A successful return is execution evidence, not a proof witness.
+        witness: None,
+        error: outcome.err().map(|error| format!("{error:#}")),
+        fuel_consumed: consumed,
+        execution_time_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
 
-    let prohibited_ops = sandbox.scan_for_prohibited_ops(&args.module, args.allow_network, args.allow_fs)?;
-    if !prohibited_ops.is_empty() {
-        error!("Prohibited operations detected: {:?}", prohibited_ops);
-        return Err(anyhow::anyhow!("Module contains prohibited operations: {:?}", prohibited_ops));
-    }
-    info!("Module passed security scan");
-
-    let result = sandbox.execute_module(&args.module, args.input.as_deref().unwrap_or("{}")).await?;
-
-    let output = serde_json::to_string_pretty(&result)?;
-    println!("{}", output);
-
-    if result.success {
-        info!("WASM execution completed successfully");
-        info!("Fuel consumed: {}", result.fuel_consumed);
-        info!("Execution time: {}ms", result.execution_time_ms);
-    } else {
-        error!("WASM execution failed: {:?}", result.error);
+fn main() -> Result<()> {
+    let args = Args::parse();
+    ensure!(args.fuel_limit > 0, "fuel limit must be positive");
+    // Hash and compile the same immutable byte buffer; do not reopen the path.
+    let bytes = read_module(&args.module)?;
+    verify_bytes(&bytes, args.expected_hash.as_deref())?;
+    let engine = engine()?;
+    let module = Module::new(&engine, &bytes).context("compile guest")?;
+    let result = execute(&engine, &module, &args)?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    if !result.success {
         std::process::exit(1);
     }
-
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_sandbox_creation() {
-        assert!(true);
+    use super::*;
+
+    fn run(wat: &str, fuel: u64) -> Result<ExecutionResult> {
+        let engine = engine()?;
+        let module = Module::new(&engine, wat)?;
+        let mut args = Args::parse_from(["sandbox", "-m", "unused.wasm"]);
+        args.fuel_limit = fuel;
+        execute(&engine, &module, &args)
     }
 
     #[test]
-    fn test_hash_verification() {
-        let test_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-        assert_eq!(test_hash.len(), 64);
+    fn real_entrypoint_executes_and_reports_fuel() {
+        let result = run("(module (func (export \"_start\") nop))", 1000).unwrap();
+        assert!(result.success);
+        assert!(result.fuel_consumed > 0 && result.fuel_consumed <= 1000);
+        assert!(result.witness.is_none());
+        assert!(result.error.is_none());
+    }
+
+    #[test]
+    fn guest_trap_is_not_reported_as_success() {
+        let result = run("(module (func (export \"_start\") unreachable))", 1000).unwrap();
+        assert!(!result.success);
+        assert!(result.error.is_some());
+        assert!(result.witness.is_none());
+    }
+
+    #[test]
+    fn entrypoint_fuel_exhaustion_fails() {
+        let result = run("(module (func (export \"_start\") (loop br 0)))", 100).unwrap();
+        assert!(!result.success);
+        assert!(result.fuel_consumed <= 100);
+    }
+
+    #[test]
+    fn instantiation_fuel_exhaustion_fails() {
+        let result = run(
+            "(module (func $init (loop br 0)) (start $init) (func (export \"_start\")))",
+            100,
+        )
+        .unwrap();
+        assert!(!result.success);
+        assert!(result.fuel_consumed <= 100);
+    }
+
+    #[test]
+    fn unresolved_imports_fail() {
+        for import in ["wasi_snapshot_preview1", "env", "unknown"] {
+            let wat =
+                format!("(module (import \"{import}\" \"f\" (func)) (func (export \"_start\")))");
+            assert!(!run(&wat, 1000).unwrap().success);
+        }
+    }
+
+    #[test]
+    fn missing_and_wrong_entrypoints_fail() {
+        for wat in [
+            "(module)",
+            "(module (func (export \"_start\") (param i32)))",
+        ] {
+            assert!(!run(wat, 1000).unwrap().success);
+        }
+    }
+
+    #[test]
+    fn memory_limits_apply_at_instantiation_and_growth() {
+        assert!(
+            !run("(module (memory 1025) (func (export \"_start\")))", 1000)
+                .unwrap()
+                .success
+        );
+        assert!(
+            !run(
+                "(module (memory 1) (func (export \"_start\") i32.const 1024 memory.grow drop))",
+                100_000
+            )
+            .unwrap()
+            .success
+        );
+    }
+
+    #[test]
+    fn hash_validation_binds_the_exact_bytes() {
+        let bytes = b"\0asm\x01\0\0\0";
+        let digest = hex::encode(Sha256::digest(bytes));
+        assert!(verify_bytes(bytes, Some(&digest)).is_ok());
+        assert!(verify_bytes(bytes, Some("incorrect")).is_err());
+        assert!(verify_bytes(b"(module)", Some(&digest)).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_fuel() {
+        assert!(run("(module (func (export \"_start\")))", 0).is_err());
+    }
+
+    #[test]
+    fn wasi_exit_status_is_respected() {
+        for status in [0, 1] {
+            let wat = format!(
+                r#"(module
+                (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                (memory (export "memory") 1)
+                (func (export "_start") i32.const {status} call $exit))"#
+            );
+            let result = run(&wat, 1000).unwrap();
+            assert_eq!(result.success, status == 0, "{result:?}");
+            assert!(result.witness.is_none());
+        }
+    }
+
+    #[test]
+    fn scan_prohibited_ops_respects_independent_flags() {
+        for fs in [false, true] {
+            for network in [false, true] {
+                let prohibited = build_prohibited_set(network, fs);
+                for namespace in ["wasi_snapshot_preview1", "env"] {
+                    assert_eq!(prohibited.contains(&(namespace, "path_open")), !fs);
+                    assert_eq!(prohibited.contains(&(namespace, "sock_recv")), !network);
+                }
+            }
+        }
+    }
+
+    /// Compare complete sets, including the absence of unexpected entries.
+    /// The offline Lean build independently regenerates this reference.
+    #[test]
+    fn import_filter_matches_lean_for_every_configuration() {
+        #[derive(serde::Deserialize)]
+        struct Table<'a> {
+            network: bool,
+            fs: bool,
+            #[serde(borrow)]
+            blocked: HashSet<(&'a str, &'a str)>,
+        }
+        let mut seen = HashSet::new();
+        for line in include_str!("../import-tables.jsonl").lines() {
+            let table: Table<'_> = serde_json::from_str(line).unwrap();
+            assert!(seen.insert((table.network, table.fs)));
+            assert_eq!(build_prohibited_set(table.network, table.fs), table.blocked);
+        }
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn guest_reads_explicit_input_only_with_descriptor_imports_enabled() {
+        // Read one byte from fd 0 through a single iovec and require ASCII 'A'.
+        let wat = r#"(module
+            (import "wasi_snapshot_preview1" "fd_read"
+                (func $read (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "\10\00\00\00\01\00\00\00")
+            (func (export "_start")
+                i32.const 0 i32.const 0 i32.const 1 i32.const 8 call $read
+                if unreachable end
+                i32.const 16 i32.load8_u i32.const 65 i32.ne
+                if unreachable end))"#;
+        let engine = engine().unwrap();
+        let module = Module::new(&engine, wat).unwrap();
+        let mut args =
+            Args::parse_from(["sandbox", "-m", "unused.wasm", "-i", "A", "--allow-network"]);
+        let error = execute(&engine, &module, &args).unwrap_err();
+        assert!(error.to_string().contains("prohibited import"));
+        args.allow_fs = true;
+        let result = execute(&engine, &module, &args).unwrap();
+        assert!(result.success, "{result:?}");
+        args.input = Some("B".into());
+        assert!(!execute(&engine, &module, &args).unwrap().success);
     }
 }

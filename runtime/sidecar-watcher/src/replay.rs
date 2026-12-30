@@ -24,7 +24,6 @@ use crate::time_util;
 /// Custom serialization for std::time::Instant
 mod instant_serde {
     use super::*;
-    
 
     pub fn serialize<S>(instant: &Instant, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -114,65 +113,41 @@ impl ReplaySession {
         }
     }
 
-    /// Add event to replay session
+    /// Keep a serialized event atomic. An event larger than the target
+    /// size gets its own chunk, as it does in the exported replay.
     pub fn add_event(&mut self, event: ReplayEvent) -> Result<(), String> {
-        // Check if chunk buffer needs flushing
-        if self.chunk_buffer.len() >= self.config.chunk_bytes {
+        if self.config.chunk_bytes == 0 {
+            return Err("Replay chunk size must be positive".to_owned());
+        }
+        let bytes =
+            serde_json::to_vec(&event).map_err(|e| format!("Failed to serialize event: {e}"))?;
+        if bytes.len()
+            > self
+                .config
+                .chunk_bytes
+                .saturating_sub(self.chunk_buffer.len())
+        {
             self.flush_chunk()?;
         }
-
-        // Add event to buffer
-        let event_bytes =
-            serde_json::to_vec(&event).map_err(|e| format!("Failed to serialize event: {}", e))?;
-
-        self.chunk_buffer.extend_from_slice(&event_bytes);
+        self.chunk_buffer.extend_from_slice(&bytes);
         self.events.push(event);
-
-        // Check if time-based flush is needed
-        if self.last_flush.elapsed() >= Duration::from_millis(self.config.flush_ms) {
+        if self.chunk_buffer.len() >= self.config.chunk_bytes
+            || self.last_flush.elapsed() >= Duration::from_millis(self.config.flush_ms)
+        {
             self.flush_chunk()?;
         }
-
         Ok(())
     }
 
-    /// Flush current chunk
+    /// Count nonempty runtime flushes. Export uses size-based boundaries
+    /// independently of scheduling and explicit flush requests.
     pub fn flush_chunk(&mut self) -> Result<(), String> {
-        if self.chunk_buffer.is_empty() {
-            return Ok(());
+        if !self.chunk_buffer.is_empty() {
+            self.chunk_buffer.clear();
+            self.last_flush = Instant::now();
+            self.sequence_number += 1;
         }
-
-        // Generate chunk hash for determinism
-        let chunk_hash = self.compute_chunk_hash();
-
-        // Record chunk information
-        let _chunk_info = ChunkInfo {
-            sequence_number: self.sequence_number,
-            size_bytes: self.chunk_buffer.len(),
-            hash: chunk_hash,
-            timestamp: self.get_deterministic_timestamp(),
-        };
-
-        // Clear buffer and update state
-        self.chunk_buffer.clear();
-        self.last_flush = Instant::now();
-        self.sequence_number += 1;
-
         Ok(())
-    }
-
-    /// Compute hash for current chunk
-    fn compute_chunk_hash(&self) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(&self.chunk_buffer);
-        format!("{:x}", hasher.finalize())
-    }
-
-    /// Get deterministic timestamp
-    fn get_deterministic_timestamp(&self) -> u64 {
-        // Use session start time + sequence number for deterministic timestamps
-        let session_start = self.start_time.duration_since(Instant::now()).as_millis() as u64;
-        session_start + self.sequence_number
     }
 
     /// Check for drift in replay execution
@@ -226,52 +201,38 @@ impl ReplaySession {
         }
     }
 
-    /// Generate chunk information
+    /// Derive logical chunks from the event stream. Chunk timestamps are
+    /// the first event time in each group, independent of the export clock.
     fn generate_chunk_info(&self) -> Vec<ChunkInfo> {
-        let mut chunk_info = Vec::new();
-        let mut current_chunk = Vec::new();
-        let mut chunk_sequence = 0;
-
+        let mut chunks = Vec::new();
+        let mut bytes = Vec::new();
+        let mut timestamp = 0;
         for event in &self.events {
-            let event_bytes = serde_json::to_vec(event).unwrap_or_default();
-
-            if current_chunk.len() + event_bytes.len() > self.config.chunk_bytes {
-                // Flush current chunk
-                if !current_chunk.is_empty() {
-                    let mut hasher = Sha256::new();
-                    hasher.update(&current_chunk);
-                    let hash = format!("{:x}", hasher.finalize());
-
-                    chunk_info.push(ChunkInfo {
-                        sequence_number: chunk_sequence,
-                        size_bytes: current_chunk.len(),
-                        hash,
-                        timestamp: self.start_time.elapsed().as_millis() as u64 + chunk_sequence,
-                    });
-
-                    chunk_sequence += 1;
-                    current_chunk.clear();
-                }
+            // All fields in ReplayEvent are JSON values or string-keyed maps.
+            let encoded = serde_json::to_vec(event).expect("JSON-compatible replay event");
+            if !bytes.is_empty()
+                && encoded.len() > self.config.chunk_bytes.saturating_sub(bytes.len())
+            {
+                chunks.push(ChunkInfo::from_bytes(
+                    chunks.len() as u64,
+                    &bytes,
+                    timestamp,
+                ));
+                bytes.clear();
             }
-
-            current_chunk.extend_from_slice(&event_bytes);
+            if bytes.is_empty() {
+                timestamp = event.timestamp;
+            }
+            bytes.extend_from_slice(&encoded);
         }
-
-        // Add final chunk if not empty
-        if !current_chunk.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(&current_chunk);
-            let hash = format!("{:x}", hasher.finalize());
-
-            chunk_info.push(ChunkInfo {
-                sequence_number: chunk_sequence,
-                size_bytes: current_chunk.len(),
-                hash,
-                timestamp: self.start_time.elapsed().as_millis() as u64 + chunk_sequence,
-            });
+        if !bytes.is_empty() {
+            chunks.push(ChunkInfo::from_bytes(
+                chunks.len() as u64,
+                &bytes,
+                timestamp,
+            ));
         }
-
-        chunk_info
+        chunks
     }
 }
 
@@ -292,6 +253,17 @@ pub struct ChunkInfo {
     pub size_bytes: usize,
     pub hash: String,
     pub timestamp: u64,
+}
+
+impl ChunkInfo {
+    fn from_bytes(sequence_number: u64, bytes: &[u8], timestamp: u64) -> Self {
+        Self {
+            sequence_number,
+            size_bytes: bytes.len(),
+            hash: format!("{:x}", Sha256::digest(bytes)),
+            timestamp,
+        }
+    }
 }
 
 /// Drift measurement
@@ -595,27 +567,51 @@ mod tests {
 
     #[test]
     fn test_chunk_flushing() {
-        let mut config = ReplayConfig::default();
-        config.chunk_bytes = 100; // Small chunks for testing
-
-        let mut session = ReplaySession::new("test_session".to_string(), config);
-
-        // Add events until chunk is full
-        for i in 0..10 {
-            let event = ReplayEvent {
-                event_id: format!("event{}", i),
-                event_type: "test".to_string(),
-                timestamp: 1000 + i as u64,
-                payload: serde_json::Value::String("test_data".to_string()),
-                metadata: HashMap::new(),
+        let event = ReplayEvent {
+            event_id: "event1".into(),
+            event_type: "test".into(),
+            timestamp: 1000,
+            payload: serde_json::json!("test_data"),
+            metadata: HashMap::new(),
+        };
+        let encoded = serde_json::to_vec(&event).unwrap();
+        let n = encoded.len();
+        // Exercise undersized, exact, just-under-two and exact-two boundaries.
+        for (limit, per_chunk) in [(n - 1, 1), (n, 1), (2 * n - 1, 1), (2 * n, 2), (10 * n, 10)] {
+            let config = ReplayConfig {
+                chunk_bytes: limit,
+                flush_ms: u64::MAX,
+                ..Default::default()
             };
-
-            session.add_event(event).unwrap();
+            let mut session = ReplaySession::new("test_session".into(), config);
+            for _ in 0..10 {
+                session.add_event(event.clone()).unwrap();
+                assert!(session.chunk_buffer.len() < limit);
+            }
+            session.flush_chunk().unwrap();
+            session.flush_chunk().unwrap();
+            let export = session.export_replay_data();
+            assert_eq!(session.sequence_number as usize, 10 / per_chunk);
+            assert_eq!(export.chunk_info.len(), 10 / per_chunk);
+            let digest = format!("{:x}", Sha256::digest(encoded.repeat(per_chunk)));
+            for (index, chunk) in export.chunk_info.iter().enumerate() {
+                assert_eq!(chunk.sequence_number as usize, index);
+                assert_eq!(chunk.size_bytes, n * per_chunk);
+                assert_eq!(chunk.timestamp, event.timestamp);
+                assert_eq!(chunk.hash, digest);
+            }
         }
 
-        // Force flush
-        session.flush_chunk().unwrap();
-        assert_eq!(session.sequence_number, 1);
+        let mut session = ReplaySession::new(
+            "zero".into(),
+            ReplayConfig {
+                chunk_bytes: 0,
+                ..Default::default()
+            },
+        );
+        assert!(session.add_event(event).is_err());
+        assert!(session.events.is_empty());
+        assert!(session.chunk_buffer.is_empty());
     }
 
     #[test]

@@ -2,10 +2,8 @@
 // Copyright 2025 Provability-Fabric Contributors
 
 use anyhow::Result;
-use hyper::{
-    service::{make_service_fn, service_fn},
-    Body, Request, Response, Server,
-};
+use axum::{body::Body, http::{Request, Response}, Router};
+use axum::{body::Bytes, extract::{FromRequest, rejection::BytesRejection}};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -300,25 +298,20 @@ impl Clone for TelemetryService {
 async fn handle_request(
     req: Request<Body>,
     service: Arc<TelemetryService>,
-) -> Result<Response<Body>, hyper::Error> {
+) -> Result<Response<Body>, BytesRejection> {
     let path = req.uri().path();
     let method = req.method();
 
     match (method.as_str(), path) {
         ("POST", "/telemetry/collect") => {
-            let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
-            let telemetry_data: TelemetryData = serde_json::from_slice(&body_bytes)
-                .unwrap_or_else(|_| TelemetryData {
-                    time_to_first_cert_samples: Vec::new(),
-                    replay_total_tests: 0,
-                    replay_passed_tests: 0,
-                    latency_samples: Vec::new(),
-                    cert_issuance_total: 0,
-                    cert_issuance_failures: 0,
-                    tenant_id_hash: String::new(),
-                    timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64,
-                    version: "1.0".to_string(),
-                });
+            let body_bytes = Bytes::from_request(req, &()).await?;
+            let Ok(telemetry_data) = serde_json::from_slice::<TelemetryData>(&body_bytes) else {
+                return Ok(Response::builder()
+                    .status(400)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(r#"{"success":false,"message":"Invalid telemetry payload"}"#))
+                    .expect("static response"));
+            };
 
             match service.collect_telemetry(telemetry_data).await {
                 Ok(response) => {
@@ -390,23 +383,26 @@ async fn main() -> Result<()> {
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 8084));
 
-    let make_svc = make_service_fn(move |_conn| {
-        let service = service.clone();
-        async move {
-            Ok::<_, hyper::Error>(service_fn(move |req| {
-                let service = service.clone();
-                handle_request(req, service)
-            }))
-        }
-    });
-
-    let server = Server::bind(&addr).serve(make_svc);
-
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let app = Router::new().fallback(move |req| handle_request(req, service.clone()));
     info!("Telemetry Service listening on {}", addr);
-
-    if let Err(e) = server.await {
-        error!("Server error: {}", e);
-    }
-
+    axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn reject_invalid_or_oversized_samples() {
+        let service = Arc::new(TelemetryService::new());
+        let post = |body| Request::post("/telemetry/collect").body(body).unwrap();
+        let reply = handle_request(post(Body::from("{}")), service.clone()).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        let rejection = handle_request(post(Body::from(vec![0_u8; 2 * 1024 * 1024 + 1])), service)
+            .await.unwrap_err();
+        assert_eq!(rejection.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

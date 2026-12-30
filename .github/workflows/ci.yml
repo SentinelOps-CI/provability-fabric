@@ -115,6 +115,8 @@ jobs:
               - '**/lakefile.lean'
               - '**/lake-manifest.json'
               - 'lean-toolchain'
+              - '**/lean-toolchain'
+              - 'scripts/verify-lean.sh'
               - 'core/lean-*/**'
               - 'bundles/**'
               - '.github/workflows/reusable-ci-lean.yml'

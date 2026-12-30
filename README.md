@@ -161,7 +161,7 @@ scripts\install.bat --minimal
 
 Git Bash on Windows can mis-handle paths and execution; prefer **cmd** or **PowerShell** for `install.bat` / `test-new-user.bat`. For Git Bash issues: `bash scripts/windows-troubleshoot.sh`.
 
-The minimal installer builds the CLI and SpecDoc (if present), then runs an isolated unsigned-bundle smoke check. In addition to Git and Go 1.23+, the scripts use standard platform utilities including `tar`; native Windows uses `tar.exe` and PowerShell. Use [standard or full mode](docs/guides/reuse-and-extend.md#install-modes) for selected additional development dependencies. No installation mode establishes production deployment, proof verification or private-standards qualification.
+The minimal installer builds the CLI and SpecDoc (if present), then runs an isolated unsigned-bundle smoke check. In addition to Git and Go 1.25+, the scripts use standard platform utilities including `tar`; native Windows uses `tar.exe` and PowerShell. Use [standard or full mode](docs/guides/reuse-and-extend.md#install-modes) for selected additional development dependencies. No installation mode establishes production deployment, proof verification or private-standards qualification.
 
 ### Option 2 — Compose (Make wrappers)
 
@@ -189,12 +189,12 @@ Native Windows (Command Prompt), from the repository root:
 cd core\cli\pf && go build -o pf.exe . && cd ..\..\.. && core\cli\pf\pf.exe init my-agent
 ```
 
-Optional proof build (requires Lean 4):
+To check the canonical policy, DSL, interpreter and first-level agent proofs,
+install the toolchain pinned in `lean-toolchain` and run the following command
+from the repository root. See [proof coverage and assumptions](proofs/README.md).
 
 ```bash
-cd spec-templates/v1/proofs
-lake build
-cd ../../..
+make lean-offline
 ```
 
 The historical `tests/trust_fire_orchestrator.py` simulation is not an integration or security qualification; see [CONTRIBUTING.md](CONTRIBUTING.md) for scoped tests.
@@ -207,9 +207,9 @@ The historical `tests/trust_fire_orchestrator.py` simulation is not an integrati
 
 | Profile | You need |
 |---------|-----------|
-| **Minimal** | [Go 1.23+](https://go.dev/dl/) (`core/cli/pf/go.mod`). Lean optional for proofs. No Docker/Node/Rust required for bare CLI. |
+| **Minimal** | [Go 1.25+](https://go.dev/dl/) (`core/cli/pf/go.mod`). Lean optional for proofs. No Docker/Node/Rust required for bare CLI. |
 | **CLI + Rust runtime** | Go + [Rust](https://rustup.rs/) (see `rust-toolchain.toml`). Docker/Node optional. |
-| **Full stack** | Go, Python 3.8+, Node 20+, Rust, Docker; Lean and kubectl optional. |
+| **Full stack** | Go 1.26.10+ for the full workspace, Python 3.8+, Node 20+, Rust, Docker; Lean and kubectl optional. |
 
 **Data retention manager (if used):** PostgreSQL, S3, BigQuery, and Python deps (`psycopg2-binary`, `boto3`, `google-cloud-bigquery`, `pandas`, `pyarrow`, `pyyaml`) as required by your deployment.
 

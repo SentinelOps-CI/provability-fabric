@@ -32,7 +32,7 @@ This creates a complete pipeline from formal specification to deployed, verified
 
 - Docker and Kubernetes
 - Lean 4 (for proof development)
-- Go 1.23+ (for core services)
+- Go 1.25+ for the CLI and SDK, 1.26.10+ for the full Go workspace
 - Rust (stable; see root `rust-toolchain.toml`)
 - Node.js 20+ (for UI and ledger)
 

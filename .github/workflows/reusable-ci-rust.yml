@@ -82,6 +82,9 @@ jobs:
         with:
           key-suffix: "-workspace-libs"
 
+      - name: Test generated Rust SDK and client bindings
+        run: cargo test --locked -p provability-fabric-core-sdk-rust
+
       - name: Test workspace libraries
         env:
           FULL: ${{ needs.resolve.outputs.full_workspace }}
@@ -114,6 +117,17 @@ jobs:
     if: needs.resolve.outputs.run_sidecar_curated == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: local_fixture
+          POSTGRES_DB: pf_kms_flow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pf_kms_flow"
+          --health-interval 5s --health-timeout 5s --health-retries 15
     env:
       CARGO_TERM_COLOR: always
       PF_SHADOW_MODE: "1"
@@ -123,7 +137,7 @@ jobs:
       - name: Install protoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+          sudo apt-get install -y protobuf-compiler python3-cryptography postgresql-client
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -140,6 +154,39 @@ jobs:
 
       - name: Ledger any regression gate (F27)
         run: python scripts/count_ledger_any.py --max 20
+
+      - name: Compare the sidecar with Lean labels and independent reference hashes
+        run: |
+          set -euo pipefail
+          expected=$(python3 -c 'import json; from tools.verify_ni_bridge import NIBridgeVerifier; print(json.dumps(NIBridgeVerifier().expected_hashes))')
+          PF_NI_EXPECTED_HASHES="$expected" cargo test --locked -p sidecar-watcher --bin sidecar-watcher -- \
+            ni_monitor::tests:: deterministic_egress::tests:: privacy::epsilon_guard::tests:: log_cursor::tests:: egress_signer::tests:: \
+            dfa::tests::sparse_ids_and_named_calls dfa::tests::numeric_selectors_keep_rare_and_wide_edges
+
+      - name: Verify egress signing through the watcher and proxy
+        env:
+          PF_TEST_KMS_DATABASE_URL: postgres://postgres:local_fixture@127.0.0.1:5432/postgres
+          PF_TEST_KMS_FLOW_URL: postgres://postgres:local_fixture@127.0.0.1:5432/pf_kms_flow
+        run: |
+          set -euo pipefail
+          cargo test --locked -p kms-proxy
+          CARGO_TERM_COLOR=never cargo test --locked -p kms-proxy -- \
+            tests::postgres_reservations_survive_reconnect --exact --ignored | tee "$RUNNER_TEMP/kms-db.log"
+          grep -q '^test result: ok. 1 passed;' "$RUNNER_TEMP/kms-db.log"
+          cargo build --locked -p sidecar-watcher --bin sidecar-watcher -p kms-proxy --bin kms-proxy
+          /usr/bin/python3 scripts/test_egress_signing.py
+
+      - name: Read privacy budgets from an isolated Kubernetes 1.28 API server
+        run: bash scripts/test-privacy-configmap.sh
+
+      - name: Check queue, replay and policy behavior
+        run: |
+          set -euo pipefail
+          cargo test --locked -p sidecar-watcher --lib -- --test-threads=1 \
+            concurrency::tests::test_lock_free_hash_map concurrency::tests::fifo_ concurrency::tests::test_concurrent_ring_buffer egress_cert::tests:: cert_v1::tests::resolves_certificate_schema_over_http \
+            queue_manager::tests:: replay::tests:: policy_adapter::tests:: declassify::tests:: \
+            crypto::tests::test_backpressure_handling crypto::tests::test_batch_verification_workflow crypto::tests::test_cose_sign1_structure
+          cargo test --locked -p sidecar-watcher --test declassify_engine
 
       - name: Curated sidecar and related crate tests
         run: |

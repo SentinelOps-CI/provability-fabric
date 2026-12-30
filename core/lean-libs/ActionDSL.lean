@@ -14,11 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 
-import Mathlib.Data.List.Basic
-import Mathlib.Data.FP.Basic
-import Mathlib.Data.String.Basic
-import Mathlib.Data.Nat.Basic
-
 namespace Fabric
 
 /-- Basic Action type for simple agents -/
@@ -111,9 +106,9 @@ def actionMatches (pattern : ExtendedAction) (action : ExtendedAction) : Bool :=
 /-- Check if a rule matches an action -/
 def ruleMatches (rule : DSLRule) (action : ExtendedAction) (role : String) : Bool :=
   match rule with
-  | DSLRule.Allow rule_role action_pattern guard =>
+  | DSLRule.Allow rule_role action_pattern _ =>
     role == rule_role && actionMatches action_pattern action
-  | DSLRule.Forbid rule_role action_pattern guard =>
+  | DSLRule.Forbid rule_role action_pattern _ =>
     role == rule_role && actionMatches action_pattern action
   | DSLRule.RateLimit _ _ _ => false
   | DSLRule.Budget _ _ => false
@@ -241,5 +236,62 @@ theorem abac_deterministic : ∀ (expr : ABACExpr) (ctx : ABACContext),
   evalABAC expr ctx = evalABAC expr ctx := by
   intro expr ctx
   rfl
+
+/-- A rule of the requested kind names the role, matches the operation and
+has a satisfied guard. This specification uses membership in the original
+list, independently of the evaluator's filter and its two passes. -/
+def activeRule (kind : String → ExtendedAction → ABACExpr → DSLRule)
+    (policy : DSLPolicy) (action : ExtendedAction) (role : String) (ctx : ABACContext) : Prop :=
+  ∃ pattern guard, kind role pattern guard ∈ policy.rules ∧
+    actionMatches pattern action = true ∧ evalABAC guard ctx = true
+
+/-- Permission is exactly a live allow with no live forbid, in any list order. -/
+theorem evaluatePermission_iff (policy : DSLPolicy) (action : ExtendedAction)
+    (role : String) (ctx : ABACContext) :
+    evaluatePermission policy action role ctx = true ↔
+      activeRule DSLRule.Allow policy action role ctx ∧ ¬activeRule DSLRule.Forbid policy action role ctx := by
+  let matched := policy.rules.filter (fun r => ruleMatches r action role)
+  have forbid : (matched.any (fun r => match r with
+      | .Forbid _ _ g => evalABAC g ctx
+      | _ => false)) = true ↔ activeRule DSLRule.Forbid policy action role ctx := by
+    rw [List.any_eq_true]
+    constructor
+    · rintro ⟨r, hr, hg⟩
+      obtain ⟨hm, ha⟩ := List.mem_filter.mp hr
+      cases r with
+      | Forbid name pat guard =>
+        simp only [ruleMatches, Bool.and_eq_true, beq_iff_eq] at ha
+        exact ⟨pat, guard, ha.1.symm ▸ hm, ha.2, hg⟩
+      | _ => contradiction
+    · rintro ⟨pat, guard, hm, ha, hg⟩
+      exact ⟨.Forbid role pat guard, List.mem_filter.mpr ⟨hm, by simp [ruleMatches, ha]⟩, hg⟩
+  have allow : (matched.any (fun r => match r with
+      | .Allow _ _ g => evalABAC g ctx
+      | _ => false)) = true ↔ activeRule DSLRule.Allow policy action role ctx := by
+    rw [List.any_eq_true]
+    constructor
+    · rintro ⟨r, hr, hg⟩
+      obtain ⟨hm, ha⟩ := List.mem_filter.mp hr
+      cases r with
+      | Allow name pat guard =>
+        simp only [ruleMatches, Bool.and_eq_true, beq_iff_eq] at ha
+        exact ⟨pat, guard, ha.1.symm ▸ hm, ha.2, hg⟩
+      | _ => contradiction
+    · rintro ⟨pat, guard, hm, ha, hg⟩
+      exact ⟨.Allow role pat guard, List.mem_filter.mpr ⟨hm, by simp [ruleMatches, ha]⟩, hg⟩
+  simp only [evaluatePermission]
+  split
+  · next h => simp [forbid.mp h]
+  · next h => exact allow.trans (and_iff_left (mt forbid.mpr h)).symm
+
+theorem forbid_wins (policy : DSLPolicy) (action : ExtendedAction)
+    (role : String) (ctx : ABACContext) (h : activeRule DSLRule.Forbid policy action role ctx) :
+    evaluatePermission policy action role ctx = false :=
+  Bool.eq_false_iff.mpr fun ok => ((evaluatePermission_iff ..).mp ok).2 h
+
+theorem deny_without_allow (policy : DSLPolicy) (action : ExtendedAction)
+    (role : String) (ctx : ABACContext) (h : ¬activeRule DSLRule.Allow policy action role ctx) :
+    evaluatePermission policy action role ctx = false :=
+  Bool.eq_false_iff.mpr fun ok => h ((evaluatePermission_iff ..).mp ok).1
 
 end Fabric

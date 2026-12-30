@@ -125,7 +125,10 @@ jobs:
         run: |
           set -euo pipefail
           # Fail closed: root lake package (Fabric marker) — no soft-pass.
-          # Canonical Policy is built via the proofs/ package (sharded / prewarm steps).
+          # Canonical policy has a separate package. Build it once across shards.
+          if [ "${{ matrix.shard }}" = 1 ]; then
+            (cd proofs && lake build)
+          fi
           lake build Fabric
 
       - name: Print snapshot info (if available)

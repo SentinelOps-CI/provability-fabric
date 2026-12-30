@@ -8,19 +8,16 @@ license = "Apache-2.0"
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { version = "0.12.28", features = ["json"] }
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "=0.3.55", features = ["formatting", "parsing", "serde"] }
 uuid = { version = "1.0", features = ["v4"] }
 base64 = "0.21"
 sha2 = "0.10"
-hmac = "0.12"
+ed25519-dalek = "2.2"
 hex = "0.4"
-hyper = { version = "0.14", features = ["full"] }
-tower = "0.4"
-tower-http = { version = "0.4", features = ["cors", "trace"] }
-redis = { version = "0.27", features = ["tokio-comp"] }
+axum = { version = "0.7.9", default-features = false, features = ["http1", "http2", "tokio", "json"] }
 metrics = "0.21"
-metrics-exporter-prometheus = "0.12" 
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }

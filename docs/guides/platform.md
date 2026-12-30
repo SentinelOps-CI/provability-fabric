@@ -232,7 +232,7 @@ Block score ≥ 0.93.
 ### Prerequisites
 
 - Docker & Docker Compose
-- Go 1.21+
+- Go 1.26.10+ for the API gateway
 - Node.js 18+
 - Python 3.8+
 - Lean 4 (optional, for local proofs)

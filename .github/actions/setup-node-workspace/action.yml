@@ -16,7 +16,7 @@ inputs:
     description: Package directory containing package.json / package-lock.json
     required: true
   install-command:
-    description: Install command (npm ci preferred when lockfile is present)
+    description: Install command for the committed lockfile
     required: false
     default: "npm ci --no-fund --no-audit"
   cache:
@@ -27,30 +27,22 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Detect package-lock.json
-      id: lockfile
+    - name: Require committed lockfile
       shell: bash
-      run: |
-        set -euo pipefail
-        lock="${{ inputs.working-directory }}/package-lock.json"
-        if [ -f "$lock" ]; then
-          echo "present=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "present=false" >> "$GITHUB_OUTPUT"
-          echo "No package-lock.json at $lock; Node cache disabled for this install."
-        fi
+      working-directory: ${{ inputs.working-directory }}
+      run: test -f package-lock.json
 
     - name: Set up Node.js (cached)
-      if: inputs.cache != 'none' && inputs.cache != '' && steps.lockfile.outputs.present == 'true'
-      uses: actions/setup-node@v4
+      if: inputs.cache != 'none' && inputs.cache != ''
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: ${{ inputs.node-version }}
         cache: ${{ inputs.cache }}
         cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
 
     - name: Set up Node.js (no cache)
-      if: inputs.cache == 'none' || inputs.cache == '' || steps.lockfile.outputs.present != 'true'
-      uses: actions/setup-node@v4
+      if: inputs.cache == 'none' || inputs.cache == ''
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: ${{ inputs.node-version }}
 
@@ -59,8 +51,4 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       run: |
         set -euo pipefail
-        if [ -f package-lock.json ]; then
-          ${{ inputs.install-command }}
-        else
-          npm install --no-fund --no-audit
-        fi
+        ${{ inputs.install-command }}

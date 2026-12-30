@@ -184,21 +184,21 @@ impl QueueManager {
             .await
             .map_err(|_| QueueError::SemaphoreAcquisitionFailed)?;
 
-        // Enqueue item
-        let mut queue = self.queue.write().await;
-        queue.push_back(item.clone());
-        state.current_queue_length = queue.len();
+        // Capture the length at insertion and release the queue before updating
+        // metrics. A Tokio write guard cannot be re-entered as a reader.
+        let queue_length = {
+            let mut queue = self.queue.write().await;
+            queue.push_back(item.clone());
+            queue.len()
+        };
+        state.current_queue_length = queue_length;
         state.total_requests += 1;
 
-        // Update metrics
-        self.update_metrics_enqueue().await;
+        self.update_metrics_enqueue(queue_length).await;
 
         info!(
             "Enqueued request: {} (detector: {}, priority: {:?}, queue length: {})",
-            item.id,
-            item.detector_type,
-            item.priority,
-            queue.len()
+            item.id, item.detector_type, item.priority, queue_length
         );
 
         Ok(())
@@ -220,12 +220,12 @@ impl QueueManager {
         if let Some(ref item) = item {
             let processing_time = start_time.elapsed();
 
-            // Record response time
-            self.record_response_time(processing_time.as_millis() as u64)
-                .await;
-
-            // Update state
+            // Serialize the window update and publication of its percentile.
+            // An older sample must never overwrite a later snapshot.
             let mut state = self.state.write().await;
+            state.p95_response_time_ms = self
+                .record_response_time(processing_time.as_millis() as u64)
+                .await;
             state.current_queue_length = self.queue.read().await.len();
 
             // Update metrics
@@ -286,7 +286,7 @@ impl QueueManager {
         }
 
         let queue_length = self.queue.read().await.len();
-        let p95_response_time = self.calculate_p95_response_time().await;
+        let p95_response_time = state.p95_response_time_ms;
 
         // Check queue length threshold
         if queue_length as f64
@@ -337,7 +337,7 @@ impl QueueManager {
 
             if activated_at.elapsed() >= cooldown_duration {
                 let queue_length = self.queue.read().await.len();
-                let p95_response_time = self.calculate_p95_response_time().await;
+                let p95_response_time = state.p95_response_time_ms;
 
                 // Check if conditions have improved
                 let queue_ok = queue_length < (self.config.max_queue_length as f64 * 0.6) as usize;
@@ -372,43 +372,26 @@ impl QueueManager {
             .contains(&item.detector_type)
     }
 
-    /// Calculate p95 response time
-    async fn calculate_p95_response_time(&self) -> u64 {
-        let response_times = self.response_times.read().await;
-
-        if response_times.is_empty() {
-            return 0;
-        }
-
-        let mut sorted_times = response_times.clone();
+    /// Append to the rolling window and return its p95 for the caller to publish.
+    async fn record_response_time(&self, time_ms: u64) -> u64 {
+        let mut sorted_times = {
+            let mut response_times = self.response_times.write().await;
+            response_times.push(time_ms);
+            if response_times.len() > self.config.monitoring_window_size {
+                response_times.remove(0);
+            }
+            response_times.clone()
+        };
         sorted_times.sort_unstable();
-
         let p95_idx = (sorted_times.len() as f64 * 0.95) as usize;
         sorted_times.get(p95_idx).copied().unwrap_or(0)
     }
 
-    /// Record response time for monitoring
-    async fn record_response_time(&self, time_ms: u64) {
-        let mut response_times = self.response_times.write().await;
-        response_times.push(time_ms);
-
-        // Keep only recent response times
-        if response_times.len() > self.config.monitoring_window_size {
-            response_times.remove(0);
-        }
-
-        // Update p95 in state
-        let p95 = self.calculate_p95_response_time().await;
-        let mut state = self.state.write().await;
-        state.p95_response_time_ms = p95;
-    }
-
     /// Update metrics for enqueue
-    async fn update_metrics_enqueue(&self) {
+    async fn update_metrics_enqueue(&self, queue_length: usize) {
         let mut metrics = self.metrics.write().await;
         metrics.total_enqueued += 1;
 
-        let queue_length = self.queue.read().await.len();
         metrics.average_queue_length = (metrics.average_queue_length
             * (metrics.total_enqueued - 1) as f64
             + queue_length as f64)
@@ -523,7 +506,25 @@ pub enum QueueError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::sleep;
+
+    const DEADLINE: Duration = Duration::from_secs(2);
+
+    async fn enqueue(manager: &QueueManager, item: QueueItem) -> Result<(), QueueError> {
+        timeout(DEADLINE, manager.enqueue(item))
+            .await
+            .expect("enqueue stalled while updating queue state or metrics")
+    }
+
+    fn test_item(id: usize) -> QueueItem {
+        QueueItem {
+            id: format!("test-{id}"),
+            priority: Priority::Normal,
+            detector_type: "pii_detector".to_string(),
+            created_at: Instant::now(),
+            tenant: "test-tenant".to_string(),
+            payload_size: 1024,
+        }
+    }
 
     #[tokio::test]
     async fn test_queue_manager_creation() {
@@ -539,49 +540,87 @@ mod tests {
         let config = QueueManagerConfig::default();
         let manager = QueueManager::new(config);
 
-        let item = QueueItem {
-            id: "test-1".to_string(),
-            priority: Priority::Normal,
-            detector_type: "pii_detector".to_string(),
-            created_at: Instant::now(),
-            tenant: "test-tenant".to_string(),
-            payload_size: 1024,
-        };
-
-        // Enqueue item
-        assert!(manager.enqueue(item.clone()).await.is_ok());
+        enqueue(&manager, test_item(1)).await.unwrap();
         assert_eq!(manager.queue_length().await, 1);
 
-        // Dequeue item
-        let dequeued = manager.dequeue(Duration::from_millis(100)).await.unwrap();
+        // The API timeout covers waiting for an item, not post-pop accounting.
+        let dequeued = timeout(DEADLINE, manager.dequeue(Duration::from_millis(100)))
+            .await
+            .expect("dequeue stalled while recording response time")
+            .unwrap();
         assert!(dequeued.is_some());
         assert_eq!(dequeued.unwrap().id, "test-1");
         assert_eq!(manager.queue_length().await, 0);
+        let metrics = manager.get_metrics().await;
+        assert_eq!(metrics.total_enqueued, 1);
+        assert_eq!(metrics.total_dequeued, 1);
+        assert_eq!(metrics.average_queue_length, 1.0);
+    }
+
+    #[tokio::test]
+    async fn response_window_evicts_old_samples_and_handles_zero_capacity() {
+        timeout(DEADLINE, async {
+            let manager = QueueManager::new(QueueManagerConfig {
+                monitoring_window_size: 2,
+                ..QueueManagerConfig::default()
+            });
+            assert_eq!(manager.record_response_time(900).await, 900);
+            assert_eq!(manager.record_response_time(10).await, 900);
+            assert_eq!(manager.record_response_time(20).await, 20);
+            let disabled = QueueManager::new(QueueManagerConfig {
+                monitoring_window_size: 0,
+                ..QueueManagerConfig::default()
+            });
+            assert_eq!(disabled.record_response_time(900).await, 0);
+        })
+        .await
+        .expect("response window stalled");
+    }
+
+    #[tokio::test]
+    async fn concurrent_producer_and_consumer_preserve_fifo_and_counts() {
+        let manager = QueueManager::new(QueueManagerConfig::default());
+        timeout(DEADLINE, async {
+            let consume = async {
+                for id in 0..32 {
+                    let item = manager
+                        .dequeue(Duration::from_secs(1))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(item.id, format!("test-{id}"));
+                }
+            };
+            let produce = async {
+                for id in 0..32 {
+                    manager.enqueue(test_item(id)).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::join!(consume, produce);
+            let state = manager.get_state().await;
+            assert_eq!(state.current_queue_length, 0);
+            assert_eq!(state.total_requests, 32);
+            let metrics = manager.get_metrics().await;
+            assert_eq!(metrics.total_enqueued, 32);
+            assert_eq!(metrics.total_dequeued, 32);
+        })
+        .await
+        .expect("concurrent queue operations stalled");
     }
 
     #[tokio::test]
     async fn test_strict_mode_activation() {
-        let mut config = QueueManagerConfig::default();
-        config.max_queue_length = 10;
-        config.strict_mode_threshold = 0.5; // 50%
-
-        let manager = QueueManager::new(config);
+        let manager = QueueManager::new(QueueManagerConfig {
+            max_queue_length: 10,
+            strict_mode_threshold: 0.5,
+            ..QueueManagerConfig::default()
+        });
 
         // Fill queue to trigger strict mode
         for i in 0..6 {
-            let item = QueueItem {
-                id: format!("test-{}", i),
-                priority: Priority::Normal,
-                detector_type: "pii_detector".to_string(),
-                created_at: Instant::now(),
-                tenant: "test-tenant".to_string(),
-                payload_size: 1024,
-            };
-            manager.enqueue(item).await.unwrap();
+            enqueue(&manager, test_item(i)).await.unwrap();
         }
-
-        // Wait for strict mode activation
-        sleep(Duration::from_millis(100)).await;
 
         assert!(manager.is_strict_mode_active().await);
 
@@ -591,27 +630,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_critical_dropping() {
-        let mut config = QueueManagerConfig::default();
-        config.max_queue_length = 10;
-        config.strict_mode_threshold = 0.5;
-
-        let manager = QueueManager::new(config);
+        let manager = QueueManager::new(QueueManagerConfig {
+            max_queue_length: 10,
+            strict_mode_threshold: 0.5,
+            ..QueueManagerConfig::default()
+        });
 
         // Fill queue to trigger strict mode
         for i in 0..6 {
-            let item = QueueItem {
-                id: format!("test-{}", i),
-                priority: Priority::Normal,
-                detector_type: "pii_detector".to_string(),
-                created_at: Instant::now(),
-                tenant: "test-tenant".to_string(),
-                payload_size: 1024,
-            };
-            manager.enqueue(item).await.unwrap();
+            enqueue(&manager, test_item(i)).await.unwrap();
         }
-
-        // Wait for strict mode activation
-        sleep(Duration::from_millis(100)).await;
 
         // Try to enqueue non-critical item
         let non_critical_item = QueueItem {
@@ -623,7 +651,7 @@ mod tests {
             payload_size: 1024,
         };
 
-        let result = manager.enqueue(non_critical_item).await;
+        let result = enqueue(&manager, non_critical_item).await;
         assert!(result.is_err());
 
         if let Err(QueueError::ItemDropped {

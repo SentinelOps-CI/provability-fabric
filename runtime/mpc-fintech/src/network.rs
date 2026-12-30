@@ -93,7 +93,8 @@ pub struct NetworkStats {
     /// Network error rate
     pub error_rate_percent: f64,
     /// Statistics timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: time::OffsetDateTime,
 }
 
 impl NetworkManager {
@@ -114,7 +115,7 @@ impl NetworkManager {
                 avg_rtt_us: 0,
                 throughput_bps: 0,
                 error_rate_percent: 0.0,
-                timestamp: chrono::Utc::now(),
+                timestamp: time::OffsetDateTime::now_utc(),
             })),
         };
         
@@ -279,7 +280,7 @@ impl NetworkManager {
         stats.avg_rtt_us = avg_rtt;
         stats.throughput_bps = total_bytes_sent; // Simplified calculation
         stats.error_rate_percent = error_rate;
-        stats.timestamp = chrono::Utc::now();
+        stats.timestamp = time::OffsetDateTime::now_utc();
         
         stats.clone()
     }

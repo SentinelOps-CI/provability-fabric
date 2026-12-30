@@ -162,9 +162,10 @@ impl DeclassBlock {
 
         for node in graph.keys() {
             if !visited.contains(node)
-                && self.is_cyclic_util(node, &graph, &mut visited, &mut rec_stack)? {
-                    return Ok(true);
-                }
+                && self.is_cyclic_util(node, &graph, &mut visited, &mut rec_stack)?
+            {
+                return Ok(true);
+            }
         }
 
         Ok(false)
@@ -424,7 +425,9 @@ mod tests {
         }];
 
         let block = DeclassBlock::new(rules);
-        assert!(!block.is_well_formed().unwrap());
+        let expected = "Declassification rule widens labels: public -> secret";
+        assert_eq!(block.is_well_formed().unwrap_err(), expected);
+        assert!(matches!(DeclassEnforcer::new(block), Err(reason) if reason == expected));
     }
 
     #[test]
@@ -450,16 +453,41 @@ mod tests {
 
     #[test]
     fn test_label_widening_detection() {
-        let rules = vec![DeclassRule {
+        let narrow = DeclassRule {
+            from_label: SecurityLabel::Secret,
+            to_label: SecurityLabel::Public,
+            conditions: vec!["aggregated".to_string()],
+            derivation: "data_aggregation".to_string(),
+        };
+        let mut enforcer = DeclassEnforcer::new(DeclassBlock::new(vec![narrow.clone()])).unwrap();
+        assert!(enforcer.check_label_widening(&SecurityLabel::Public, &SecurityLabel::Secret));
+        assert!(!enforcer.check_label_widening(&SecurityLabel::Secret, &SecurityLabel::Public));
+
+        let widen = DeclassRule {
             from_label: SecurityLabel::Public,
             to_label: SecurityLabel::Secret,
-            conditions: vec!["condition".to_string()],
-            derivation: "derivation".to_string(),
-        }];
-
-        let block = DeclassBlock::new(rules);
-        let enforcer = DeclassEnforcer::new(block).unwrap();
-
-        assert!(enforcer.check_label_widening(&SecurityLabel::Public, &SecurityLabel::Secret));
+            ..narrow.clone()
+        };
+        assert!(enforcer
+            .update_declass_block(DeclassBlock::new(vec![widen]))
+            .is_err());
+        assert_eq!(
+            enforcer.declass_block().rules(),
+            std::slice::from_ref(&narrow)
+        );
+        assert!(enforcer
+            .enforce_declass(
+                &SecurityLabel::Public,
+                &SecurityLabel::Secret,
+                &narrow.conditions
+            )
+            .is_err());
+        assert!(enforcer
+            .enforce_declass(
+                &SecurityLabel::Secret,
+                &SecurityLabel::Public,
+                &narrow.conditions
+            )
+            .unwrap());
     }
 }

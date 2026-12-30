@@ -1,7 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkWorkspace } from "../scripts/check_npm_lockfile_parity.mjs";
+import { checkLockMetadata, checkWorkspace } from "../scripts/check_npm_lockfile_parity.mjs";
+
+test("local workspace manifests and links do not need tarball metadata", () => {
+  const packages = {
+    "": {},
+    "runtime/ledger": { version: "1.0.0" },
+    "node_modules/ledger": { resolved: "runtime/ledger", link: true },
+    "node_modules/testlib": { resolved: "https://mirror.example/testlib.tgz", integrity: "sha512-a" },
+  };
+  assert.deepEqual(checkLockMetadata("root", { packages }), []);
+});
+
+test("every external package needs a source and digest, including nested dependencies", () => {
+  const path = "runtime/ledger/node_modules/a/node_modules/@scope/lib";
+  const packages = {
+    [path]: { resolved: "https://mirror.example/lib.tgz", integrity: "  " },
+    "node_modules/b": { integrity: "sha512-b" },
+  };
+  assert.deepEqual(checkLockMetadata("root", { packages }), [
+    `root: ${path}: missing integrity`,
+    "root: node_modules/b: missing resolved",
+  ]);
+});
 
 function fixture() {
   const ws="runtime/ledger";

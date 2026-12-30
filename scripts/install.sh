@@ -16,7 +16,7 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$root"
 printf 'Installing development components (%s)\n' "$mode"
 
-command -v go >/dev/null 2>&1 || fail 'Go 1.23+ required (see core/cli/pf/go.mod)'
+command -v go >/dev/null 2>&1 || fail 'Go 1.25+ required (see core/cli/pf/go.mod)'
 if [[ "$mode" != minimal ]]; then
     command -v cargo >/dev/null 2>&1 || fail 'Rust/cargo required for standard/full'
 fi
@@ -59,7 +59,7 @@ if [[ "$mode" == full ]]; then
     if [[ -f console/package.json ]]; then
         if command -v node >/dev/null 2>&1; then
             command -v npm >/dev/null 2>&1 || fail 'npm missing for console install'
-            (cd console && npm install --no-audit --no-fund) || fail 'console dependency install failed'
+            (cd console && npm ci --no-audit --no-fund) || fail 'console dependency install failed'
             printf 'PASS: console dependencies\n'
         else
             printf 'SKIP: optional console dependencies (Node.js absent)\n'

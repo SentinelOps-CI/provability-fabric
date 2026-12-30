@@ -10,7 +10,7 @@ The Provability-Fabric CLI (`pf`) provides a unified interface for managing agen
 
 ### Prerequisites
 
-- Go 1.21+
+- Go 1.25+
 - Kubernetes cluster access
 - Docker (for building images)
 

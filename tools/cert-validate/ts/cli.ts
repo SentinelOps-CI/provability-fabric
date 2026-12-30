@@ -1,41 +1,53 @@
 #!/usr/bin/env node
-import { readFileSync } from 'fs';
-import { resolve } from 'path';
-import Ajv, { JSONSchemaType } from 'ajv';
+// SPDX-License-Identifier: Apache-2.0
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import Ajv, { type AnySchema } from 'ajv';
 
-function loadJSON(path: string): any {
-  return JSON.parse(readFileSync(resolve(path), 'utf8'));
+function loadJSON(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(resolve(path), 'utf8'));
+  } catch (error) {
+    throw new Error(`Cannot read JSON from ${path}: ${error instanceof Error ? error.message : error}`);
+  }
 }
 
-function main() {
-  const args = process.argv.slice(2);
-  const schemaPathIdx = args.indexOf('--schema');
-  const schemaPath = schemaPathIdx >= 0 ? args[schemaPathIdx + 1] : 'external/CERT-V1/schema/cert-v1.schema.json';
-  const files = args.filter(a => !a.startsWith('--') && !a.endsWith('.json') ? false : a.endsWith('.json'));
-  if (files.length === 0) {
-    console.error('Usage: cert-validate --schema <path> <files...>');
-    process.exit(2);
-  }
-  const schema = loadJSON(schemaPath);
-  const ajv = new Ajv({ allErrors: true, strict: false });
-  const validate = ajv.compile(schema);
-  let total = 0, invalid = 0;
-  for (const f of files) {
-    total++;
-    const data = loadJSON(f);
-    const ok = validate(data);
-    if (!ok) {
-      invalid++;
-      console.error(`Invalid: ${f}`);
-      console.error(ajv.errorsText(validate.errors, { separator: '\n' }));
+// Reserve exit code 1 for invalid documents and 2 for invocation or input errors.
+function main(args: string[]): number {
+  const files: string[] = [];
+  let schemaPath: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--schema' && schemaPath === undefined && args[i + 1] && !args[i + 1].startsWith('--')) {
+      schemaPath = args[++i];
+    } else if (arg.startsWith('--')) {
+      throw new Error('Usage: cert-validate [--schema <path>] <files...>');
+    } else {
+      files.push(arg);
     }
   }
-  if (invalid > 0) {
-    process.exit(1);
+  if (!files.length) throw new Error('Usage: cert-validate [--schema <path>] <files...>');
+
+  const schema = loadJSON(schemaPath ?? 'external/CERT-V1/schema/cert-v1.schema.json');
+  const ajv = new Ajv({ allErrors: true, strict: false });
+  // Ajv checks the supplied schema before compiling the document validator.
+  const validate = ajv.compile(schema as AnySchema);
+  let invalid = 0;
+  for (const file of files) {
+    if (!validate(loadJSON(file))) {
+      invalid++;
+      console.error(`Invalid: ${file}`);
+      console.error(ajv.errorsText(validate.errors, { separator: '\\n' }));
+    }
   }
-  console.log(JSON.stringify({ ok: true, total, invalid: 0 }));
+  if (invalid) return 1;
+  console.log(JSON.stringify({ ok: true, total: files.length, invalid }));
+  return 0;
 }
 
-main();
-
-
+try {
+  process.exitCode = main(process.argv.slice(2));
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 2;
+}

@@ -17,7 +17,11 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::error::Error;
+use anyhow::{ensure, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+
+const ALGORITHM: &str = "Ed25519";
 
 use crate::time_util;
 
@@ -37,7 +41,7 @@ impl Default for EgressCertConfig {
         Self {
             enable_certification: true,
             require_signature: true,
-            signature_algorithm: "sha256".to_string(),
+            signature_algorithm: ALGORITHM.to_string(),
             certificate_ttl_seconds: 3600, // 1 hour
             enable_audit_logging: true,
             max_certificates_per_session: 100,
@@ -236,7 +240,7 @@ impl EgressCertificate {
         Self {
             content,
             signature: None,
-            signature_algorithm: "sha256".to_string(),
+            signature_algorithm: ALGORITHM.to_string(),
             public_key: None,
             certificate_chain: Vec::new(),
         }
@@ -275,46 +279,53 @@ impl EgressCertificate {
         self.content.witness_verification = verification;
     }
 
-    /// Sign the certificate
-    pub fn sign(&mut self, _private_key: &str) -> Result<(), Box<dyn Error>> {
-        let content_json = serde_json::to_string(&self.content)?;
-        let mut hasher = Sha256::new();
-        hasher.update(content_json.as_bytes());
-        let hash = hasher.finalize();
+    /// Versioned signing input shared by local signers and the KMS adapter.
+    /// Recursively sort keys even if another crate enables preserve_order.
+    pub fn signing_input(&self) -> Result<String> {
+        ensure!(self.signature_algorithm == ALGORITHM, "unsupported signature algorithm");
+        ensure!(self.certificate_chain.is_empty(), "certificate chains are unsupported");
+        ensure!(self.content.non_interference_verdict.confidence.is_finite(), "invalid confidence");
+        let mut content = serde_json::to_value(&self.content)?;
+        content.sort_all_objects();
+        Ok(format!("provability-fabric/egress/v2/Ed25519\n{}", serde_json::to_string(&content)?))
+    }
 
-        // In a real implementation, this would use proper cryptographic signing
-        // For now, we'll create a simple hash-based signature
-        self.signature = Some(format!("sig_{:x}", hash));
+    /// Sign using a key supplied by the caller. Embedded keys never establish trust.
+    pub fn sign(&mut self, key: &SigningKey) -> Result<()> {
+        let signature = key.sign(self.signing_input()?.as_bytes());
+        self.attach_signature(&key.verifying_key(), &signature)
+    }
+
+    /// Reject mismatched provider output before publishing any signed fields.
+    pub fn attach_signature(&mut self, trusted: &VerifyingKey, signature: &Signature) -> Result<()> {
+        trusted.verify_strict(self.signing_input()?.as_bytes(), signature)?;
+        self.public_key = Some(STANDARD.encode(trusted.as_bytes()));
+        self.signature = Some(STANDARD.encode(signature.to_bytes()));
         Ok(())
     }
 
-    /// Verify the certificate signature
-    pub fn verify_signature(&self) -> Result<bool, Box<dyn Error>> {
-        if let Some(signature) = &self.signature {
-            let content_json = serde_json::to_string(&self.content)?;
-            let mut hasher = Sha256::new();
-            hasher.update(content_json.as_bytes());
-            let hash = hasher.finalize();
-            let expected_signature = format!("sig_{:x}", hash);
-
-            Ok(signature == &expected_signature)
-        } else {
-            Ok(false)
+    /// Verify authenticity under an external trust root. Check lifetime and
+    /// authorization separately when deciding whether to accept the evidence.
+    pub fn verify_signature(&self, trusted: &VerifyingKey) -> Result<bool> {
+        let Some(encoded) = &self.signature else { return Ok(false) };
+        if self.public_key.as_ref() != Some(&STANDARD.encode(trusted.as_bytes()))
+            || self.signature_algorithm != ALGORITHM || !self.certificate_chain.is_empty() {
+            return Ok(false);
         }
+        let Ok(bytes) = STANDARD.decode(encoded) else { return Ok(false) };
+        let Ok(signature) = Signature::from_slice(&bytes) else { return Ok(false) };
+        Ok(trusted.verify_strict(self.signing_input()?.as_bytes(), &signature).is_ok())
     }
 
-    /// Get certificate hash for transparency log
-    pub fn get_certificate_hash(&self) -> String {
-        let mut hasher = Sha256::new();
-        let content_json = serde_json::to_string(&self.content).unwrap_or_default();
-        hasher.update(content_json.as_bytes());
-        format!("{:x}", hasher.finalize())
+    /// Digest of the exact versioned bytes supplied to the signing service.
+    pub fn get_certificate_hash(&self) -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(self.signing_input()?.as_bytes())))
     }
 
     /// Check if certificate is expired
     pub fn is_expired(&self) -> bool {
         let now = time_util::unix_secs();
-        now > self.content.metadata.expires_at
+        now >= self.content.metadata.expires_at
     }
 
     /// Get certificate summary for logging
@@ -487,9 +498,10 @@ mod tests {
             "policy-hash-456".to_string(),
         );
 
-        assert!(cert.sign("private-key").is_ok());
+        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        cert.sign(&key).unwrap();
         assert!(cert.signature.is_some());
-        assert!(cert.verify_signature().unwrap());
+        assert!(cert.verify_signature(&key.verifying_key()).unwrap());
     }
 
     #[test]
@@ -534,15 +546,30 @@ mod tests {
     }
 
     #[test]
-    fn test_egress_certificate_dsse_signature() {
+    fn signature_requires_pinned_key_and_unchanged_content() {
         let mut cert = EgressCertificate::new(
             "session-1".to_string(),
             "bundle-1".to_string(),
             "plan-hash-123".to_string(),
             "policy-hash-456".to_string(),
         );
-        assert!(cert.sign("private-key").is_ok());
-        assert!(cert.verify_signature().unwrap());
+        let attrs = &mut cert.content.permission_evidence.abac_attributes;
+        attrs.insert("z".into(), "last".into());
+        attrs.insert("a".into(), "first".into());
+        let key = SigningKey::generate(&mut rand::rngs::OsRng);
+        let trust = key.verifying_key();
+        cert.sign(&key).unwrap();
+        let mut restored: EgressCertificate = serde_json::from_slice(&serde_json::to_vec(&cert).unwrap()).unwrap();
+        assert!(restored.verify_signature(&trust).unwrap());
+        assert_eq!(cert.get_certificate_hash().unwrap(), restored.get_certificate_hash().unwrap());
+        let other = SigningKey::generate(&mut rand::rngs::OsRng);
+        assert!(!restored.verify_signature(&other.verifying_key()).unwrap());
+        restored.content.policy_hash.push('x');
+        assert!(!restored.verify_signature(&trust).unwrap());
+        restored.sign(&other).unwrap();
+        assert!(!restored.verify_signature(&trust).unwrap());
+        cert.signature_algorithm = "sha256".into();
+        assert!(!cert.verify_signature(&trust).unwrap());
     }
 
     #[test]

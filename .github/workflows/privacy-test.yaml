@@ -145,7 +145,7 @@ jobs:
 
       - name: Build sidecar watcher
         run: |
-          cargo build --release -p sidecar-watcher
+          cargo build --locked --release -p sidecar-watcher
 
       - name: Start mock ledger service
         run: |
@@ -154,9 +154,10 @@ jobs:
           echo $! > ledger.pid
 
       - name: Run privacy load test
-        env:
-          KUBECONFIG: /dev/null
         run: |
+          # This smoke test starts a local watcher without a Kubernetes cluster.
+          # The live ConfigMap job separately checks valid and malformed kubeconfigs.
+          unset KUBECONFIG KUBERNETES_SERVICE_HOST
           SIDECAR_BIN=target/release/sidecar-watcher
           if [ ! -x "$SIDECAR_BIN" ]; then
             echo "ERROR: sidecar binary not found at $SIDECAR_BIN"
@@ -180,8 +181,8 @@ jobs:
             exit 1
           fi
 
-          cargo test -p sidecar-watcher test_privacy_metrics_export -- --nocapture
-          cargo test -p sidecar-watcher test_epsilon_guard_budget_exhaustion -- --nocapture
+          cargo test --locked -p sidecar-watcher test_privacy_metrics_export -- --nocapture
+          cargo test --locked -p sidecar-watcher test_epsilon_guard_budget_exhaustion -- --nocapture
 
       - name: Cleanup
         if: always()
