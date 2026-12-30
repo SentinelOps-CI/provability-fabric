@@ -8,12 +8,12 @@ Provability Fabric connects **specs and Lean proofs** (where present) to **runti
 
 ## Prerequisites
 
-For Step 1, the CLI compilation needs Git and Go 1.23+. The minimal installer and smoke also use standard platform utilities, including `tar` on Unix and `tar.exe` and PowerShell on native Windows. Rust, Node, Docker and Make are for the additional workflows below.
+For Step 1, the CLI compilation needs Git and Go 1.25+. The minimal installer and smoke also use standard platform utilities, including `tar` on Unix and `tar.exe` and PowerShell on native Windows. Rust, Node, Docker and Make are for the additional workflows below.
 
 | Tool | Notes |
 |------|--------|
 | Git | Clone the public repository; initialize external standards only with authorized access when needed |
-| Go 1.23+ | CLI (`core/cli/pf`) |
+| Go 1.25+ | CLI (`core/cli/pf`) |
 | Rust (stable) | See root `rust-toolchain.toml` |
 | Node.js 20+ | Ledger / console |
 | Docker | Compose profiles for platform / ledger / full |

@@ -56,7 +56,7 @@ if "%MODE%"=="full" (
         ) else (
             where npm >nul 2>&1 || goto fail
             pushd console || goto fail
-            call npm install --no-audit --no-fund
+            call npm ci --no-audit --no-fund
             if errorlevel 1 (
                 popd
                 goto fail
@@ -124,7 +124,7 @@ exit /b 0
 echo FAIL: invalid mode or arguments. 1>&2
 exit /b 1
 :missing_go
-echo FAIL: Go 1.23+ required. 1>&2
+echo FAIL: Go 1.25+ required. 1>&2
 exit /b 1
 :missing_cargo
 echo FAIL: Rust/cargo required for standard/full. 1>&2

@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 use metrics::{counter, histogram};
 use uuid::Uuid;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 mod ratelimit;
 mod approvals;
@@ -66,7 +66,8 @@ struct ToolResult {
     result: Option<serde_json::Value>,
     error: Option<String>,
     execution_id: String,
-    timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    timestamp: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,7 +75,8 @@ struct Violation {
     violation_type: String,
     reason: String,
     tool_call: ToolCall,
-    timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    timestamp: OffsetDateTime,
 }
 
 /// Optional per-call context (JWT / explicit tenant override).
@@ -290,7 +292,7 @@ impl ToolBroker {
         ctx: Option<&ExecutionContext>,
     ) -> Result<ToolResult> {
         let start_time = Instant::now();
-        let timestamp = Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         let approved_steps = self.approved_steps.read().await;
         let plan_steps = approved_steps.get(plan_id);
@@ -359,7 +361,7 @@ impl ToolBroker {
         ctx: Option<&ExecutionContext>,
     ) -> Result<ToolResult> {
         let execution_id = Uuid::new_v4().to_string();
-        let timestamp = Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         let tenant_id = match self.resolve_tenant_id(plan_id, step, ctx).await {
             Ok(id) => id,
@@ -416,7 +418,7 @@ impl ToolBroker {
                     parameters: step.args.clone(),
                     risk_score,
                     kernel_decision: None,
-                    timestamp: Utc::now().to_rfc3339(),
+                    timestamp: OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
                 };
 
                 let approval_id = self

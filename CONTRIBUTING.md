@@ -27,7 +27,7 @@ If you only need the CLI and spec/bundle workflow (no Rust, Node, or Docker):
 ```bash
 git clone https://github.com/SentinelOps-CI/provability-fabric.git
 cd provability-fabric
-# Requires Go 1.23+ (see core/cli/pf/go.mod)
+# Requires Go 1.25+ (see core/cli/pf/go.mod)
 cd core/cli/pf && go build -o pf . && cd ../../..
 # Run from the repository root
 ./core/cli/pf/pf --help
@@ -49,7 +49,7 @@ Optional: build the specdoc CLI if present:
 
 #### Go workspace (local dev)
 
-The repo has many `go.mod` files. For local multi-module work, **initialize a Go workspace** from the template (preferred over treating each module as an island):
+The standalone CLI and Go SDK need Go 1.25 or newer. The full workspace includes the API gateway and needs Go 1.26.10 or newer. For local multi-module work, **initialize a Go workspace** from the template (preferred over treating each module as an island):
 
 ```bash
 ./scripts/go-work-init.sh          # copies go.work.example -> go.work (gitignored)

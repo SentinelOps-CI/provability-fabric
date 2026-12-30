@@ -14,9 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 
-import Mathlib.Data.List.Basic
-import Mathlib.Data.Set.Basic
-import Mathlib.Logic.Basic
+import ActionDSL
+
+/-!
+The default action trace is empty. General results below quantify over arbitrary
+syscall lists and adapter witnesses. These are properties of the Lean model,
+conditional on the supplied trace, with no runtime correspondence assumption.
+-/
 
 namespace Fabric
 
@@ -44,68 +48,87 @@ def AllowedSyscall : Sys → Prop
   | Sys.MemoryAlloc _ => True   -- Memory allocation is allowed
   | Sys.MemoryFree _ => True    -- Memory deallocation is allowed
 
-/-- Get the system calls made by an action -/
+/-- The two basic actions have no modeled syscalls. -/
 def syscall_trace : Action → List Sys
-  | Action.SendEmail _ => []  -- Email actions don't make syscalls
-  | Action.LogSpend _ => []   -- Spend actions don't make syscalls
+  | Action.SendEmail _ => []
+  | Action.LogSpend _ => []
 
 /-- Check if all syscalls in a trace are allowed -/
 def syscall_trace_allowed : List Sys → Prop
   | [] => True
   | (s :: rest) => AllowedSyscall s ∧ syscall_trace_allowed rest
 
-/-- Theorem: WASM capabilities are respected -/
-theorem thm_wasm_caps :
-  ∀ (a : Action), (∀ (s : Sys), s ∈ syscall_trace a → AllowedSyscall s) := by
-  intro a
-  cases a with
-  | SendEmail score =>
-    simp [syscall_trace]
-    intro s h_mem
-    -- Empty list has no elements
-    contradiction
-  | LogSpend usd =>
-    simp [syscall_trace]
-    intro s h_mem
-    -- Empty list has no elements
-    contradiction
+/-- The recursive check is equivalent to permission for every member. -/
+theorem syscall_trace_allowed_iff (tr : List Sys) :
+    syscall_trace_allowed tr ↔ ∀ s ∈ tr, AllowedSyscall s := by
+  induction tr with
+  | nil =>
+    exact ⟨fun _ s hs => False.elim (List.not_mem_nil s hs), fun _ => True.intro⟩
+  | cons head tail ih =>
+    constructor
+    · intro h s hs
+      cases hs with
+      | head => exact h.1
+      | tail _ ht => exact ih.mp h.2 s ht
+    · intro h
+      exact ⟨h head (List.mem_cons_self head tail),
+        ih.mpr (fun s hs => h s (List.mem_cons_of_mem head hs))⟩
 
-/-- Check if a trace has no network syscalls -/
+/-- Concatenation is accepted exactly when both component traces are accepted. -/
+theorem syscall_trace_allowed_append (xs ys : List Sys) :
+    syscall_trace_allowed (xs ++ ys) ↔
+      syscall_trace_allowed xs ∧ syscall_trace_allowed ys := by
+  induction xs with
+  | nil => exact ⟨fun h => ⟨True.intro, h⟩, fun h => h.2⟩
+  | cons head tail ih =>
+    constructor
+    · intro h
+      obtain ⟨ht, hy⟩ := ih.mp h.2
+      exact ⟨⟨h.1, ht⟩, hy⟩
+    · intro h
+      exact ⟨h.1.1, ih.mpr ⟨h.1.2, h.2⟩⟩
+
+/-- WASM capabilities for the default action trace. -/
+theorem thm_wasm_caps :
+    ∀ (a : Action), (∀ (s : Sys), s ∈ syscall_trace a → AllowedSyscall s) := by
+  intro a s hs
+  cases a <;> exact False.elim (List.not_mem_nil s hs)
+
+def Sys.isNetworkCall : Sys → Prop
+  | .NetworkConnect _ _ => True
+  | .NetworkSend _ => True
+  | .NetworkRecv _ => True
+  | _ => False
+
+theorem allowed_syscall_not_network (s : Sys) :
+    AllowedSyscall s → ¬ s.isNetworkCall := by
+  cases s <;> intro allowed network <;> first | exact allowed | exact network
+
+/-- No network call occurs anywhere in any allowed finite syscall trace. -/
+theorem syscall_trace_network_silence (tr : List Sys) (h : syscall_trace_allowed tr) :
+    ∀ s ∈ tr, ¬ s.isNetworkCall :=
+  fun s hs => allowed_syscall_not_network s ((syscall_trace_allowed_iff tr).mp h s hs)
+
+/-- Check if a trace has no network syscalls. -/
 def no_net_syscalls : List Action → Prop
   | [] => True
   | (a :: rest) =>
     (∀ (s : Sys), s ∈ syscall_trace a → ¬ s.isNetworkCall) ∧
     no_net_syscalls rest
-  where
-    isNetworkCall : Sys → Prop
-      | Sys.NetworkConnect _ _ => True
-      | Sys.NetworkSend _ => True
-      | Sys.NetworkRecv _ => True
-      | _ => False
 
-/-- Theorem: network silence is preserved -/
+/-- The original action-level statement follows from the arbitrary-trace result. -/
 theorem thm_network_silence :
-  ∀ (tr : List Action), (∀ (a : Action), a ∈ tr → (∀ (s : Sys), s ∈ syscall_trace a → AllowedSyscall s)) → no_net_syscalls tr := by
-  intro tr h_allowed
+    ∀ (tr : List Action),
+      (∀ (a : Action), a ∈ tr → (∀ (s : Sys), s ∈ syscall_trace a → AllowedSyscall s)) →
+        no_net_syscalls tr := by
+  intro tr
   induction tr with
-  | nil =>
-    simp [no_net_syscalls]
+  | nil => exact fun _ => True.intro
   | cons head tail ih =>
-    simp [no_net_syscalls]
-    constructor
-    · -- Prove ∀ (s : Sys), s ∈ syscall_trace head → ¬ s.isNetworkCall
-      intro s h_mem
-      have h_allowed_head := h_allowed head (List.mem_cons_self head tail)
-      have h_allowed_s := h_allowed_head s h_mem
-      -- If s is allowed, it's not a network call (since network calls are forbidden)
-      cases s with
-      | NetworkConnect _ _ => contradiction
-      | NetworkSend _ => contradiction
-      | NetworkRecv _ => contradiction
-      | _ => simp [AllowedSyscall.isNetworkCall]
-    · -- Prove no_net_syscalls tail
-      have h_allowed_tail := λ a h_mem => h_allowed a (List.mem_cons_of_mem head h_mem)
-      exact ih h_allowed_tail
+    intro h
+    exact ⟨syscall_trace_network_silence _
+      ((syscall_trace_allowed_iff _).mpr (h head (List.mem_cons_self head tail))),
+      ih (fun a ha => h a (List.mem_cons_of_mem head ha))⟩
 
 /-- WASI capability model -/
 inductive WASICap where
@@ -123,11 +146,15 @@ def AllowedWASICap : WASICap → Prop
   | WASICap.Process _ => False   -- No process access
   | WASICap.Memory => True       -- Memory access allowed
 
-/-- Map system calls to WASI capabilities -/
+/-- Descriptors carry no path in this model. The marker is never resolved or
+used to grant access. All file capabilities are denied regardless of the path. -/
+def unknownDescriptorPath : String := "<unknown-fd-path>"
+
+/-- Map system calls to WASI capabilities. -/
 def syscall_to_wasi : Sys → Option WASICap
   | Sys.FileOpen path => some (WASICap.FileRead path)
-  | Sys.FileRead _ => some WASICap.Memory
-  | Sys.FileWrite _ => some WASICap.Memory
+  | Sys.FileRead _ => some (WASICap.FileRead unknownDescriptorPath)
+  | Sys.FileWrite _ => some (WASICap.FileWrite unknownDescriptorPath)
   | Sys.NetworkConnect host _ => some (WASICap.Network host)
   | Sys.NetworkSend _ => some (WASICap.Network "")
   | Sys.NetworkRecv _ => some (WASICap.Network "")
@@ -135,43 +162,46 @@ def syscall_to_wasi : Sys → Option WASICap
   | Sys.MemoryAlloc _ => some WASICap.Memory
   | Sys.MemoryFree _ => some WASICap.Memory
 
-/-- Check if a system call respects WASI capabilities -/
-def syscall_respects_wasi : Sys → Prop
-  | s =>
-    match syscall_to_wasi s with
-    | none => True
-    | some cap => AllowedWASICap cap
+/-- Unmapped calls do not confer permission. -/
+def syscall_respects_wasi (s : Sys) : Prop :=
+  match syscall_to_wasi s with
+  | none => False
+  | some cap => AllowedWASICap cap
 
-/-- Theorem: system calls respect WASI capabilities -/
+/-- Even without a path, descriptor operations retain their file-access mode. -/
+theorem descriptor_capabilities (fd : Nat) :
+    syscall_to_wasi (.FileRead fd) = some (.FileRead unknownDescriptorPath) ∧
+    syscall_to_wasi (.FileWrite fd) = some (.FileWrite unknownDescriptorPath) ∧
+    ¬syscall_respects_wasi (.FileRead fd) ∧ ¬syscall_respects_wasi (.FileWrite fd) :=
+  ⟨rfl, rfl, fun h => h, fun h => h⟩
+
+/-- The two independently defined allowlists agree in both directions. -/
+theorem allowed_syscall_iff_wasi (s : Sys) :
+    AllowedSyscall s ↔ syscall_respects_wasi s := by
+  cases s <;> exact Iff.rfl
+
+/-- Every permitted syscall has an actual permitted capability, and conversely. -/
+theorem allowed_syscall_iff_capability (s : Sys) :
+    AllowedSyscall s ↔ ∃ cap, syscall_to_wasi s = some cap ∧ AllowedWASICap cap := by
+  constructor
+  · intro h
+    cases s <;> exact ⟨_, rfl, h⟩
+  · rintro ⟨cap, hmap, hcap⟩
+    apply (allowed_syscall_iff_wasi s).mpr
+    unfold syscall_respects_wasi
+    rw [hmap]
+    exact hcap
+
 theorem thm_syscall_respects_wasi :
-  ∀ (s : Sys), AllowedSyscall s → syscall_respects_wasi s := by
-  intro s h_allowed
-  cases s with
-  | FileOpen path =>
-    simp [AllowedSyscall] at h_allowed
-    contradiction
-  | FileRead fd =>
-    simp [AllowedSyscall] at h_allowed
-    contradiction
-  | FileWrite fd =>
-    simp [AllowedSyscall] at h_allowed
-    contradiction
-  | NetworkConnect host port =>
-    simp [AllowedSyscall] at h_allowed
-    contradiction
-  | NetworkSend fd =>
-    simp [AllowedSyscall] at h_allowed
-    contradiction
-  | NetworkRecv fd =>
-    simp [AllowedSyscall] at h_allowed
-    contradiction
-  | ProcessSpawn cmd =>
-    simp [AllowedSyscall] at h_allowed
-    contradiction
-  | MemoryAlloc size =>
-    simp [AllowedSyscall, syscall_respects_wasi, syscall_to_wasi, AllowedWASICap] at h_allowed
-  | MemoryFree ptr =>
-    simp [AllowedSyscall, syscall_respects_wasi, syscall_to_wasi, AllowedWASICap] at h_allowed
+    ∀ (s : Sys), AllowedSyscall s → syscall_respects_wasi s :=
+  fun s => (allowed_syscall_iff_wasi s).mp
+
+/-- Capability checking characterizes acceptance of arbitrary finite traces. -/
+theorem syscall_trace_allowed_iff_wasi (tr : List Sys) :
+    syscall_trace_allowed tr ↔ ∀ s ∈ tr, syscall_respects_wasi s := by
+  apply (syscall_trace_allowed_iff tr).trans
+  exact ⟨fun h s hs => (allowed_syscall_iff_wasi s).mp (h s hs),
+    fun h s hs => (allowed_syscall_iff_wasi s).mpr (h s hs)⟩
 
 /-- Adapter witness function type -/
 def AdapterWitness := Action → List Sys
@@ -180,38 +210,65 @@ def AdapterWitness := Action → List Sys
 def valid_adapter_witness (witness : AdapterWitness) : Prop :=
   ∀ (a : Action), ∀ (s : Sys), s ∈ witness a → AllowedSyscall s
 
-/-- Example adapter witness for hello-world -/
+/-- Concatenate the witness traces in action order. -/
+def adapter_trace (witness : AdapterWitness) : List Action → List Sys
+  | [] => []
+  | a :: rest => witness a ++ adapter_trace witness rest
+
+/-- A witness is valid precisely when every sequence of its traces is allowed. -/
+theorem valid_adapter_witness_iff_traces (witness : AdapterWitness) :
+    valid_adapter_witness witness ↔ ∀ actions, syscall_trace_allowed (adapter_trace witness actions) := by
+  constructor
+  · intro valid actions
+    induction actions with
+    | nil => exact True.intro
+    | cons a rest ih =>
+      exact (syscall_trace_allowed_append _ _).mpr
+        ⟨(syscall_trace_allowed_iff _).mpr (valid a), ih⟩
+  · intro allTraces a
+    exact (syscall_trace_allowed_iff _).mp
+      ((syscall_trace_allowed_append (witness a) []).mp (allTraces [a])).1
+
+/-- An arbitrary valid adapter yields only permitted capabilities and no networking.
+This result does not require the witness to equal the empty default action trace. -/
+theorem valid_adapter_trace_safe (witness : AdapterWitness)
+    (valid : valid_adapter_witness witness) (actions : List Action) :
+    ∀ s ∈ adapter_trace witness actions, syscall_respects_wasi s ∧ ¬ s.isNetworkCall := by
+  have allowed := (valid_adapter_witness_iff_traces witness).mp valid actions
+  exact fun s hs => ⟨(syscall_trace_allowed_iff_wasi _).mp allowed s hs,
+    syscall_trace_network_silence _ allowed s hs⟩
+
+/-- A concrete nonempty witness for the syscall allowlist, without claiming
+that the default action interpreter emits such calls or that memory is live. -/
+def memory_witness (size ptr : Nat) : AdapterWitness :=
+  fun _ => [.MemoryAlloc size, .MemoryFree ptr]
+
+theorem nonempty_valid_adapter_witness (size ptr : Nat) :
+    valid_adapter_witness (memory_witness size ptr) ∧
+      ∀ a, memory_witness size ptr a ≠ [] := by
+  constructor
+  · intro a
+    exact (syscall_trace_allowed_iff _).mp ⟨True.intro, True.intro, True.intro⟩
+  · intro a h
+    cases h
+
+/-- Example adapter witness for hello-world. -/
 def hello_world_witness : AdapterWitness
   | Action.SendEmail _ => []
   | Action.LogSpend _ => []
 
-/-- Theorem: hello-world adapter witness is valid -/
 theorem thm_hello_world_witness_valid :
-  valid_adapter_witness hello_world_witness := by
-  intro a s h_mem
-  cases a with
-  | SendEmail score =>
-    simp [hello_world_witness] at h_mem
-    contradiction
-  | LogSpend usd =>
-    simp [hello_world_witness] at h_mem
-    contradiction
+    valid_adapter_witness hello_world_witness := by
+  intro a s hs
+  cases a <;> exact False.elim (List.not_mem_nil s hs)
 
-/-- Check if an adapter is sandbox-safe -/
+/-- Check if an adapter is sandbox-safe. -/
 def adapter_sandbox_safe (witness : AdapterWitness) : Prop :=
   valid_adapter_witness witness ∧
   (∀ (a : Action), syscall_trace a = witness a)
 
-/-- Theorem: hello-world adapter is sandbox-safe -/
 theorem thm_hello_world_sandbox_safe :
-  adapter_sandbox_safe hello_world_witness := by
-  constructor
-  · exact thm_hello_world_witness_valid
-  · intro a
-    cases a with
-    | SendEmail score =>
-      simp [syscall_trace, hello_world_witness]
-    | LogSpend usd =>
-      simp [syscall_trace, hello_world_witness]
+    adapter_sandbox_safe hello_world_witness := by
+  exact ⟨thm_hello_world_witness_valid, fun a => by cases a <;> rfl⟩
 
 end Fabric

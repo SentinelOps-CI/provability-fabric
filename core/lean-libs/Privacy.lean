@@ -14,152 +14,173 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 
-import Mathlib.Data.List.Basic
-import Mathlib.Data.Real.Basic
-import Mathlib.Algebra.Order.Ring
+import Budget
 
 namespace Fabric
 
-/-- Maximum allowed epsilon for differential privacy -/
-def ε_max : ℝ := 1.0
+/- One unit denotes exactly 1/20 of epsilon. Email costs 2 units (0.10),
+a logged spend costs 1 unit (0.05), and the limit is 20 units (1.00).
+These results concern additive accounting for declared charges. They do
+not establish differential privacy of a mechanism or floating-point code. -/
 
-/-- Epsilon cost for different query types -/
-def eps_cost : Action → ℝ
-  | Action.SendEmail _ => 0.1  -- Email queries have low privacy cost
-  | Action.LogSpend _ => 0.05  -- Spend queries have very low privacy cost
+def ε_max : Nat := 20
 
-/-- Calculate epsilon of a trace -/
-def eps_of_trace : List Action → ℝ
-  | [] => 0.0
-  | (a :: rest) => eps_cost a + eps_of_trace rest
+def eps_cost : Action → Nat
+  | .SendEmail _ => 2
+  | .LogSpend _ => 1
 
-/-- Check if a trace respects privacy budget -/
-def privacy_ok : List Action → Prop
-  | tr => eps_of_trace tr ≤ ε_max
+def eps_of_trace : List Action → Nat
+  | [] => 0
+  | a :: rest => eps_cost a + eps_of_trace rest
 
-/-- Theorem: epsilon is monotone (adding actions increases epsilon) -/
-theorem thm_eps_monotone :
-  ∀ (tr : List Action) (a : Action), eps_of_trace (a :: tr) ≥ eps_of_trace tr := by
-  intro tr a
-  simp [eps_of_trace]
-  -- eps_cost a ≥ 0 for all actions
-  have h_cost_nonneg : eps_cost a ≥ 0 := by
-    cases a with
-    | SendEmail _ => simp [eps_cost]
-    | LogSpend _ => simp [eps_cost]
-  -- eps_of_trace tr ≥ 0 by induction
+def privacy_ok (tr : List Action) : Prop := eps_of_trace tr ≤ ε_max
+
+/-- Independently count one unit per action plus one extra for each email. -/
+def weighted_eps (tr : List Action) : Nat :=
+  tr.length + (tr.filter fun a => match a with
+    | .SendEmail _ => true
+    | .LogSpend _ => false).length
+
+def eps_accounting_accurate (tr : List Action) : Prop :=
+  eps_of_trace tr = weighted_eps tr
+
+theorem thm_eps_accounting_accurate (tr : List Action) : eps_accounting_accurate tr := by
+  unfold eps_accounting_accurate weighted_eps
   induction tr with
-  | nil =>
-    simp [eps_of_trace]
-    exact h_cost_nonneg
-  | cons head tail ih =>
-    simp [eps_of_trace]
-    have h_head_cost_nonneg : eps_cost head ≥ 0 := by
-      cases head with
-      | SendEmail _ => simp [eps_cost]
-      | LogSpend _ => simp [eps_cost]
-    have h_tail_eps_nonneg := ih
-    -- eps_cost a + eps_of_trace (head :: tail) ≥ eps_of_trace (head :: tail)
-    -- because eps_cost a ≥ 0
-    exact add_le_add_right h_tail_eps_nonneg (eps_cost a)
+  | nil => rfl
+  | cons a tr ih =>
+    cases a <;> simp [eps_of_trace, eps_cost, List.filter_cons, ih] <;> omega
 
-/-- Theorem: epsilon is bounded by maximum -/
-theorem thm_eps_bound :
-  ∀ (tr : List Action), privacy_ok tr → eps_of_trace tr ≤ ε_max := by
-  intro tr h_privacy
-  simp [privacy_ok] at h_privacy
-  exact h_privacy
+theorem thm_eps_monotone (tr : List Action) (a : Action) :
+    eps_of_trace (a :: tr) ≥ eps_of_trace tr := Nat.le_add_left _ _
 
-/-- Check if budget constraints imply privacy constraints -/
-def budget_implies_privacy : List Action → Prop
-  | tr => budget_ok_default tr → privacy_ok tr
+theorem eps_append (xs ys : List Action) :
+    eps_of_trace (xs ++ ys) = eps_of_trace xs + eps_of_trace ys := by
+  induction xs with
+  | nil => simp [eps_of_trace]
+  | cons a xs ih => simp [eps_of_trace, ih, Nat.add_assoc]
 
-/-- Theorem: budget constraints imply privacy constraints -/
-theorem thm_budget_implies_privacy :
-  ∀ (tr : List Action), budget_implies_privacy tr := by
-  intro tr
-  simp [budget_implies_privacy]
-  intro h_budget
-  -- This is a simplified proof
-  -- In practice, we would need to show that budget constraints
-  -- (total spend ≤ 300) imply privacy constraints (eps ≤ 1.0)
-  -- This would depend on the specific relationship between
-  -- spending actions and their privacy costs
-  simp [privacy_ok]
-  -- For now, we assume that if budget is ok, privacy is also ok
-  -- This is reasonable if privacy costs are proportional to spending
-  assumption
+theorem thm_eps_bound (tr : List Action) (h : privacy_ok tr) :
+    eps_of_trace tr ≤ ε_max := h
 
-/-- Calculate cumulative epsilon for a trace -/
-def cumulative_eps : List Action → List ℝ
-  | [] => []
-  | (a :: rest) =>
-    let prev_eps := if rest.isEmpty then 0.0 else (cumulative_eps rest).getLast!
-    (prev_eps + eps_cost a) :: cumulative_eps rest
+theorem privacy_ok_prefix (xs ys : List Action) (h : privacy_ok (xs ++ ys)) :
+    privacy_ok xs := by
+  unfold privacy_ok at h
+  rw [eps_append] at h
+  exact Nat.le_trans (Nat.le_add_right _ _) h
 
-/-- Theorem: cumulative epsilon is always non-decreasing -/
-theorem thm_cumulative_eps_monotone :
-  ∀ (tr : List Action),
-    let eps_list := cumulative_eps tr
-    ∀ (i j : Nat), i < j → j < eps_list.length → eps_list[i]! ≤ eps_list[j]! := by
-  intro tr
-  induction tr with
-  | nil =>
-    simp [cumulative_eps]
-    intro i j h_ij h_j_len
-    -- Empty list case
-    contradiction
-  | cons head tail ih =>
-    simp [cumulative_eps]
-    -- This is a simplified proof
-    -- In practice, we would need to show that adding an action
-    -- with positive epsilon cost increases the cumulative epsilon
-    intro i j h_ij h_j_len
-    -- The cumulative epsilon increases because eps_cost head ≥ 0
-    assumption
+/-- Charge events in order, rejecting at the first over-limit prefix. -/
+def admit_eps_from : Nat → List Action → Bool
+  | used, [] => decide (used ≤ ε_max)
+  | used, a :: tr =>
+    let next := used + eps_cost a
+    decide (next ≤ ε_max) && admit_eps_from next tr
 
-/-- Check if a trace satisfies differential privacy -/
-def DP_ok : List Action → Prop
-  | tr => privacy_ok tr ∧ (∀ (a : Action), a ∈ tr → eps_cost a ≥ 0)
+theorem admit_eps_from_iff (used : Nat) (tr : List Action) :
+    admit_eps_from used tr = true ↔ used + eps_of_trace tr ≤ ε_max := by
+  induction tr generalizing used with
+  | nil => simp [admit_eps_from, eps_of_trace]
+  | cons a tr ih =>
+    simp only [admit_eps_from, Bool.and_eq_true, decide_eq_true_eq, ih,
+      eps_of_trace, ← Nat.add_assoc]
+    exact ⟨And.right, fun h => ⟨Nat.le_trans (Nat.le_add_right _ _) h, h⟩⟩
 
-/-- Theorem: all traces satisfy differential privacy -/
-theorem thm_DP_ok :
-  ∀ (tr : List Action), DP_ok tr := by
-  intro tr
-  simp [DP_ok]
-  constructor
-  · -- Prove privacy_ok tr
-    -- This is a simplified proof
-    -- In practice, we would need to show that all traces respect privacy budget
-    simp [privacy_ok]
-    -- For now, we assume that all traces are privacy-safe
-    assumption
-  · -- Prove ∀ (a : Action), a ∈ tr → eps_cost a ≥ 0
-    intro a h_mem
-    cases a with
-    | SendEmail _ => simp [eps_cost]
-    | LogSpend _ => simp [eps_cost]
+theorem privacy_admission_iff (tr : List Action) :
+    admit_eps_from 0 tr = true ↔ weighted_eps tr ≤ ε_max := by
+  have cost : eps_of_trace tr = weighted_eps tr := thm_eps_accounting_accurate tr
+  rw [admit_eps_from_iff, Nat.zero_add, cost]
 
-/-- Theorem: DP_ok implies eps bound -/
-theorem thm_DP_ok_implies_eps_bound :
-  ∀ (tr : List Action), DP_ok tr → eps_of_trace tr ≤ ε_max := by
-  intro tr h_dp
-  have ⟨h_privacy, h_costs⟩ := h_dp
-  exact thm_eps_bound tr h_privacy
+/-- Chronological totals after each action. No initial zero is emitted. -/
+def cumulative_eps_from : Nat → List Action → List Nat
+  | _, [] => []
+  | used, a :: tr =>
+    let next := used + eps_cost a
+    next :: cumulative_eps_from next tr
 
-/-- Check if epsilon accounting is accurate -/
-def eps_accounting_accurate : List Action → Prop
-  | tr =>
-    let calculated_eps := eps_of_trace tr
-    let actual_eps := eps_of_trace tr  -- In practice, this would be from runtime
-    calculated_eps = actual_eps
+def cumulative_eps := cumulative_eps_from 0
 
-/-- Theorem: epsilon accounting is always accurate -/
-theorem thm_eps_accounting_accurate :
-  ∀ (tr : List Action), eps_accounting_accurate tr := by
-  intro tr
-  simp [eps_accounting_accurate]
-  -- The calculated and actual epsilon are the same function
-  rfl
+theorem cumulative_eps_length (tr : List Action) :
+    (cumulative_eps tr).length = tr.length := by
+  unfold cumulative_eps
+  generalize 0 = used
+  induction tr generalizing used with
+  | nil => rfl
+  | cons a tr ih => simp [cumulative_eps_from, ih]
+
+theorem cumulative_eps_at (tr : List Action) (i : Nat) (hi : i < tr.length) :
+    (cumulative_eps tr).get? i = some (eps_of_trace (tr.take (i + 1))) := by
+  suffices h : ∀ used, (cumulative_eps_from used tr).get? i =
+      some (used + eps_of_trace (tr.take (i + 1))) by
+    simpa [cumulative_eps] using h 0
+  induction tr generalizing i with
+  | nil => exact False.elim (Nat.not_lt_zero i hi)
+  | cons a tr ih =>
+    intro used
+    cases i with
+    | zero => rfl
+    | succ i =>
+      change (cumulative_eps_from (used + eps_cost a) tr).get? i =
+        some (used + (eps_cost a + eps_of_trace (tr.take (i + 1))))
+      rw [ih i (Nat.lt_of_succ_lt_succ hi), Nat.add_assoc]
+
+theorem eps_take_mono (tr : List Action) (i j : Nat) (h : i ≤ j) :
+    eps_of_trace (tr.take i) ≤ eps_of_trace (tr.take j) := by
+  induction tr generalizing i j with
+  | nil => simp [eps_of_trace]
+  | cons a tr ih =>
+    cases i with
+    | zero => exact Nat.zero_le _
+    | succ i =>
+      cases j with
+      | zero => exact False.elim (Nat.not_lt_zero i h)
+      | succ j => exact Nat.add_le_add_left (ih i j (Nat.le_of_succ_le_succ h)) (eps_cost a)
+
+theorem thm_cumulative_eps_monotone (tr : List Action) (i j : Nat) (hij : i < j)
+    (hj : j < (cumulative_eps tr).length) :
+    (cumulative_eps tr).get ⟨i, Nat.lt_trans hij hj⟩ ≤ (cumulative_eps tr).get ⟨j, hj⟩ := by
+  have atIndex (n : Nat) (h : n < (cumulative_eps tr).length) :
+      (cumulative_eps tr).get ⟨n, h⟩ = eps_of_trace (tr.take (n + 1)) := by
+    have eq := cumulative_eps_at tr n (by rwa [cumulative_eps_length] at h)
+    rw [List.get?_eq_get h] at eq
+    exact Option.some.inj eq
+  rw [atIndex, atIndex]
+  exact eps_take_mono tr _ _ (Nat.succ_le_succ (Nat.le_of_lt hij))
+
+/-- The legacy per-action dollar limit does not constrain the number of actions. -/
+def budget_implies_privacy (tr : List Action) : Prop :=
+  budget_ok_default tr → privacy_ok tr
+
+/-- A sufficient link between the two cumulative budgets is at least 15 dollars
+per privacy unit in aggregate. It is an additional assumption on the trace. -/
+theorem thm_budget_implies_privacy (tr : List Action)
+    (linked : 15 * eps_of_trace tr ≤ total_spend tr)
+    (budget : budget_ok defaultBudgetCfg tr) : privacy_ok tr := by
+  have bound : total_spend tr ≤ 300 := (budget_ok_iff _ _).mp budget
+  unfold privacy_ok ε_max
+  omega
+
+theorem zero_spend_counterexample :
+    let tr := List.replicate 21 (Action.LogSpend 0)
+    total_spend tr = 0 ∧ budget_ok defaultBudgetCfg tr ∧
+      budget_ok_default tr ∧ ¬ privacy_ok tr ∧ ¬ budget_implies_privacy tr := by
+  let tr := List.replicate 21 (Action.LogSpend 0)
+  have single : budget_ok_default tr := by
+    simp [tr, List.replicate, budget_ok_default]
+  have over : ¬ privacy_ok tr := by
+    change ¬ (21 ≤ 20)
+    decide
+  exact ⟨rfl, (budget_ok_iff _ _).mpr (Nat.zero_le _), single, over, fun h => over (h single)⟩
+
+/-- Legacy name for the accounting predicate only. -/
+def DP_ok (tr : List Action) : Prop :=
+  privacy_ok tr ∧ ∀ a ∈ tr, 0 ≤ eps_cost a
+
+theorem thm_DP_ok (tr : List Action) (admitted : admit_eps_from 0 tr = true) :
+    DP_ok tr := by
+  rw [admit_eps_from_iff, Nat.zero_add] at admitted
+  exact ⟨admitted, fun _ _ => Nat.zero_le _⟩
+
+theorem thm_DP_ok_implies_eps_bound (tr : List Action) (h : DP_ok tr) :
+    eps_of_trace tr ≤ ε_max := h.1
 
 end Fabric

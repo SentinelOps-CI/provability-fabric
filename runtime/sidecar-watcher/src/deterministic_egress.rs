@@ -77,6 +77,8 @@ impl EgressManager {
     }
 
     pub async fn write_egress(&mut self, data: &[u8]) -> Result<Vec<EgressEvent>> {
+        anyhow::ensure!(self.profile.chunk_size > 0, "chunk_size must be positive");
+
         // Add data to buffer
         self.buffer.extend(data);
 
@@ -106,19 +108,14 @@ impl EgressManager {
     }
 
     pub async fn flush_all(&mut self) -> Result<Vec<EgressEvent>> {
-        let mut events = Vec::new();
-
-        // Flush any remaining data
+        // The buffered tail always follows the chunks already issued.
         if !self.buffer.is_empty() {
             let chunk = self.extract_remaining_chunk();
             let event = self.create_egress_event(chunk)?;
-            events.push(event);
+            self.pending_events.push(event);
         }
-
-        // Return all pending events
-        events.append(&mut self.pending_events);
-
-        Ok(events)
+        self.last_flush = Instant::now();
+        Ok(std::mem::take(&mut self.pending_events))
     }
 
     fn extract_chunk(&mut self) -> Vec<u8> {
@@ -132,7 +129,6 @@ impl EgressManager {
     }
 
     fn extract_remaining_chunk(&mut self) -> Vec<u8> {
-        let _remaining_size = self.buffer.len();
         let mut chunk: Vec<u8> = self.buffer.drain(..).collect();
 
         // Apply padding policy
@@ -226,12 +222,52 @@ mod tests {
 
     #[tokio::test]
     async fn test_egress_manager_chunks() {
-        let profile = EgressProfile::default();
+        let profile = EgressProfile {
+            chunk_size: 4,
+            flush_cadence_ms: u64::MAX,
+            padding_policy: PaddingPolicy::Fixed { size: 4 },
+            ..EgressProfile::default()
+        };
         let mut manager = EgressManager::new(profile, "session-1".to_string());
-        let events = manager.write_egress(b"hello world").await.unwrap();
-        assert!(!events.is_empty());
-        let stats = manager.get_stats();
-        assert!(stats.total_events >= 1);
+        assert!(manager.write_egress(b"he").await.unwrap().is_empty());
+        let events = manager.write_egress(b"llo world").await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(manager.get_stats().buffer_size, 3);
+
+        let flushed = manager.flush_all().await.unwrap();
+        assert_eq!(flushed.len(), 3);
+        for (i, event) in flushed.iter().enumerate() {
+            assert_eq!(event.sequence, (i + 1) as u64);
+            assert_eq!(event.data, b"hello world\0"[4 * i..4 * i + 4]);
+        }
+        assert_eq!(manager.get_stats().total_events, 3);
         assert_eq!(manager.get_profile().name, "EGRESS-DET-P1");
+        assert!(manager.flush_all().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn zero_cadence_flushes_partial_chunks() {
+        let profile = EgressProfile {
+            flush_cadence_ms: 0,
+            ..EgressProfile::default()
+        };
+        let mut manager = EgressManager::new(profile, "session-2".into());
+        let events = manager.write_egress(b"hello world").await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.len(), 4096);
+        assert_eq!(&events[0].data[..11], b"hello world");
+        assert_eq!(manager.get_stats().buffer_size, 0);
+    }
+
+    #[tokio::test]
+    async fn zero_chunk_size_rejects_writes_before_buffering() {
+        let profile = EgressProfile {
+            chunk_size: 0,
+            ..EgressProfile::default()
+        };
+        let mut manager = EgressManager::new(profile, "session-3".into());
+        assert!(manager.write_egress(b"hello").await.is_err());
+        assert_eq!(manager.get_stats().buffer_size, 0);
+        assert!(manager.flush_all().await.unwrap().is_empty());
     }
 }

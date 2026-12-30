@@ -35,3 +35,32 @@ strip = "symbols"
 panic = "abort"
 
 
+# The sidecar includes timing assertions for its hot paths. Keep debug
+# assertions enabled. Compile the synchronization and signing dependencies
+# used in these measurements with the release optimization level.
+[profile.test.package.sidecar-watcher]
+opt-level = 3
+
+[profile.test.package."parking_lot"]
+opt-level = 3
+
+[profile.test.package."lock_api"]
+opt-level = 3
+
+[profile.test.package."curve25519-dalek"]
+opt-level = 3
+
+[profile.test.package."ed25519-dalek"]
+opt-level = 3
+
+[profile.test.package."sha2"]
+opt-level = 3
+
+[profile.test.package."cbor4ii"]
+opt-level = 3
+
+[profile.test.package."crossbeam-queue"]
+opt-level = 3
+
+[profile.test.package."crossbeam-utils"]
+opt-level = 3

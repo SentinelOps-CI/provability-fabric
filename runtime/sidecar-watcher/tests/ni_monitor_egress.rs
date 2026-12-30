@@ -45,8 +45,9 @@ fn test_egress_certificate_sign_and_verify() {
         witness_hash: "witness".to_string(),
         verification_time_ms: 1,
     };
-    assert!(cert.sign("private-key").is_ok());
-    assert!(cert.verify_signature().unwrap());
+    let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    cert.sign(&key).unwrap();
+    assert!(cert.verify_signature(&key.verifying_key()).unwrap());
 }
 
 #[test]

@@ -16,6 +16,7 @@ WORKDIR /app
 COPY . .
 RUN cargo +1.99.1 build --locked --release -p egress-firewall \
     --no-default-features --features mimalloc
+RUN sh scripts/package-webpki-root-licenses.sh egress-firewall /licenses
 
 # Runtime stage
 FROM alpine:3.19
@@ -36,6 +37,7 @@ WORKDIR /app
 
 # Copy binary from builder stage
 COPY --from=builder /app/target/release/egress-firewall ./
+COPY --from=builder /licenses/ /usr/share/doc/egress-firewall/third-party-licenses/
 
 # Copy policy files
 COPY runtime/egress-firewall/policies/ ./policies/

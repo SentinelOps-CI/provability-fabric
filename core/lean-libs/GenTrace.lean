@@ -1,158 +1,153 @@
-/-
-  GenTrace: Action Trace Generator and Replay Harness
-
-  Provides SmallCheck/QuickCheck-style generators for Action traces
-  with size-bounded generation and automatic counterexample shrinking.
--/
-
-import ActionDSL
+-- SPDX-License-Identifier: Apache-2.0
 import Capability
-import Privacy
 import Sandbox
 
 namespace GenTrace
 
-/-- Configuration for trace generation --/
 structure GenConfig where
   maxTraceLength : Nat := 10
+  /-- Fabric.Action is flat. Depth bounds the generated payload levels. -/
   maxActionDepth : Nat := 5
   seed : Option Nat := none
   maxShrinkAttempts : Nat := 100
 
-/-- A generator for values of type α --/
-def Gen (α : Type) := GenConfig → List α
+abbrev Gen (α : Type) := GenConfig → List α
+abbrev Capability := Fabric.Tool
+abbrev SandboxConfig := Fabric.Sys
 
-/-- Generate a random natural number up to max --/
-def genNat (max : Nat) : Gen Nat := fun config =>
-  match config.seed with
-  | none => List.range max
-  | some seed =>
-    -- Simple deterministic "random" generation based on seed
-    let values := List.range max
-    let shuffled := values.zip (List.range values.length)
-    shuffled.map (fun (_, i) => i)
+/-- Fixture metadata only. No claim about runtime data classification. -/
+inductive PrivacyLevel where
+  | publicData | privateData | confidential
+  deriving DecidableEq, Repr
 
-/-- Generate a random boolean --/
-def genBool : Gen Bool := fun config =>
-  match config.seed with
-  | none => [true, false]
-  | some seed => [seed % 2 == 0]
+deriving instance DecidableEq, Repr for Fabric.Action, Fabric.Tool, Fabric.Sys
 
-/-- Generate a random string of given length --/
-def genString (length : Nat) : Gen String := fun config =>
-  let chars := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-  let charList := chars.data
-  let indices := genNat charList.length config
-  indices.map (fun i =>
-    String.mk (List.replicate length (charList.get! i)))
+structure Trace where
+  actions : List Fabric.Action
+  capability : Capability := .SendEmail
+  level : PrivacyLevel := .publicData
+  syscall : SandboxConfig := .MemoryAlloc 1
+  deriving DecidableEq, Repr
 
-/-- Generate a random Action --/
-def genAction (depth : Nat) : Gen Action := fun config =>
-  if depth == 0 then
-    [Action.read "default", Action.write "default" "value"]
-  else
-    let subActions := genAction (depth - 1) config
-    let strings := genString 5 config
-    let bools := genBool config
+/-- Cyclic enumeration of the half-open interval [0, bound). -/
+def genNat (bound : Nat) : Gen Nat := fun cfg =>
+  (List.range bound).map fun i => (i + cfg.seed.getD 0) % bound
 
-    [Action.read "input",
-     Action.write "output" "result",
-     Action.ifThenElse (bools.headD false)
-       (subActions.headD (Action.read "default"))
-       (subActions.headD (Action.write "default" "value")),
-     Action.sequence (subActions.take 2),
-     Action.parallel (subActions.take 2)]
+def genBool : Gen Bool := fun cfg => (genNat 2 cfg).map (· == 0)
 
-/-- Generate a random Trace --/
-def genTrace : Gen Trace := fun config =>
-  let actions := genAction config.maxActionDepth config
-  let lengths := genNat config.maxTraceLength config
+def genString (length : Nat) : Gen String := fun cfg =>
+  (genNat 26 cfg).map fun i => String.mk (List.replicate length (Char.ofNat (97 + i)))
 
-  lengths.map (fun length =>
-    Trace.mk (actions.take length))
+def actionAt (depth index : Nat) : Fabric.Action :=
+  if index % 3 == 0 then .SendEmail (index % (depth + 1))
+  else .LogSpend (100 * (index % (depth + 1)))
 
-/-- Generate a random Capability --/
-def genCapability : Gen Capability := fun config =>
-  let resources := genString 8 config
-  let permissions := genBool config
+def genAction (depth : Nat) : Gen Fabric.Action := fun cfg =>
+  (genNat (3 * (depth + 1)) cfg).map (actionAt depth)
 
-  resources.map (fun resource =>
-    Capability.mk resource (permissions.headD false))
+def genCapability : Gen Capability := fun cfg =>
+  (genNat 3 cfg).map fun i => if i == 0 then .SendEmail else if i == 1 then .LogSpend else .FileRead
 
-/-- Generate a random PrivacyLevel --/
-def genPrivacyLevel : Gen PrivacyLevel := fun config =>
-  [PrivacyLevel.public, PrivacyLevel.private, PrivacyLevel.confidential]
+def genPrivacyLevel : Gen PrivacyLevel := fun cfg =>
+  (genNat 3 cfg).map fun i => if i == 0 then .publicData else if i == 1 then .privateData else .confidential
 
-/-- Generate a random SandboxConfig --/
-def genSandboxConfig : Gen SandboxConfig := fun config =>
-  let levels := genPrivacyLevel config
-  let bools := genBool config
+def genSandboxConfig : Gen SandboxConfig := fun cfg =>
+  (genNat 2 cfg).map fun i => if i == 0 then .MemoryAlloc 1 else .FileRead 0
 
-  levels.map (fun level =>
-    SandboxConfig.mk level (bools.headD false))
+/-- Replay case i using only the configuration and case index. The first
+maxTraceLength + 1 cases cover every length, including zero and the bound. -/
+def traceAt (cfg : GenConfig) (i : Nat) : Trace :=
+  let n := i + cfg.seed.getD 0
+  let fixture := { cfg with seed := some n }
+  { actions := (List.range (n % (cfg.maxTraceLength + 1))).map fun k =>
+      actionAt cfg.maxActionDepth (n * n + k)
+    capability := (genCapability fixture).headD .SendEmail
+    level := (genPrivacyLevel { cfg with seed := some (n / 2) }).headD .publicData
+    syscall := (genSandboxConfig fixture).headD (.MemoryAlloc 1) }
 
-/-- Test a property on a trace --/
-def testProperty (prop : Trace → Bool) (trace : Trace) : Bool :=
-  prop trace
+def genTrace : Gen Trace := fun cfg =>
+  (List.range (cfg.maxTraceLength + 1)).map (traceAt cfg)
 
-/-- Find a counterexample for a property --/
-def findCounterexample (prop : Trace → Bool) (config : GenConfig) : Option Trace :=
-  let traces := genTrace config
-  traces.find (fun trace => !testProperty prop trace)
+theorem range_length (n : Nat) : (List.range n).length = n := by
+  have aux (k : Nat) (xs : List Nat) : (List.range.loop k xs).length = xs.length + k := by
+    induction k generalizing xs with
+    | zero => rfl
+    | succ k ih => rw [List.range.loop, ih, List.length_cons, Nat.succ_add, Nat.add_succ]
+  exact (aux n []).trans (Nat.zero_add n)
 
-/-- Shrink a counterexample to find a minimal one --/
-def shrink (trace : Trace) (prop : Trace → Bool) (config : GenConfig) : Trace :=
-  let rec shrinkHelper (current : Trace) (attempts : Nat) : Trace :=
-    if attempts == 0 then current
-    else
-      let smaller := shrinkTrace current
-      if smaller.length < current.length && !testProperty prop smaller then
-        shrinkHelper smaller (attempts - 1)
-      else
-        shrinkHelper current (attempts - 1)
+theorem traceAt_bounded (cfg : GenConfig) (i : Nat) :
+    (traceAt cfg i).actions.length ≤ cfg.maxTraceLength := by
+  simp only [traceAt, List.length_map, range_length]
+  exact Nat.le_of_lt_succ (Nat.mod_lt _ (Nat.succ_pos _))
 
-  shrinkHelper trace config.maxShrinkAttempts
+def testProperty (prop : Trace → Bool) (trace : Trace) : Bool := prop trace
 
-/-- Helper to shrink a trace by removing actions --/
-def shrinkTrace (trace : Trace) : Trace :=
-  match trace.actions with
-  | [] => trace
-  | _ :: rest => Trace.mk rest
+def findCounterexample (prop : Trace → Bool) (cfg : GenConfig) : Option Trace :=
+  (genTrace cfg).find? fun t => !testProperty prop t
 
-/-- Run property-based testing --/
-def runTests (prop : Trace → Bool) (config : GenConfig) : IO Unit := do
-  IO.println s!"Running {config.maxTraceLength * 100} test cases..."
+theorem finder_sound (prop : Trace → Bool) (cfg : GenConfig) (t : Trace)
+    (found : findCounterexample prop cfg = some t) : t ∈ genTrace cfg ∧ prop t = false := by
+  unfold findCounterexample testProperty at found
+  generalize genTrace cfg = xs at *
+  induction xs with
+  | nil => contradiction
+  | cons x xs ih =>
+    cases h : prop x with
+    | false =>
+      simp [List.find?_cons, h] at found
+      subst t
+      exact ⟨List.mem_cons_self _ _, h⟩
+    | true =>
+      simp [List.find?_cons, h] at found
+      obtain ⟨mem, fails⟩ := ih found
+      exact ⟨List.mem_cons_of_mem _ mem, fails⟩
 
-  let counterexample := findCounterexample prop config
-  match counterexample with
-  | none =>
-    IO.println "✅ No counterexamples found"
-  | some trace =>
-    IO.println "❌ Found counterexample:"
-    IO.println s!"   Length: {trace.actions.length}"
-    IO.println s!"   Actions: {trace.actions}"
+def shrinkTrace (trace : Trace) : Trace := { trace with actions := trace.actions.drop 1 }
 
-    let minimal := shrink trace prop config
-    IO.println s!"   Minimal: {minimal.actions.length} actions"
-    IO.println s!"   Minimal actions: {minimal.actions}"
+/-- Greedy suffix shrinking. Stop on the first passing suffix or exhausted
+fuel. This does not claim global minimality. -/
+def shrinkSteps (prop : Trace → Bool) : Nat → Trace → Trace
+  | 0, t => t
+  | n + 1, t =>
+    let next := shrinkTrace t
+    if next.actions.length < t.actions.length ∧ prop next = false
+    then shrinkSteps prop n next else t
 
-/-- Example property: all traces should have non-empty actions --/
-def nonEmptyTraceProp (trace : Trace) : Bool :=
-  trace.actions.length > 0
+def shrink (t : Trace) (prop : Trace → Bool) (cfg : GenConfig) : Trace :=
+  shrinkSteps prop cfg.maxShrinkAttempts t
 
-/-- Example property: all traces should have valid actions --/
-def validActionProp (trace : Trace) : Bool :=
-  trace.actions.all (fun action =>
-    match action with
-    | Action.read _ => true
-    | Action.write _ _ => true
-    | Action.ifThenElse _ t f => true
-    | Action.sequence _ => true
-    | Action.parallel _ => true)
+theorem shrink_preserves_failure (t : Trace) (prop : Trace → Bool) (cfg : GenConfig)
+    (fails : prop t = false) :
+    prop (shrink t prop cfg) = false ∧ (shrink t prop cfg).actions.length ≤ t.actions.length := by
+  unfold shrink
+  generalize cfg.maxShrinkAttempts = fuel
+  induction fuel generalizing t with
+  | zero => exact ⟨fails, Nat.le_refl _⟩
+  | succ n ih =>
+    simp only [shrinkSteps]
+    split
+    · rename_i h
+      obtain ⟨bad, le⟩ := ih (shrinkTrace t) h.2
+      exact ⟨bad, Nat.le_trans le (Nat.le_of_lt h.1)⟩
+    · exact ⟨fails, Nat.le_refl _⟩
 
-/-- Example property: traces should respect privacy levels --/
-def privacyRespectProp (trace : Trace) : Bool :=
-  -- This is a simplified property - in practice would check actual privacy logic
-  trace.actions.length <= 100
+def runTests (prop : Trace → Bool) (cfg : GenConfig) : IO Unit := do
+  match findCounterexample prop cfg with
+  | none => IO.println s!"Passed all {(genTrace cfg).length} generated cases"
+  | some t => IO.println s!"Failing case {repr t}\nReduced case {repr (shrink t prop cfg)}"
+
+def nonEmptyTraceProp (t : Trace) : Bool := !t.actions.isEmpty
+
+/-- Per-spend default limit, distinct from a cumulative budget. -/
+def validActionProp (t : Trace) : Bool :=
+  t.actions.all fun a => match a with
+    | .SendEmail _ => true
+    | .LogSpend amount => amount ≤ 300
+
+/-- An example fixture policy permits email only for public data. -/
+def privacyRespectProp (t : Trace) : Bool :=
+  t.actions.all fun a => match a with
+    | .SendEmail _ => t.level == .publicData
+    | .LogSpend _ => true
 
 end GenTrace

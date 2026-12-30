@@ -14,11 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 
-import Mathlib.Data.List.Basic
-import Mathlib.Data.String.Basic
-import Mathlib.Data.Option.Basic
-import Mathlib.Logic.Basic
-
 namespace PF.ActionDSL
 
 /-- Extended Role type with ABAC support -/
@@ -236,17 +231,46 @@ def eventMatches (expected : Event) (actual : Event) : Bool :=
     decide (path1 = path2) && decide (hash1 = hash2)
   | _, _ => false
 
-/-- Check if an action is allowed by a policy -/
+/-- Test a clause against the acting role, exact operation and current guard. -/
+def matchesClause (effect : String) (state : State) (event : Event) (c : ActionClause) : Bool :=
+  c.action == effect && decide (c.role = state.user) &&
+    eventMatches c.operation event && evalGuard c.guard state
+
+/-- A matching forbid overrides every allow, independent of list order. -/
 def isAllowed (policy : PolicyRule) (state : State) (event : Event) : Bool :=
-  policy.clauses.any (fun clause =>
-    match clause.action with
-    | "allow" =>
-      eventMatches clause.operation event &&
-      evalGuard clause.guard state
-    | "forbid" =>
-      eventMatches clause.operation event &&
-      evalGuard clause.guard state
-    | _ => false)
+  !policy.clauses.any (matchesClause "forbid" state event) &&
+    policy.clauses.any (matchesClause "allow" state event)
+
+/-- Propositional policy specification, using structural event equality. -/
+def hasClause (policy : PolicyRule) (state : State) (event : Event) (effect : String) : Prop :=
+  ∃ c ∈ policy.clauses, c.action = effect ∧ c.role = state.user ∧
+    c.operation = event ∧ evalGuard c.guard state = true
+
+theorem eventMatches_iff (expected actual : Event) :
+    eventMatches expected actual = true ↔ expected = actual := by
+  cases expected <;> cases actual <;> simp [eventMatches, and_assoc]
+
+theorem matchesClause_iff (policy : PolicyRule) (state : State) (event : Event) (effect : String) :
+    policy.clauses.any (matchesClause effect state event) = true ↔
+      hasClause policy state event effect := by
+  simp only [List.any_eq_true, matchesClause, Bool.and_eq_true, beq_iff_eq,
+    decide_eq_true_eq, eventMatches_iff, and_assoc, hasClause]
+
+theorem isAllowed_iff (policy : PolicyRule) (state : State) (event : Event) :
+    isAllowed policy state event = true ↔
+      ¬hasClause policy state event "forbid" ∧ hasClause policy state event "allow" := by
+  rw [isAllowed, Bool.and_eq_true, Bool.not_eq_true', Bool.eq_false_iff]
+  exact and_congr (not_congr (matchesClause_iff ..)) (matchesClause_iff ..)
+
+theorem forbid_wins (policy : PolicyRule) (state : State) (event : Event)
+    (h : hasClause policy state event "forbid") :
+    isAllowed policy state event = false :=
+  Bool.eq_false_iff.mpr fun ok => ((isAllowed_iff ..).mp ok).1 h
+
+theorem deny_without_allow (policy : PolicyRule) (state : State) (event : Event)
+    (h : ¬hasClause policy state event "allow") :
+    isAllowed policy state event = false :=
+  Bool.eq_false_iff.mpr fun ok => h ((isAllowed_iff ..).mp ok).2
 
 /-- Safety predicate for traces -/
 def SafeTrace (_τ : Trace) : Prop :=

@@ -69,9 +69,14 @@ impl Timestamp {
         self.0 < Self::now().0
     }
 
-    /// Check if the timestamp has expired (is in the past)
+    /// A capability is valid strictly before its expiry second.
     pub fn is_expired(&self) -> bool {
-        self.is_past()
+        self.is_expired_at(Self::now())
+    }
+
+    /// Check the exclusive expiry boundary against a supplied clock reading.
+    pub fn is_expired_at(&self, now: Self) -> bool {
+        *self <= now
     }
 
     /// Get the time until this timestamp
@@ -583,8 +588,10 @@ mod tests {
     #[test]
     fn test_timestamp() {
         let now = Timestamp::now();
-        assert!(!now.is_expired());
-        assert!(now.is_future() || now.is_past()); // One must be true
+        let deadline = Timestamp::from_secs(100);
+        assert!(!deadline.is_expired_at(Timestamp::from_secs(99)));
+        assert!(deadline.is_expired_at(deadline));
+        assert!(deadline.is_expired_at(Timestamp::from_secs(101)));
 
         let future = Timestamp::from_secs(now.as_secs() + 3600);
         assert!(future.is_future());

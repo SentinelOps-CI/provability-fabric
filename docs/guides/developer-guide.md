@@ -10,7 +10,8 @@ Install only what your task needs (you do **not** need the full stack for most l
 
 | Need | Tools |
 |------|--------|
-| CLI / Go services | **Go 1.23+** |
+| CLI / Go SDK | **Go 1.25+** |
+| Full Go workspace including the API gateway | **Go 1.26.10+** |
 | Sidecar / Rust crates | **Rust (stable)** — see root `rust-toolchain.toml` |
 | Ledger / TypeScript SDK | **Node.js 20+** |
 | Formal proofs | **Lean 4** — see [docs/dev/lean-build.md](../dev/lean-build.md) |

@@ -23,7 +23,7 @@ def traceSatisfiesPolicy (trace : List Event) : Bool :=
 
 /-- All events in the list satisfy Policy P -/
 def allEventsSatisfyP (trace : List Event) : Prop :=
-  List.Forall PolicyP trace
+  ∀ e ∈ trace, PolicyP e
 
 /-- (a && b) = true implies a = true -/
 theorem Bool.and_left_eq_true (a b : Bool) (h : (a && b) = true) : a = true := by
@@ -37,20 +37,24 @@ theorem Bool.and_right_eq_true (a b : Bool) (h : (a && b) = true) : b = true := 
   try exact h
   rfl
 
-/-- The checker is correct: when it returns true, every event satisfies P -/
+/-- Generalize over the accumulator because the first disallowed event sets
+it to false for the entire suffix, regardless of later decisions. -/
+theorem fold_allowed_iff (trace : List Event) (initial : Bool) :
+    trace.foldl (fun acc e => acc && e.allowed) initial = true ↔
+      initial = true ∧ allEventsSatisfyP trace := by
+  induction trace generalizing initial with
+  | nil => simp [allEventsSatisfyP]
+  | cons e rest ih =>
+    rw [List.foldl, ih]
+    simp [allEventsSatisfyP, PolicyP, and_assoc]
+
+/-- The checker accepts exactly the traces whose recorded flags are all true. -/
 theorem traceSatisfiesPolicy_iff_allEventsSatisfyP (trace : List Event) :
     traceSatisfiesPolicy trace = true ↔ allEventsSatisfyP trace := by
-  induction trace with
-  | nil => simp [traceSatisfiesPolicy, allEventsSatisfyP, PolicyP]
-  | cons e rest ih =>
-    simp only [traceSatisfiesPolicy, List.foldl, allEventsSatisfyP, PolicyP]
-    constructor
-    · intro h
-      constructor
-      · exact Bool.and_left_eq_true _ _ h
-      · exact ih.mp (Bool.and_right_eq_true _ _ h)
-    · intro ⟨hp, hrest⟩
-      simp only [hp, ih.mpr hrest]
+  simpa [traceSatisfiesPolicy] using fold_allowed_iff trace true
+
+example : traceSatisfiesPolicy [⟨true⟩, ⟨false⟩, ⟨true⟩] = false := by decide
+example : traceSatisfiesPolicy [] = true := by decide
 
 /-- Wrapper theorem: checker true implies every event satisfies Policy P -/
 theorem checker_implies_policy (trace : List Event) (h : traceSatisfiesPolicy trace = true) :

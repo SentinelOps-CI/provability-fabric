@@ -7,14 +7,13 @@ package Fabric {
 
 @[default_target]
 lean_lib ActionDSL {
-  roots := #[`ActionDSL, `ActionDSL.Safety, `ActionDSL.Extended]
+  roots := #[`ActionDSL, `ActionDSL.Safety, `ActionDSL.Extended, `ActionDSL.Windows]
 }
 
 /-- Runtime micro-interpreter + ActionDSL↔DFA coupling (F33 / P4). -/
 lean_lib Runtime {
-  -- ExtendedAdapter imports mathlib via ActionDSL.Extended; keep MicroInterp
-  -- first so lean-offline-smoke can still compile it without a vendor tree.
-  roots := #[`Runtime.MicroInterp, `Runtime.ExtendedAdapter]
+  roots := #[`Runtime.MicroInterp, `Runtime.Refinement, `Runtime.ResponseBound, `Runtime.WasiImports, `Runtime.ExtendedAdapter, `Runtime.Schedule,
+    `Runtime.BoundedFIFO, `Runtime.GrantLedger, `Runtime.Signing, `Runtime.Release]
 }
 
 lean_lib Budget {
@@ -24,6 +23,11 @@ lean_lib Budget {
 lean_lib Fabric {
   roots := #[`Fabric]
 }
+
+lean_lib SampleSpec
+
+lean_lib RolePolicy where
+  roots := #[`RolePolicy.Types]
 
 lean_lib Capability {
   -- add library configuration options here
@@ -48,6 +52,12 @@ lean_lib GenTrace {
 lean_lib Invariants {
   roots := #[`Invariants]
 }
+
+lean_lib Plan
+lean_lib ProofBench
+lean_lib ART
+lean_lib Delta where
+  roots := #[`Delta.Typing]
 
 -- ExportDFA executable
 lean_exe ExportDFA {

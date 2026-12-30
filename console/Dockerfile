@@ -5,10 +5,13 @@
 FROM node:20-alpine AS builder
 
 WORKDIR /app
-COPY package*.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 
-COPY . .
+# Keep host node_modules out of the locked installation.
+COPY postcss.config.js tailwind.config.js tsconfig.json ./
+COPY public/ public/
+COPY src/ src/
 # Leave REACT_APP_API_BASE_URL unset so the SPA uses same-origin (nginx → api-gateway).
 RUN DISABLE_ESLINT_PLUGIN=true npm run build
 

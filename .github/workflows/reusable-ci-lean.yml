@@ -50,6 +50,9 @@ jobs:
           elan override set "$TOOLCHAIN"
           lean --version
 
+      - name: Check canonical policy, DSL, runtime and agent proofs
+        run: bash scripts/verify-lean.sh
+
       - name: Cache Lean artifacts
         uses: actions/cache@v4
         with:

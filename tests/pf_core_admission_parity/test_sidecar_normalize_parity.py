@@ -53,7 +53,7 @@ def _load_normalize():
 def _native_observation(fixture_name: str) -> Dict[str, Any]:
     fixture = FIXTURES / fixture_name
     proc = subprocess.run(
-        ["cargo", "run", "--quiet", "--bin", "emit_observation"],
+        ["cargo", "run", "--locked", "--quiet", "--bin", "emit_observation"],
         cwd=SIDECAR_DIR,
         input=fixture.read_text(encoding="utf-8"),
         capture_output=True,
@@ -103,7 +103,7 @@ def test_ambiguous_line_errors_in_both_paths(normalize_mod) -> None:
     with pytest.raises(ValueError, match="capability_hint"):
         normalize_mod.normalize_sidecar_line(line)
     proc = subprocess.run(
-        ["cargo", "run", "--quiet", "--bin", "emit_observation"],
+        ["cargo", "run", "--locked", "--quiet", "--bin", "emit_observation"],
         cwd=SIDECAR_DIR,
         input=json.dumps(line),
         capture_output=True,
@@ -114,33 +114,30 @@ def test_ambiguous_line_errors_in_both_paths(normalize_mod) -> None:
     assert "capability_hint" in (proc.stderr or proc.stdout)
 
 
-def test_compile_observation_on_native_allowed(normalize_mod) -> None:
+def test_compile_observation_on_native_allowed(normalize_mod, tmp_path: Path) -> None:
     pf_validator = PF_CORE_ROOT / "pf-core" / "validator"
     schemas = PF_CORE_ROOT / "pf-core" / "schemas"
     if not pf_validator.is_dir():
         pytest.skip("provability-fabric-core pf-core validator not present")
     native = _native_observation("sidecar_audit_line.json")
     env = {**os.environ, "PYTHONPATH": str(pf_validator)}
-    obs_path = FIXTURES / "_native_allowed_obs.json"
+    obs_path = tmp_path / "native_allowed_obs.json"
     obs_path.write_text(json.dumps(native, indent=2), encoding="utf-8")
-    try:
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pf_core.cli",
-                "core",
-                "compile-observation",
-                "--schemas",
-                str(schemas),
-                "--file",
-                str(obs_path),
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            check=False,
-        )
-        assert proc.returncode == 0, proc.stderr or proc.stdout
-    finally:
-        obs_path.unlink(missing_ok=True)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pf_core.cli",
+            "core",
+            "compile-observation",
+            "--schemas",
+            str(schemas),
+            "--file",
+            str(obs_path),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

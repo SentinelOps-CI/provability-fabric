@@ -62,7 +62,7 @@ pub fn validate_uuid(uuid: &str) -> bool {
             r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         ).unwrap();
     }
-    UUID_REGEX.is_match(uuid.to_lowercase())
+    UUID_REGEX.is_match(&uuid.to_lowercase())
 }
 
 /// Validate hash format
@@ -73,15 +73,15 @@ pub fn validate_hash(hash: &str) -> bool {
             r"^(sha256|sha512|blake3):[a-f0-9]{64,128}$"
         ).unwrap();
     }
-    HASH_REGEX.is_match(hash.to_lowercase())
+    HASH_REGEX.is_match(&hash.to_lowercase())
 }
 
 /// Validate timestamp format
 pub fn validate_timestamp(timestamp: &str) -> bool {
-    use chrono::{DateTime, Utc};
-    DateTime::parse_from_rfc3339(timestamp).is_ok() || 
-    DateTime::parse_from_rfc2822(timestamp).is_ok() ||
-    timestamp.parse::<i64>().is_ok()
+    use time::{format_description::well_known::{Rfc2822, Rfc3339}, OffsetDateTime};
+    OffsetDateTime::parse(timestamp, &Rfc3339).is_ok()
+        || OffsetDateTime::parse(timestamp, &Rfc2822).is_ok()
+        || timestamp.parse::<i64>().is_ok()
 }
 
 /// Parse duration string (e.g., "1h", "30m", "45s")
@@ -230,7 +230,7 @@ pub fn parse_bytes(bytes_str: &str) -> Result<u64> {
     let number: f64 = number_str.parse()
         .map_err(|_| Error::invalid_argument("Invalid number format"))?;
     
-    let multiplier = match unit.to_uppercase().as_str() {
+    let multiplier: u64 = match unit.trim().to_uppercase().as_str() {
         "B" | "" => 1,
         "KB" => 1024,
         "MB" => 1024 * 1024,
@@ -254,15 +254,10 @@ pub fn generate_random_string(length: usize) -> String {
 
 /// Generate a secure random string
 pub fn generate_secure_random_string(length: usize) -> Result<String> {
-    use rand::{distributions::Alphanumeric, Rng};
-    let mut rng = rand::rngs::OsRng::new()
+    use rand::{distributions::Alphanumeric, Rng, SeedableRng};
+    let rng = rand::rngs::StdRng::from_rng(rand::rngs::OsRng)
         .map_err(|_| Error::internal("Failed to initialize secure RNG"))?;
-    
-    Ok(rng
-        .sample_iter(&Alphanumeric)
-        .take(length)
-        .map(char::from)
-        .collect())
+    Ok(rng.sample_iter(Alphanumeric).take(length).map(char::from).collect())
 }
 
 /// Truncate string to specified length
@@ -270,7 +265,11 @@ pub fn truncate_string(s: &str, max_length: usize) -> String {
     if s.len() <= max_length {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_length - 3])
+        if max_length <= 3 {
+            return ".".repeat(max_length);
+        }
+        let end = s.floor_char_boundary(max_length - 3);
+        format!("{}...", &s[..end])
     }
 }
 
@@ -413,6 +412,14 @@ mod tests {
     }
 
     #[test]
+    fn accepts_supported_timestamp_encodings() {
+        assert!(validate_timestamp("2026-01-02T03:04:05.001Z"));
+        assert!(validate_timestamp("Fri, 02 Jan 2026 03:04:05 +0000"));
+        assert!(validate_timestamp("0"));
+        assert!(!validate_timestamp("2026-02-31T03:04:05Z"));
+    }
+
+    #[test]
     fn test_parse_duration() {
         assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
         assert_eq!(parse_duration("30m").unwrap(), Duration::from_secs(1800));
@@ -449,6 +456,8 @@ mod tests {
     fn test_truncate_string() {
         assert_eq!(truncate_string("Hello World", 8), "Hello...");
         assert_eq!(truncate_string("Short", 10), "Short");
+        assert_eq!(truncate_string("école", 4), "...");
+        assert_eq!(truncate_string("text", 0), "");
     }
 
     #[test]
@@ -478,13 +487,13 @@ mod tests {
     async fn test_retry_with_backoff() {
         let mut attempts = 0;
         let result = retry_with_backoff(
-            || async {
+            || {
                 attempts += 1;
-                if attempts < 3 {
+                std::future::ready(if attempts < 3 {
                     Err("temporary failure")
                 } else {
                     Ok("success")
-                }
+                })
             },
             3,
             Duration::from_millis(10),

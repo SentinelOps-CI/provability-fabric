@@ -100,7 +100,7 @@ detect_scopes() {
 install_go() {
   echo "==> Go: workspace + CLI"
   if ! have_cmd go; then
-    echo "FAIL: Go 1.23+ required for selected Go scope" >&2
+    echo "FAIL: Go 1.26.10+ required for the full Go workspace" >&2
     return 1
   fi
   bash scripts/go-work-init.sh
@@ -123,11 +123,7 @@ install_node() {
   for d in "${dirs[@]}"; do
     if [[ -f "$d/package.json" ]]; then
       echo "Installing $d ..."
-      if [[ -f "$d/package-lock.json" ]]; then
-        (cd "$d" && npm ci --no-fund --no-audit)
-      else
-        (cd "$d" && npm install --no-fund --no-audit)
-      fi
+      (cd "$d" && npm ci --no-fund --no-audit)
       if [[ "$d" == "runtime/ledger" ]] && grep -q '"prisma:generate"' "$d/package.json" 2>/dev/null; then
         (cd "$d" && npm run prisma:generate)
       fi

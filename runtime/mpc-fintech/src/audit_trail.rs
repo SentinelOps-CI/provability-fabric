@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use tracing::{info, debug, warn};
 use sha2::{Sha256, Digest};
 
@@ -36,7 +36,8 @@ pub struct AuditEntry {
     /// Operation that generated this entry
     pub operation_id: String,
     /// Entry timestamp
-    pub timestamp: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
+    pub timestamp: OffsetDateTime,
     /// Type of audit event
     pub event_type: AuditEventType,
     /// Detailed event data
@@ -111,7 +112,8 @@ pub struct AuditPerformanceMetrics {
     /// Network I/O in bytes
     pub network_io_bytes: usize,
     /// Timestamp when metrics were captured
-    pub metrics_timestamp: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
+    pub metrics_timestamp: OffsetDateTime,
 }
 
 /// Security context for audit entries
@@ -176,7 +178,8 @@ pub struct RegulatoryAlert {
     /// Alert message
     pub message: String,
     /// Alert timestamp
-    pub timestamp: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
+    pub timestamp: OffsetDateTime,
     /// Required actions
     pub required_actions: Vec<String>,
 }
@@ -202,7 +205,8 @@ pub struct ComplianceVerificationResult {
     /// Individual check results
     pub check_results: HashMap<String, CheckResult>,
     /// Verification timestamp
-    pub verification_timestamp: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
+    pub verification_timestamp: OffsetDateTime,
     /// Verifier information
     pub verifier: String,
     /// Digital signature of verification
@@ -236,7 +240,8 @@ pub struct CheckResult {
     /// Evidence provided
     pub evidence: Option<String>,
     /// Check timestamp
-    pub timestamp: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
+    pub timestamp: OffsetDateTime,
 }
 
 /// Audit storage interface
@@ -244,7 +249,7 @@ trait AuditStorageInterface {
     async fn store_entry(&mut self, entry: &AuditEntry) -> Result<(), AuditError>;
     async fn retrieve_entries(&self, transaction_id: &str) -> Result<Vec<AuditEntry>, AuditError>;
     async fn verify_chain_integrity(&self) -> Result<bool, AuditError>;
-    async fn get_compliance_report(&self, start_date: DateTime<Utc>, end_date: DateTime<Utc>) -> Result<ComplianceReport, AuditError>;
+    async fn get_compliance_report(&self, start_date: OffsetDateTime, end_date: OffsetDateTime) -> Result<ComplianceReport, AuditError>;
 }
 
 /// Audit storage implementation
@@ -293,9 +298,11 @@ pub struct ComplianceReport {
     /// Report ID
     pub report_id: String,
     /// Report period start
-    pub period_start: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
+    pub period_start: OffsetDateTime,
     /// Report period end
-    pub period_end: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
+    pub period_end: OffsetDateTime,
     /// Total transactions processed
     pub total_transactions: u64,
     /// Compliance statistics
@@ -305,7 +312,8 @@ pub struct ComplianceReport {
     /// Performance summary
     pub performance_summary: PerformanceSummary,
     /// Report generation timestamp
-    pub generated_at: DateTime<Utc>,
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
+    pub generated_at: OffsetDateTime,
 }
 
 /// Compliance statistics
@@ -427,7 +435,7 @@ impl AuditManager {
     /// Create audit entry for signature operation
     async fn create_signature_audit_entry(&self, signature_result: &MpcSignatureResult) -> Result<AuditEntry, AuditError> {
         let entry_id = uuid::Uuid::new_v4().to_string();
-        let timestamp = Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
         
         // Create event data
         let mut event_details = HashMap::new();
@@ -513,7 +521,7 @@ impl AuditManager {
                         result: false,
                         details: format!("Validation error: {}", e),
                         evidence: None,
-                        timestamp: Utc::now(),
+                        timestamp: OffsetDateTime::now_utc(),
                     });
                 }
             }
@@ -530,7 +538,7 @@ impl AuditManager {
         Ok(ComplianceVerificationResult {
             status,
             check_results,
-            verification_timestamp: Utc::now(),
+            verification_timestamp: OffsetDateTime::now_utc(),
             verifier: "audit_manager".to_string(),
             verification_signature: None,
         })
@@ -589,10 +597,10 @@ impl AuditManager {
     }
     
     /// Calculate hash for audit entry
-    fn calculate_entry_hash(&self, entry_id: &str, timestamp: &DateTime<Utc>, event_data: &AuditEventData, previous_hash: &str) -> Result<String, AuditError> {
+    fn calculate_entry_hash(&self, entry_id: &str, timestamp: &OffsetDateTime, event_data: &AuditEventData, previous_hash: &str) -> Result<String, AuditError> {
         let mut hasher = Sha256::new();
         hasher.update(entry_id.as_bytes());
-        hasher.update(timestamp.to_rfc3339().as_bytes());
+        hasher.update(audit_timestamp(*timestamp)?.as_bytes());
         hasher.update(previous_hash.as_bytes());
         
         // Hash event data
@@ -633,7 +641,7 @@ impl AuditManager {
             to_account: "validation-to".to_string(),
             amount: 0,
             currency: "USD".to_string(),
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             metadata: HashMap::new(),
             compliance_flags: ComplianceFlags {
                 requires_kyc: true,
@@ -673,7 +681,7 @@ impl AuditStorage {
         Ok(true)
     }
     
-    async fn get_compliance_report(&self, _start_date: DateTime<Utc>, _end_date: DateTime<Utc>) -> Result<ComplianceReport, AuditError> {
+    async fn get_compliance_report(&self, _start_date: OffsetDateTime, _end_date: OffsetDateTime) -> Result<ComplianceReport, AuditError> {
         // Generate compliance report for the given period
         Ok(ComplianceReport {
             report_id: uuid::Uuid::new_v4().to_string(),
@@ -702,7 +710,7 @@ impl AuditStorage {
                 uptime_percent: 99.9,
                 error_rate_percent: 0.1,
             },
-            generated_at: Utc::now(),
+            generated_at: OffsetDateTime::now_utc(),
         })
     }
 }
@@ -721,7 +729,7 @@ impl ComplianceValidator for SOXValidator {
             result: true,
             details: "SOX requirements met".to_string(),
             evidence: Some("Multi-party authorization and audit trail present".to_string()),
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
         })
     }
 }
@@ -737,7 +745,7 @@ impl ComplianceValidator for PCIValidator {
             result: encryption_secure,
             details: if encryption_secure { "Strong encryption in use".to_string() } else { "Weak encryption detected".to_string() },
             evidence: Some(format!("Encryption: {}", context.encryption_details.algorithm)),
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
         })
     }
 }
@@ -757,7 +765,7 @@ impl ComplianceValidator for BaselValidator {
             result: high_value_check,
             details: "Basel III risk management requirements".to_string(),
             evidence: Some("AML and sanctions screening verified".to_string()),
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
         })
     }
 }
@@ -772,7 +780,7 @@ impl ComplianceValidator for GDPRValidator {
             result: privacy_compliant,
             details: "Data protection requirements".to_string(),
             evidence: Some("Encryption and access controls in place".to_string()),
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
         })
     }
 }
@@ -809,7 +817,7 @@ mod tests {
             error: None,
             audit_info: AuditInfo {
                 parties: vec![0, 1, 2],
-                timestamp: Utc::now(),
+                timestamp: OffsetDateTime::now_utc(),
                 input_hash: "input_hash".to_string(),
                 output_hash: "output_hash".to_string(),
                 consensus_info: ConsensusInfo {
@@ -823,7 +831,7 @@ mod tests {
                     aml_cleared: true,
                     sanctions_cleared: true,
                     regulatory_approved: true,
-                    verification_timestamp: Utc::now(),
+                    verification_timestamp: OffsetDateTime::now_utc(),
                 },
             },
         };
@@ -840,5 +848,60 @@ mod tests {
         assert!(!audit_manager.compliance_validators.is_empty());
         assert!(audit_manager.compliance_validators.contains_key("sox_validator"));
         assert!(audit_manager.compliance_validators.contains_key("pci_validator"));
+    }
+}
+
+// The event JSON embedded in the digest historically used Z, while the
+// separately hashed timestamp used +00:00. Both retain grouped fractions.
+fn serialize_audit_time<S: serde::Serializer>(
+    value: &OffsetDateTime,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let encoded = audit_timestamp(*value).map_err(serde::ser::Error::custom)?;
+    serializer.serialize_str(&format!("{}Z", encoded.trim_end_matches("+00:00")))
+}
+
+// The existing audit digest uses UTC +00:00 and 0, 3, 6 or 9 fractional digits.
+// RFC3339's shorter equivalent spellings would change historical hashes.
+fn audit_timestamp(value: OffsetDateTime) -> Result<String, AuditError> {
+    let utc = value.checked_to_offset(time::UtcOffset::UTC)
+        .ok_or_else(|| AuditError::SerializationError("UTC timestamp out of range".into()))?;
+    let whole = utc.replace_nanosecond(0)
+        .map_err(|e| AuditError::SerializationError(e.to_string()))?
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|e| AuditError::SerializationError(e.to_string()))?;
+    let ns = utc.nanosecond();
+    let fraction = if ns == 0 {
+        String::new()
+    } else if ns.is_multiple_of(1_000_000) {
+        format!(".{:03}", ns / 1_000_000)
+    } else if ns.is_multiple_of(1_000) {
+        format!(".{:06}", ns / 1_000)
+    } else {
+        format!(".{ns:09}")
+    };
+    Ok(format!("{}{fraction}+00:00", whole.trim_end_matches('Z')))
+}
+
+#[test]
+fn historical_audit_timestamp_bytes() {
+    for (input, fraction) in [
+        ("1970-01-01T01:00:00+01:00", ""),
+        ("1970-01-01T00:00:00.1Z", ".100"),
+        ("1970-01-01T00:00:00.00001Z", ".000010"),
+        ("1970-01-01T00:00:00.00000001Z", ".000000010"),
+    ] {
+        let t = OffsetDateTime::parse(input, &time::format_description::well_known::Rfc3339).unwrap();
+        assert_eq!(audit_timestamp(t).unwrap(), format!("1970-01-01T00:00:00{fraction}+00:00"));
+        let metrics = AuditPerformanceMetrics {
+            latency_us: 0,
+            memory_usage_bytes: 0,
+            cpu_usage_percent: 0.0,
+            network_io_bytes: 0,
+            metrics_timestamp: t,
+        };
+        let json = serde_json::to_value(metrics).unwrap();
+        assert_eq!(json["metrics_timestamp"], format!("1970-01-01T00:00:00{fraction}Z"));
+        assert_eq!(serde_json::from_value::<AuditPerformanceMetrics>(json).unwrap().metrics_timestamp, t);
     }
 }

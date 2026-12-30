@@ -6,7 +6,7 @@ This guide is for users who want to fork the repository, run a minimal subset, o
 
 | Tier | Contents | Prerequisites |
 |------|----------|---------------|
-| **Minimal** | CLI (`core/cli/pf`), `spec-templates/v1`, `bundles/`, config schemas | Go 1.23+; Lean 4 optional for proofs |
+| **Minimal** | CLI (`core/cli/pf`), `spec-templates/v1`, `bundles/`, config schemas | Go 1.25+; Lean 4 optional for proofs |
 | **Standard** | Minimal + Rust workspace (attestor, sidecar-watcher, adapters/http-get, adapters/file-read, etc.) + optional Go services | Go, Rust; Node/Docker optional |
 | **Full** | All platform services, console, ledger, bench, experiments, demos | Go, Rust, Node, Python, Docker; see [Getting started](getting-started.md) |
 
@@ -33,7 +33,7 @@ Use this path if you only need to author specification bundles and run the CLI (
 
 ### Prerequisites
 
-- **Go 1.23+** (required)
+- **Go 1.25+** (required)
 - **Lean 4** (optional; only if you build or modify proofs under `spec-templates/v1/proofs` or bundle `proofs/`)
 
 ### Build and run
@@ -75,7 +75,7 @@ Add the Rust runtime and adapters used in your deployment.
 
 ### Prerequisites
 
-- Go 1.23+ and Rust (toolchain from root `rust-toolchain.toml`)
+- Go 1.25+ and Rust (toolchain from root `rust-toolchain.toml`)
 - Optionally Node and Docker if you run platform services
 
 ### Build

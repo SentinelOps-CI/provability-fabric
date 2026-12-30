@@ -2,10 +2,8 @@
 // Copyright 2025 Provability-Fabric Contributors
 
 use anyhow::{Context, Result};
-use hyper::{
-    service::{make_service_fn, service_fn},
-    Body, Request, Response, Server,
-};
+use axum::{body::Body, http::{Request, Response}, Router};
+use axum::{body::Bytes, extract::{FromRequest, rejection::BytesRejection}};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -375,7 +373,7 @@ impl Clone for JwksManager {
 async fn handle_request(
     req: Request<Body>,
     manager: Arc<JwksManager>,
-) -> Result<Response<Body>, hyper::Error> {
+) -> Result<Response<Body>, BytesRejection> {
     let path = req.uri().path();
     let method = req.method();
 
@@ -418,7 +416,7 @@ async fn handle_request(
             }
         }
         ("POST", "/validate-token") => {
-            let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+            let body_bytes = Bytes::from_request(req, &()).await?;
             let request: serde_json::Value = serde_json::from_slice(&body_bytes)
                 .unwrap_or(serde_json::Value::Null);
 
@@ -492,23 +490,9 @@ async fn main() -> Result<()> {
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 8083));
 
-    let make_svc = make_service_fn(move |_conn| {
-        let manager = manager.clone();
-        async move {
-            Ok::<_, hyper::Error>(service_fn(move |req| {
-                let manager = manager.clone();
-                handle_request(req, manager)
-            }))
-        }
-    });
-
-    let server = Server::bind(&addr).serve(make_svc);
-
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let app = Router::new().fallback(move |req| handle_request(req, manager.clone()));
     info!("JWKS Manager listening on {}", addr);
-
-    if let Err(e) = server.await {
-        error!("Server error: {}", e);
-    }
-
+    axum::serve(listener, app).await?;
     Ok(())
 }

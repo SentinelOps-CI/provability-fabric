@@ -14,7 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 
-import Mathlib.Data.List.Basic
 import ActionDSL
 
 namespace Fabric
@@ -74,7 +73,7 @@ theorem thm_budget_ok_prefix_closed_cfg (cfg : BudgetCfg) :
       have prefix_le :
           usd + total_spend tr₁ ≤ usd + total_spend (tr₁ ++ tr₂) :=
         Nat.add_le_add_left (total_spend_append_le tr₁ tr₂) usd
-      exact ⟨le_trans prefix_le hle, ih tr₂ hrest⟩
+      exact ⟨Nat.le_trans prefix_le hle, ih tr₂ hrest⟩
 
 /-- Theorem: budget_ok is monotone under adding budget-respecting actions with config -/
 theorem thm_budget_ok_monotone_cfg (cfg : BudgetCfg) :
@@ -111,5 +110,24 @@ theorem thm_budget_ok_implies_total_spend_le (cfg : BudgetCfg) (limit : Nat)
       obtain ⟨h_sum, h_rest⟩ := h
       rw [hlim] at h_sum
       exact h_sum
+
+/-- The suffix checks in the natural-number budget are exactly a cumulative
+limit. Nonnegative amounts make the tail bound follow from the total. -/
+theorem budget_ok_iff (cfg : BudgetCfg) (tr : List Action) :
+    budget_ok cfg tr ↔ total_spend tr ≤ cfg.dailyLimit := by
+  refine ⟨thm_budget_ok_implies_total_spend_le cfg _ rfl tr, ?_⟩
+  induction tr with
+  | nil => exact fun _ => trivial
+  | cons head tail ih =>
+    cases head with
+    | SendEmail _ => exact ih
+    | LogSpend usd =>
+      intro h
+      exact ⟨h, ih (Nat.le_trans (Nat.le_add_left _ usd) h)⟩
+
+/-- Two accepted traces share one limit when concatenated. -/
+theorem budget_append_iff (cfg : BudgetCfg) (xs ys : List Action) :
+    budget_ok cfg (xs ++ ys) ↔ total_spend xs + total_spend ys ≤ cfg.dailyLimit := by
+  rw [budget_ok_iff, thm_total_spend_concat]
 
 end Fabric

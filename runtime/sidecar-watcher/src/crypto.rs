@@ -1,13 +1,32 @@
 use blake3::Hasher as Blake3Hasher;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
+
+/// Wait for the first item without polling. A partial batch must also run when
+/// no more requests arrive. The first item sets a single deadline for the batch.
+async fn next_batch<T>(
+    rx: &mut mpsc::Receiver<T>,
+    size: usize,
+    max_delay: Duration,
+) -> Option<Vec<T>> {
+    let first = rx.recv().await?;
+    let deadline = tokio::time::Instant::now() + max_delay;
+    let mut batch = vec![first];
+    while batch.len() < size && tokio::time::Instant::now() < deadline {
+        match timeout_at(deadline, rx.recv()).await {
+            Ok(Some(item)) => batch.push(item),
+            _ => break, // Deadline or sender closed. Never discard the partial batch.
+        }
+    }
+    Some(batch)
+}
 
 /// Compact certificate core for async signing
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +67,7 @@ pub struct SigningResult {
 /// Async signing worker configuration
 #[derive(Debug, Clone)]
 pub struct SigningWorkerConfig {
+    /// Maximum outstanding requests, including completed results awaiting collection.
     pub max_queue_size: usize,
     pub worker_count: usize,
     pub batch_size: usize,
@@ -69,11 +89,10 @@ impl Default for SigningWorkerConfig {
 
 /// High-performance async signing pipeline
 pub struct AsyncSigningPipeline {
-    request_tx: mpsc::Sender<SigningRequest>,
+    request_tx: RwLock<Option<mpsc::Sender<SigningRequest>>>,
     result_rx: mpsc::Receiver<SigningResult>,
     config: SigningWorkerConfig,
     metrics: Arc<SigningMetrics>,
-    running: Arc<RwLock<bool>>,
 }
 
 /// Signing pipeline metrics
@@ -93,10 +112,8 @@ impl AsyncSigningPipeline {
         let (result_tx, result_rx) = mpsc::channel(config.max_queue_size);
 
         let metrics = Arc::new(SigningMetrics::default());
-        let running = Arc::new(RwLock::new(true));
 
         let metrics_for_worker = metrics.clone();
-        let running_for_worker = running.clone();
         let config_for_worker = config.clone();
         if let Ok(rt) = tokio::runtime::Runtime::new() {
             std::thread::spawn(move || {
@@ -106,7 +123,6 @@ impl AsyncSigningPipeline {
                         request_rx,
                         result_tx,
                         metrics_for_worker,
-                        running_for_worker,
                         config_for_worker,
                     )
                     .await;
@@ -115,28 +131,47 @@ impl AsyncSigningPipeline {
         }
 
         Self {
-            request_tx,
+            request_tx: RwLock::new(Some(request_tx)),
             result_rx,
             config,
             metrics,
-            running,
         }
     }
 
-    /// Submit signing request (hot path)
+    /// Admit without waiting for capacity. A full or stopped pipeline returns
+    /// the request to its caller, without counting it as accepted.
     #[inline(always)]
     pub async fn submit_request(
         &self,
         request: SigningRequest,
     ) -> Result<(), Box<mpsc::error::SendError<SigningRequest>>> {
+        let sender = self.request_tx.read().await;
+        let Some(permit) = sender.as_ref().and_then(|tx| tx.try_reserve().ok()) else {
+            return Err(Box::new(mpsc::error::SendError(request)));
+        };
+        // A worker taking an item out of the input channel must not create
+        // new capacity while the corresponding result is still outstanding.
+        let limit = self.config.max_queue_size as u64;
+        if self
+            .metrics
+            .queue_size
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |size| {
+                (size < limit).then(|| size + 1)
+            })
+            .is_err()
+        {
+            return Err(Box::new(mpsc::error::SendError(request)));
+        }
         self.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
-        self.metrics.queue_size.fetch_add(1, Ordering::Relaxed);
-        self.request_tx.send(request).await.map_err(Box::new)
+        permit.send(request);
+        Ok(())
     }
 
-    /// Get signing result
+    /// Collect one result and release its admission slot.
     pub async fn get_result(&mut self) -> Option<SigningResult> {
-        self.result_rx.recv().await
+        let result = self.result_rx.recv().await?;
+        self.metrics.queue_size.fetch_sub(1, Ordering::Relaxed);
+        Some(result)
     }
 
     /// Check if pipeline is under backpressure
@@ -155,59 +190,21 @@ impl AsyncSigningPipeline {
         }
     }
 
-    /// Stop the signing pipeline
+    /// Close admission. Previously accepted results remain available to drain.
     pub async fn stop(&self) {
-        let mut running = self.running.write().await;
-        *running = false;
+        self.request_tx.write().await.take();
     }
 
-    /// Worker loop for processing signing requests
     async fn worker_loop(
         _worker_id: usize,
         mut request_rx: mpsc::Receiver<SigningRequest>,
         result_tx: mpsc::Sender<SigningResult>,
         metrics: Arc<SigningMetrics>,
-        running: Arc<RwLock<bool>>,
         config: SigningWorkerConfig,
     ) {
-        let mut batch = Vec::with_capacity(config.batch_size);
-        let mut last_batch_time = Instant::now();
-
-        while *running.read().await {
-            // Collect batch of requests
-            let timeout_duration = if batch.is_empty() {
-                Duration::from_millis(100) // Longer timeout when empty
-            } else {
-                config.batch_timeout
-            };
-
-            match timeout(timeout_duration, request_rx.recv()).await {
-                Ok(Some(request)) => {
-                    batch.push(request);
-
-                    // Process batch if full or timeout reached
-                    if batch.len() >= config.batch_size
-                        || last_batch_time.elapsed() >= config.batch_timeout
-                    {
-                        Self::process_batch(&batch, &result_tx, &metrics).await;
-                        batch.clear();
-                        last_batch_time = Instant::now();
-                    }
-                }
-                Ok(None) => break, // Channel closed
-                Err(_) => {
-                    // Timeout - process any pending requests
-                    if !batch.is_empty() {
-                        Self::process_batch(&batch, &result_tx, &metrics).await;
-                        batch.clear();
-                        last_batch_time = Instant::now();
-                    }
-                }
-            }
-        }
-
-        // Process any remaining requests
-        if !batch.is_empty() {
+        while let Some(batch) =
+            next_batch(&mut request_rx, config.batch_size, config.batch_timeout).await
+        {
             Self::process_batch(&batch, &result_tx, &metrics).await;
         }
     }
@@ -249,7 +246,6 @@ impl AsyncSigningPipeline {
             metrics
                 .average_processing_time
                 .store(processing_time_us, Ordering::Relaxed);
-            metrics.queue_size.fetch_sub(1, Ordering::Relaxed);
 
             // Send result (ignore errors if receiver is dropped)
             let _ = result_tx.send(result).await;
@@ -264,7 +260,7 @@ impl AsyncSigningPipeline {
         // Create COSE_Sign1 structure
         let protected_header = Self::create_protected_header()?;
         let unprotected_header = Vec::new();
-        let payload = serde_cbor::to_vec(cert_core)
+        let payload = cbor4ii::serde::to_vec(Vec::new(), cert_core)
             .map_err(|e| format!("CBOR serialization failed: {}", e))?;
 
         // Create signature input
@@ -283,11 +279,12 @@ impl AsyncSigningPipeline {
 
     /// Create COSE protected header
     fn create_protected_header() -> Result<Vec<u8>, String> {
-        let mut header = HashMap::new();
+        let mut header = BTreeMap::new();
         header.insert("alg".to_string(), "EdDSA".to_string());
         header.insert("typ".to_string(), "cose-sign1".to_string());
 
-        serde_cbor::to_vec(&header).map_err(|e| format!("CBOR serialization failed: {}", e))
+        cbor4ii::serde::to_vec(Vec::new(), &header)
+            .map_err(|e| format!("CBOR serialization failed: {}", e))
     }
 
     /// Create signature input for COSE_Sign1
@@ -333,11 +330,8 @@ pub struct VerificationResult {
 
 /// Batch verification aggregator
 pub struct BatchVerifier {
-    tx: mpsc::Sender<VerificationRequest>,
+    tx: RwLock<Option<mpsc::Sender<VerificationRequest>>>,
     rx: mpsc::Receiver<VerificationResult>,
-    batch_size: usize,
-    batch_timeout: Duration,
-    running: Arc<RwLock<bool>>,
 }
 
 /// Configuration for batch verification
@@ -364,53 +358,23 @@ impl BatchVerifier {
         let (tx, mut rx) = mpsc::channel::<VerificationRequest>(1000);
         let (result_tx, result_rx) = mpsc::channel::<VerificationResult>(1000);
 
-        let running = Arc::new(RwLock::new(true));
-
-        // Spawn the batch processing worker
         tokio::spawn(async move {
-            let mut pending_requests: Vec<VerificationRequest> = Vec::new();
-            let mut last_batch_time = Instant::now();
-
-            while let Some(request) = rx.recv().await {
-                pending_requests.push(request);
-
-                let should_process = pending_requests.len() >= config.batch_size
-                    || last_batch_time.elapsed() >= config.batch_timeout;
-
-                if should_process && !pending_requests.is_empty() {
-                    let batch = std::mem::take(&mut pending_requests);
-                    last_batch_time = Instant::now();
-
-                    // Process batch in parallel
-                    let results =
-                        Self::process_batch_parallel(batch, config.max_parallel_batches).await;
-
-                    // Send results back
-                    for result in results {
-                        if result_tx.send(result).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Process any remaining requests
-            if !pending_requests.is_empty() {
+            while let Some(batch) =
+                next_batch(&mut rx, config.batch_size, config.batch_timeout).await
+            {
                 let results =
-                    Self::process_batch_parallel(pending_requests, config.max_parallel_batches)
-                        .await;
+                    Self::process_batch_parallel(batch, config.max_parallel_batches).await;
                 for result in results {
-                    let _ = result_tx.send(result).await;
+                    if result_tx.send(result).await.is_err() {
+                        return;
+                    }
                 }
             }
         });
 
         Self {
-            tx,
+            tx: RwLock::new(Some(tx)),
             rx: result_rx,
-            batch_size: config.batch_size,
-            batch_timeout: config.batch_timeout,
-            running,
         }
     }
 
@@ -428,10 +392,12 @@ impl BatchVerifier {
             public_key,
             request_id,
         };
-        let _ = self.batch_timeout;
-        let _ = self.batch_size;
-
-        self.tx.send(request).await.map_err(Box::new)
+        // Release the lock before awaiting capacity so stop() never waits
+        // on a sender blocked by the result consumer.
+        let Some(tx) = self.tx.read().await.clone() else {
+            return Err(Box::new(mpsc::error::SendError(request)));
+        };
+        tx.send(request).await.map_err(Box::new)
     }
 
     /// Wait for verification results
@@ -549,15 +515,18 @@ impl BatchVerifier {
         results
     }
 
-    /// Stop the batch verifier
+    /// Stop accepting work, flushing even the last partial batch.
     pub async fn stop(&self) {
-        let mut running = self.running.write().await;
-        *running = false;
+        self.tx.write().await.take();
     }
 
-    /// Check if the verifier is running
+    /// Check whether the verifier is accepting requests.
     pub async fn is_running(&self) -> bool {
-        *self.running.read().await
+        self.tx
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
     }
 }
 
@@ -671,9 +640,25 @@ mod tests {
         // Wait for results
         let results = verifier.wait_for_results(Duration::from_millis(100)).await;
         assert!(!results.is_empty());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].request_id, "test_id");
+        assert!(results[0].valid);
 
-        // Clean up
+        // A final incomplete batch must be delivered on shutdown as well.
+        verifier
+            .verify_signature(message.to_vec(), signature, verifying_key, "last".into())
+            .await
+            .unwrap();
         verifier.stop().await;
+        assert!(!verifier.is_running().await);
+        assert!(verifier
+            .verify_signature(message.to_vec(), signature, verifying_key, "late".into())
+            .await
+            .is_err());
+        let remaining = verifier.wait_for_results(Duration::from_millis(100)).await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].request_id, "last");
+        assert!(remaining[0].valid);
     }
 
     #[tokio::test]
@@ -759,7 +744,10 @@ mod tests {
                 priority: 0,
             };
 
-            let _ = pipeline.submit_request(request).await;
+            pipeline
+                .submit_request(request)
+                .await
+                .expect("benchmark submission");
         }
 
         let submit_duration = start.elapsed();
@@ -814,13 +802,14 @@ mod tests {
             backpressure_threshold: 8,
         };
 
-        let pipeline = AsyncSigningPipeline::new(config);
+        let mut pipeline = AsyncSigningPipeline::new(config);
 
         // Generate test data
         let mut rng = OsRng;
         let signing_key = SigningKey::generate(&mut rng);
 
         // Fill up the queue
+        let mut retry = None;
         for i in 0..15 {
             let cert_core = CertCore {
                 content_hash: [i as u8; 32],
@@ -842,14 +831,52 @@ mod tests {
             } else {
                 // Should fail due to full queue
                 assert!(result.is_err());
+                retry = Some(result.unwrap_err().0);
             }
         }
 
-        // Check backpressure
         assert!(pipeline.is_under_backpressure());
+        assert_eq!(pipeline.get_metrics().queue_size, 10);
+        assert_eq!(pipeline.get_metrics().total_requests, 10);
 
-        // Clean up
+        // Collecting a result admits exactly one more request. Closing admission
+        // must not discard the accepted requests or count rejected retries.
+        let first = pipeline.get_result().await.unwrap();
+        assert_eq!(first.request_id, "request_0");
+        assert_eq!(pipeline.get_metrics().queue_size, 9);
+        let retry = retry.unwrap();
+        pipeline.submit_request(retry.clone()).await.unwrap();
+        assert!(pipeline.submit_request(retry.clone()).await.is_err());
         pipeline.stop().await;
+        for i in (1..10).chain([14]) {
+            let result = pipeline.get_result().await.unwrap();
+            assert_eq!(result.request_id, format!("request_{i}"));
+        }
+        assert!(pipeline.get_result().await.is_none());
+        assert!(!pipeline.is_under_backpressure());
+        assert!(pipeline.submit_request(retry).await.is_err());
+        assert_eq!(pipeline.get_metrics().queue_size, 0);
+        assert_eq!(pipeline.get_metrics().total_requests, 11);
+    }
+
+    #[test]
+    fn test_cose_sign1_structure_wire() -> Result<(), String> {
+        let cert = CertCore {
+            content_hash: std::array::from_fn(|i| i as u8),
+            timestamp: 1 << 32,
+            issuer: "café".into(),
+            subject: String::new(),
+            request_id: "a".repeat(24),
+        };
+        let key = SigningKey::generate(&mut OsRng);
+        let signed = AsyncSigningPipeline::sign_cert_core(&cert, &key)?;
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../cert-wire.json")).map_err(|e| e.to_string())?;
+        assert_eq!(
+            serde_json::json!({"header": signed.protected_header, "payload": signed.payload}),
+            expected
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -880,8 +907,7 @@ mod tests {
             &signature.payload,
         )
         .unwrap();
-        let ed25519_signature =
-            Signature::from_bytes(&signature.signature.try_into().unwrap());
+        let ed25519_signature = Signature::from_bytes(&signature.signature.try_into().unwrap());
 
         let verification_result = verifying_key.verify(&signature_input, &ed25519_signature);
         assert!(verification_result.is_ok());

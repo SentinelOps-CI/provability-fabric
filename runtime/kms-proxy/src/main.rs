@@ -1,21 +1,23 @@
-// KMS proxy for attestation and key handling; some structs and methods are reserved for future use.
-#![allow(dead_code, unused_variables)]
-
 use anyhow::Result;
-use base64::Engine;
-use chrono::{DateTime, Utc};
-use hyper::{
-    service::{make_service_fn, service_fn},
-    Body, Request, Response, Server,
+use axum::{
+    body::Body,
+    http::{Request, Response},
+    Router,
 };
+use axum::{
+    body::Bytes,
+    extract::{rejection::BytesRejection, FromRequest},
+};
+use axum::{http::StatusCode, Json};
+use base64::Engine;
+use ed25519_dalek::{Signature, VerifyingKey};
 use metrics::{counter, histogram};
-use redis::AsyncCommands;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use time::OffsetDateTime;
+use tracing::info;
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -23,7 +25,8 @@ struct AttestationToken {
     token: String,
     pod_identity: String,
     policy_hash: String,
-    timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    timestamp: OffsetDateTime,
     signature: String,
 }
 
@@ -41,28 +44,21 @@ struct KmsResponse {
     result: Option<String>,
     error: Option<String>,
     operation_id: String,
-    timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    timestamp: OffsetDateTime,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct AttestationValidation {
-    valid: bool,
-    reason: String,
-    policy_hash_match: bool,
-    pod_identity_valid: bool,
-    token_fresh: bool,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct VaultAuthResponse {
-    auth: VaultAuth,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct VaultAuth {
-    client_token: String,
-    lease_duration: u64,
-    renewable: bool,
+/// The issuer signs the exact UTF-8 bytes in AttestationToken.token.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    audience: String,
+    pod_identity: String,
+    policy_hash: String,
+    key_id: String,
+    data_sha256: String,
+    #[serde(with = "time::serde::rfc3339")]
+    timestamp: OffsetDateTime,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -92,393 +88,138 @@ struct KmsSignResponse {
     key_id: String,
 }
 
+mod replay;
+use replay::Ledger;
+
+enum ReservationStore {
+    Postgres(Ledger),
+    #[cfg(test)]
+    Model(std::sync::Mutex<tests::Consumed>),
+}
+
+impl ReservationStore {
+    async fn reserve(&self, grant: &AttestationToken) -> StatusCode {
+        match self {
+            Self::Postgres(db) => db.reserve(grant).await,
+            #[cfg(test)]
+            Self::Model(model) => {
+                model
+                    .lock()
+                    .unwrap()
+                    .reserve(OffsetDateTime::now_utc(), grant, 65_536)
+            }
+        }
+    }
+}
+
 struct KmsProxy {
-    attestation_cache: Arc<RwLock<HashMap<String, AttestationToken>>>,
-    kek_cache: Arc<RwLock<HashMap<String, String>>>, // KEK handle cache
-    redis_client: Option<redis::Client>,
-    cache_ttl_seconds: u64,
-    allowed_policy_hashes: Vec<String>,
-    allowed_pod_identities: Vec<String>,
-    vault_client: Option<Client>,
+    consumed: ReservationStore,
+    issuer: VerifyingKey,
+    policy_hash: String,
+    pod_identity: String,
+    client: Client,
     vault_url: String,
     vault_token: String,
-    kms_client: Option<Client>,
     kms_endpoint: String,
     kms_key_id: String,
 }
 
+fn required(name: &str) -> Result<String> {
+    let value = std::env::var(name)?;
+    anyhow::ensure!(!value.trim().is_empty(), "{name} cannot be empty");
+    Ok(value)
+}
+
 impl KmsProxy {
-    fn new() -> Self {
-        // Initialize Redis client if available
-        let redis_client = std::env::var("REDIS_URL")
-            .ok()
-            .and_then(|url| redis::Client::open(url).ok());
-
-        if redis_client.is_some() {
-            info!("Redis caching enabled for KMS proxy");
+    fn new(consumed: Ledger) -> Result<Self> {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(required("KMS_ISSUER_PUBLIC_KEY_HEX")?, &mut bytes)?;
+        let issuer = VerifyingKey::from_bytes(&bytes)?;
+        anyhow::ensure!(!issuer.is_weak(), "Invalid issuer key");
+        let kms_key_id = required("KMS_KEY_ID")?;
+        let vault_url = std::env::var("VAULT_URL").unwrap_or_default();
+        let kms_endpoint = std::env::var("KMS_ENDPOINT").unwrap_or_default();
+        anyhow::ensure!(
+            vault_url.is_empty() != kms_endpoint.is_empty(),
+            "Specify exactly one of VAULT_URL and KMS_ENDPOINT"
+        );
+        let url = reqwest::Url::parse(if vault_url.is_empty() {
+            &kms_endpoint
         } else {
-            warn!("Redis not available, using in-memory cache only");
-        }
-
-        // Initialize Vault client if configured
-        let vault_url =
-            std::env::var("VAULT_URL").unwrap_or_else(|_| "http://localhost:8200".to_string());
-        let vault_token = std::env::var("VAULT_TOKEN").unwrap_or_default();
-        let vault_client = if !vault_token.is_empty() {
-            info!("Vault integration enabled at {}", vault_url);
-            Some(Client::new())
+            &vault_url
+        })?;
+        anyhow::ensure!(
+            url.scheme() == "https"
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none(),
+            "Expected an HTTPS provider URL"
+        );
+        let vault_token = if vault_url.is_empty() {
+            String::new()
         } else {
-            warn!("Vault not configured, using mock signing");
-            None
+            anyhow::ensure!(
+                kms_key_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "Invalid Vault transit key name"
+            );
+            required("VAULT_TOKEN")?
         };
-
-        // Initialize KMS client if configured
-        let kms_endpoint = std::env::var("KMS_ENDPOINT")
-            .unwrap_or_else(|_| "https://kms.aws.amazon.com".to_string());
-        let kms_key_id =
-            std::env::var("KMS_KEY_ID").unwrap_or_else(|_| "alias/provability-fabric".to_string());
-        let kms_client = if std::env::var("KMS_ENDPOINT").is_ok() {
-            info!("KMS integration enabled at {}", kms_endpoint);
-            Some(Client::new())
-        } else {
-            warn!("KMS not configured, using mock signing");
-            None
-        };
-
-        Self {
-            attestation_cache: Arc::new(RwLock::new(HashMap::new())),
-            kek_cache: Arc::new(RwLock::new(HashMap::new())),
-            redis_client,
-            cache_ttl_seconds: 60, // 60 second cache validity
-            allowed_policy_hashes: vec![
-                "default_policy_hash".to_string(),
-                "secure_policy_hash".to_string(),
-            ],
-            allowed_pod_identities: vec!["pod-secure-1".to_string(), "pod-secure-2".to_string()],
-            vault_client,
+        Ok(Self {
+            consumed: ReservationStore::Postgres(consumed),
+            issuer,
+            policy_hash: required("KMS_POLICY_HASH")?,
+            pod_identity: required("KMS_POD_IDENTITY")?,
+            client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(10))
+                .build()?,
             vault_url,
             vault_token,
-            kms_client,
             kms_endpoint,
             kms_key_id,
-        }
+        })
     }
 
-    async fn validate_attestation(&self, token: &AttestationToken) -> AttestationValidation {
-        let start_time = std::time::Instant::now();
-        let now = Utc::now();
-        let token_age = now.signed_duration_since(token.timestamp).num_seconds() as u64;
-
-        // Check Redis cache first
-        if let Some(ref redis_client) = self.redis_client {
-            if let Ok(mut conn) = redis_client.get_multiplexed_async_connection().await {
-                let cache_key = format!("attestation:{}:{}", token.policy_hash, token.pod_identity);
-                if let Ok(Some(cached)) = conn.get::<_, Option<String>>(&cache_key).await {
-                    if let Ok(validation) =
-                        serde_json::from_str::<AttestationValidation>(&cached)
-                    {
-                        counter!("kms_cache_hit", 1);
-                        let latency = start_time.elapsed();
-                        histogram!(
-                            "attestation_validation_duration_seconds",
-                            latency.as_secs_f64()
-                        );
-                        return validation;
-                    }
-                }
-            }
-        }
-
-        // Check in-memory cache
-        let cache_key = format!("{}:{}", token.policy_hash, token.pod_identity);
-        let attestation_cache = self.attestation_cache.read().await;
-        if let Some(cached_token) = attestation_cache.get(&cache_key) {
-            let token_age_cached = now
-                .signed_duration_since(cached_token.timestamp)
-                .num_seconds() as u64;
-            if token_age_cached <= self.cache_ttl_seconds {
-                counter!("kms_cache_hit", 1);
-                let latency = start_time.elapsed();
-                histogram!(
-                    "attestation_validation_duration_seconds",
-                    latency.as_secs_f64()
-                );
-                return AttestationValidation {
-                    valid: true,
-                    reason: "Valid cached attestation".to_string(),
-                    policy_hash_match: true,
-                    pod_identity_valid: true,
-                    token_fresh: true,
-                };
-            }
-        }
-        drop(attestation_cache);
-
-        // Perform validation
-        let token_fresh = token_age <= self.cache_ttl_seconds;
-        let policy_hash_match = self.allowed_policy_hashes.contains(&token.policy_hash);
-        let pod_identity_valid = self.allowed_pod_identities.contains(&token.pod_identity);
-        let signature_valid = self.verify_signature(token);
-
-        let valid = token_fresh && policy_hash_match && pod_identity_valid && signature_valid;
-
-        let reason = if !token_fresh {
-            "Token expired (older than 60 seconds)".to_string()
-        } else if !policy_hash_match {
-            "Policy hash not in allowed list".to_string()
-        } else if !pod_identity_valid {
-            "Pod identity not in allowed list".to_string()
-        } else if !signature_valid {
-            "Invalid signature".to_string()
-        } else {
-            "Valid attestation".to_string()
-        };
-
-        let validation = AttestationValidation {
-            valid,
-            reason: reason.clone(),
-            policy_hash_match,
-            pod_identity_valid,
-            token_fresh,
-        };
-
-        // Cache the result
-        if valid {
-            let cache_key = format!("{}:{}", token.policy_hash, token.pod_identity);
-            let mut attestation_cache = self.attestation_cache.write().await;
-            attestation_cache.insert(cache_key.clone(), token.clone());
-
-            // Also cache in Redis if available
-            if let Some(ref redis_client) = self.redis_client {
-                if let Ok(mut conn) = redis_client.get_multiplexed_async_connection().await {
-                    let redis_key =
-                        format!("attestation:{}:{}", token.policy_hash, token.pod_identity);
-                    let _: Result<(), redis::RedisError> = conn
-                        .set_ex(
-                            &redis_key,
-                            serde_json::to_string(&validation).unwrap(),
-                            self.cache_ttl_seconds,
-                        )
-                        .await;
-                }
-            }
-        }
-
-        counter!("kms_cache_miss", 1);
-        let latency = start_time.elapsed();
-        histogram!(
-            "attestation_validation_duration_seconds",
-            latency.as_secs_f64()
+    fn authorize(&self, token: &AttestationToken, data: &str, now: OffsetDateTime) -> Result<()> {
+        let signature = Signature::from_slice(
+            &base64::engine::general_purpose::STANDARD.decode(&token.signature)?,
+        )?;
+        self.issuer
+            .verify_strict(token.token.as_bytes(), &signature)?;
+        let grant: Grant = serde_json::from_str(&token.token)?;
+        let age = now - grant.timestamp;
+        anyhow::ensure!(
+            !age.is_negative()
+                && age < time::Duration::seconds(60)
+                && grant.timestamp == token.timestamp
+                && grant.audience == "provability-fabric/kms/sign/v1"
+                && grant.pod_identity == self.pod_identity
+                && grant.pod_identity == token.pod_identity
+                && grant.policy_hash == self.policy_hash
+                && grant.policy_hash == token.policy_hash
+                && grant.key_id == self.kms_key_id
+                && grant.data_sha256 == hex::encode(Sha256::digest(data.as_bytes())),
+            "Invalid signing grant"
         );
-
-        validation
+        Ok(())
     }
 
-    fn verify_signature(&self, token: &AttestationToken) -> bool {
-        // In production, would verify cryptographic signature
-        // For now, just check that signature exists and has expected format
-        !token.signature.is_empty() && token.signature.starts_with("sig_")
-    }
-
-    async fn process_kms_request(&self, request: KmsRequest) -> KmsResponse {
-        let operation_id = Uuid::new_v4().to_string();
-        let timestamp = Utc::now();
-
-        // Check if attestation token is required and provided
-        if let Some(token) = &request.attestation_token {
-            let validation = self.validate_attestation(token).await;
-
-            if !validation.valid {
-                error!("Attestation validation failed: {}", validation.reason);
-                return KmsResponse {
-                    success: false,
-                    result: None,
-                    error: Some(format!("Attestation failed: {}", validation.reason)),
-                    operation_id,
-                    timestamp,
-                };
-            }
-
-            // Cache the valid attestation
-            let mut cache = self.attestation_cache.write().await;
-            cache.insert(token.pod_identity.clone(), token.clone());
-            info!(
-                "Attestation validated and cached for pod: {}",
-                token.pod_identity
-            );
+    async fn sign_with_kms(&self, data: &str) -> Result<String> {
+        let start = std::time::Instant::now();
+        let signature = if self.vault_url.is_empty() {
+            self.sign_with_gateway(&self.client, data, &self.kms_key_id)
+                .await?
         } else {
-            // Check if we have a cached attestation for this operation
-            // In a real implementation, we'd extract pod identity from request context
-            let cache = self.attestation_cache.read().await;
-            if cache.is_empty() {
-                error!("No attestation token provided and no cached attestation");
-                return KmsResponse {
-                    success: false,
-                    result: None,
-                    error: Some("Attestation token required".to_string()),
-                    operation_id,
-                    timestamp,
-                };
-            }
-        }
-
-        // Process KMS operation with real KMS/Vault integration
-        let result = match request.operation.as_str() {
-            "encrypt" => request
-                .data
-                .map(|data| format!("encrypted_{}", data)),
-            "decrypt" => request
-                .data
-                .map(|data| data.replace("encrypted_", "")),
-            "sign" => {
-                if let Some(data) = request.data {
-                    match self.sign_with_kms(&data, &request.key_id).await {
-                        Ok(signature) => Some(signature),
-                        Err(e) => {
-                            error!("KMS signing failed: {}", e);
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            }
-            "verify" => request
-                .data
-                .map(|_| "signature_valid".to_string()),
-            _ => None,
+            self.sign_with_vault(&self.client, data, &self.kms_key_id)
+                .await?
         };
-
-        if result.is_some() {
-            info!(
-                "KMS operation '{}' completed successfully",
-                request.operation
-            );
-            KmsResponse {
-                success: true,
-                result,
-                error: None,
-                operation_id,
-                timestamp,
-            }
-        } else {
-            error!("KMS operation '{}' failed", request.operation);
-            KmsResponse {
-                success: false,
-                result: None,
-                error: Some("Invalid operation or missing data".to_string()),
-                operation_id,
-                timestamp,
-            }
-        }
-    }
-
-    async fn rotate_attestation_keys(&self) {
-        // In production, this would rotate the keys used for attestation verification
-        info!("Rotating attestation keys");
-
-        // Clear the cache to force fresh attestations
-        let mut cache = self.attestation_cache.write().await;
-        cache.clear();
-        info!("Attestation cache cleared");
-    }
-
-    async fn get_kek_handle(&self, policy_hash: &str) -> Result<String> {
-        let start_time = std::time::Instant::now();
-
-        // Check in-memory cache first
-        let kek_cache = self.kek_cache.read().await;
-        if let Some(handle) = kek_cache.get(policy_hash) {
-            counter!("kms_cache_hit", 1);
-            let latency = start_time.elapsed();
-            histogram!("kek_retrieval_duration_seconds", latency.as_secs_f64());
-            return Ok(handle.clone());
-        }
-        drop(kek_cache);
-
-        // Check Redis cache
-        if let Some(ref redis_client) = self.redis_client {
-            if let Ok(mut conn) = redis_client.get_multiplexed_async_connection().await {
-                let cache_key = format!("kek:{}", policy_hash);
-                if let Ok(Some(handle)) = conn.get::<_, Option<String>>(&cache_key).await {
-                    // Update in-memory cache
-                    let mut kek_cache = self.kek_cache.write().await;
-                    kek_cache.insert(policy_hash.to_string(), handle.clone());
-
-                    counter!("kms_cache_hit", 1);
-                    let latency = start_time.elapsed();
-                    histogram!("kek_retrieval_duration_seconds", latency.as_secs_f64());
-                    return Ok(handle);
-                }
-            }
-        }
-
-        // Fetch from KMS (simulated)
-        let kek_handle = format!("kek-{}", Uuid::new_v4());
-
-        // Cache the result
-        let mut kek_cache = self.kek_cache.write().await;
-        kek_cache.insert(policy_hash.to_string(), kek_handle.clone());
-
-        // Also cache in Redis if available
-        if let Some(ref redis_client) = self.redis_client {
-            if let Ok(mut conn) = redis_client.get_multiplexed_async_connection().await {
-                let cache_key = format!("kek:{}", policy_hash);
-                let _: Result<(), redis::RedisError> = conn
-                    .set_ex(&cache_key, &kek_handle, self.cache_ttl_seconds)
-                    .await;
-            }
-        }
-
-        counter!("kms_cache_miss", 1);
-        let latency = start_time.elapsed();
-        histogram!("kek_retrieval_duration_seconds", latency.as_secs_f64());
-
-        Ok(kek_handle)
-    }
-
-    /// Sign data using KMS/Vault
-    async fn sign_with_kms(&self, data: &str, key_id: &str) -> Result<String> {
-        let start_time = std::time::Instant::now();
-
-        // Try Vault first if configured
-        if let Some(ref client) = self.vault_client {
-            match self.sign_with_vault(client, data, key_id).await {
-                Ok(signature) => {
-                    counter!("kms_sign_success", 1, "provider" => "vault");
-                    let latency = start_time.elapsed();
-                    histogram!("kms_sign_duration_seconds", latency.as_secs_f64(), "provider" => "vault");
-                    return Ok(signature);
-                }
-                Err(e) => {
-                    warn!("Vault signing failed, falling back to KMS: {}", e);
-                }
-            }
-        }
-
-        // Try KMS if configured
-        if let Some(ref client) = self.kms_client {
-            match self.sign_with_aws_kms(client, data, key_id).await {
-                Ok(signature) => {
-                    counter!("kms_sign_success", 1, "provider" => "aws_kms");
-                    let latency = start_time.elapsed();
-                    histogram!("kms_sign_duration_seconds", latency.as_secs_f64(), "provider" => "aws_kms");
-                    return Ok(signature);
-                }
-                Err(e) => {
-                    warn!("AWS KMS signing failed: {}", e);
-                }
-            }
-        }
-
-        // Fallback to mock signing for development
-        counter!("kms_sign_success", 1, "provider" => "mock");
-        let latency = start_time.elapsed();
-        histogram!("kms_sign_duration_seconds", latency.as_secs_f64(), "provider" => "mock");
-        Ok(format!(
-            "mock_signature_{}",
-            base64::engine::general_purpose::STANDARD.encode(data)
-        ))
+        anyhow::ensure!(!signature.trim().is_empty(), "Empty signing response");
+        counter!("kms_sign_success", 1);
+        histogram!("kms_sign_duration_seconds", start.elapsed().as_secs_f64());
+        Ok(signature)
     }
 
     /// Sign data using HashiCorp Vault
@@ -508,10 +249,8 @@ impl KmsProxy {
         }
     }
 
-    /// Sign data using AWS KMS
-    async fn sign_with_aws_kms(&self, client: &Client, data: &str, key_id: &str) -> Result<String> {
-        // In a real implementation, this would use AWS SDK for Rust
-        // For now, we'll simulate the AWS KMS signing process
+    /// Call the configured signing gateway. This is not a native AWS API.
+    async fn sign_with_gateway(&self, client: &Client, data: &str, key_id: &str) -> Result<String> {
         let url = format!("{}/sign", self.kms_endpoint);
 
         let request_body = KmsSignRequest {
@@ -528,10 +267,14 @@ impl KmsProxy {
 
         if response.status().is_success() {
             let kms_response: KmsSignResponse = response.json().await?;
+            anyhow::ensure!(
+                kms_response.key_id == key_id,
+                "Provider returned another key"
+            );
             Ok(kms_response.signature)
         } else {
             Err(anyhow::anyhow!(
-                "AWS KMS signing failed with status: {}",
+                "Gateway signing failed with status: {}",
                 response.status()
             ))
         }
@@ -541,83 +284,372 @@ impl KmsProxy {
 async fn handle_request(
     req: Request<Body>,
     proxy: Arc<KmsProxy>,
-) -> Result<Response<Body>, hyper::Error> {
-    let path = req.uri().path();
-    let method = req.method();
-
-    match (method.as_str(), path) {
-        ("POST", "/kms/encrypt")
-        | ("POST", "/kms/decrypt")
-        | ("POST", "/kms/sign")
-        | ("POST", "/kms/verify") => {
-            let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
-            let kms_request: KmsRequest =
-                serde_json::from_slice(&body_bytes).unwrap_or_else(|_| KmsRequest {
-                    operation: "unknown".to_string(),
-                    key_id: "".to_string(),
-                    data: None,
-                    attestation_token: None,
-                });
-
-            let response = proxy.process_kms_request(kms_request).await;
-            let response_json = serde_json::to_string(&response).unwrap();
-
-            Ok(Response::builder()
-                .header("Content-Type", "application/json")
-                .body(Body::from(response_json))
-                .unwrap())
-        }
-        ("POST", "/kms/rotate-keys") => {
-            proxy.rotate_attestation_keys().await;
-            let response = serde_json::json!({
-                "success": true,
-                "message": "Attestation keys rotated"
-            });
-
-            Ok(Response::builder()
-                .header("Content-Type", "application/json")
-                .body(Body::from(response.to_string()))
-                .unwrap())
-        }
-        _ => {
-            let response = serde_json::json!({
-                "error": "Not found",
-                "message": "Endpoint not supported"
-            });
-
-            Ok(Response::builder()
-                .status(404)
-                .header("Content-Type", "application/json")
-                .body(Body::from(response.to_string()))
-                .unwrap())
-        }
+) -> Result<Response<Body>, BytesRejection> {
+    use axum::response::IntoResponse;
+    if req.method() != axum::http::Method::POST {
+        return Ok(StatusCode::METHOD_NOT_ALLOWED.into_response());
     }
+    match req.uri().path() {
+        "/kms/sign" => {}
+        "/kms/encrypt" | "/kms/decrypt" | "/kms/verify" | "/kms/rotate-keys" => {
+            return Ok(StatusCode::NOT_IMPLEMENTED.into_response())
+        }
+        _ => return Ok(StatusCode::NOT_FOUND.into_response()),
+    }
+    let bytes = Bytes::from_request(req, &()).await?;
+    let Ok(request) = serde_json::from_slice::<KmsRequest>(&bytes) else {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    };
+    let Some(data) = request.data.filter(|d| !d.is_empty()) else {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    };
+    let Some(token) = request.attestation_token else {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    };
+    if request.operation != "sign"
+        || request.key_id != proxy.kms_key_id
+        || proxy
+            .authorize(&token, &data, OffsetDateTime::now_utc())
+            .is_err()
+    {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    let status = proxy.consumed.reserve(&token).await;
+    if status != StatusCode::OK {
+        return Ok(status.into_response());
+    }
+    let Ok(signature) = proxy.sign_with_kms(&data).await else {
+        return Ok(StatusCode::BAD_GATEWAY.into_response());
+    };
+    Ok(Json(KmsResponse {
+        success: true,
+        result: Some(signature),
+        error: None,
+        operation_id: Uuid::new_v4().to_string(),
+        timestamp: OffsetDateTime::now_utc(),
+    })
+    .into_response())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
-    let proxy = Arc::new(KmsProxy::new());
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let init = args.len() == 1 && args[0] == "--init-replay-db";
+    anyhow::ensure!(
+        args.is_empty() || init,
+        "usage: kms-proxy [--init-replay-db]"
+    );
+    let url = required("KMS_REPLAY_DATABASE_URL")?;
+    let ledger = Ledger::open(&url, init).await?;
+    if init {
+        return Ok(());
+    }
+    let proxy = Arc::new(KmsProxy::new(ledger)?);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8082));
 
-    let make_svc = make_service_fn(move |_conn| {
-        let proxy = proxy.clone();
-        async move {
-            Ok::<_, hyper::Error>(service_fn(move |req| {
-                let proxy = proxy.clone();
-                handle_request(req, proxy)
-            }))
-        }
-    });
-
-    let server = Server::bind(&addr).serve(make_svc);
-
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let app = Router::new().fallback(move |req| handle_request(req, proxy.clone()));
     info!("KMS Proxy listening on {}", addr);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
 
-    if let Err(e) = server.await {
-        error!("Server error: {}", e);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[derive(Default)]
+    pub(super) struct Consumed {
+        tokens: std::collections::BTreeSet<(OffsetDateTime, [u8; 32])>,
+        last_time: Option<OffsetDateTime>,
     }
 
-    Ok(())
+    impl Consumed {
+        pub(super) fn reserve(
+            &mut self,
+            now: OffsetDateTime,
+            grant: &AttestationToken,
+            capacity: usize,
+        ) -> StatusCode {
+            if self.last_time.is_some_and(|last| now < last) {
+                return StatusCode::SERVICE_UNAVAILABLE;
+            }
+            self.last_time = Some(now);
+            while self
+                .tokens
+                .first()
+                .is_some_and(|(issued, _)| now - *issued >= time::Duration::minutes(1))
+            {
+                self.tokens.pop_first();
+            }
+            let entry = (
+                grant.timestamp,
+                Sha256::digest(grant.token.as_bytes()).into(),
+            );
+            if self.tokens.contains(&entry) {
+                return StatusCode::CONFLICT;
+            }
+            if self.tokens.len() >= capacity {
+                return StatusCode::SERVICE_UNAVAILABLE;
+            }
+            self.tokens.insert(entry);
+            StatusCode::OK
+        }
+    }
+
+    fn fixture(now: OffsetDateTime) -> (KmsProxy, AttestationToken) {
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let proxy = KmsProxy {
+            consumed: ReservationStore::Model(Default::default()),
+            issuer: issuer.verifying_key(),
+            pod_identity: "test-pod".into(),
+            policy_hash: "test-policy".into(),
+            kms_key_id: "test-key".into(),
+            client: Client::builder().no_proxy().build().unwrap(),
+            vault_url: String::new(),
+            vault_token: String::new(),
+            kms_endpoint: "http://127.0.0.1:0".into(),
+        };
+        let token = serde_json::json!({
+            "audience": "provability-fabric/kms/sign/v1",
+            "pod_identity": proxy.pod_identity,
+            "policy_hash": proxy.policy_hash,
+            "key_id": proxy.kms_key_id,
+            "timestamp": now.format(&time::format_description::well_known::Rfc3339).unwrap(),
+            "data_sha256": hex::encode(Sha256::digest(b"example")),
+        })
+        .to_string();
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(issuer.sign(token.as_bytes()).to_bytes());
+        let envelope = AttestationToken {
+            token,
+            timestamp: now,
+            signature,
+            policy_hash: proxy.policy_hash.clone(),
+            pod_identity: proxy.pod_identity.clone(),
+        };
+        (proxy, envelope)
+    }
+
+    #[test]
+    fn grant_binds_identity_content_and_time() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let (mut proxy, mut envelope) = fixture(now);
+        assert!(proxy.authorize(&envelope, "example", now).is_ok());
+        assert!(proxy.authorize(&envelope, "different", now).is_err());
+        assert!(proxy
+            .authorize(&envelope, "example", now - time::Duration::nanoseconds(1))
+            .is_err());
+        assert!(proxy
+            .authorize(&envelope, "example", now + time::Duration::minutes(1))
+            .is_err());
+        envelope.policy_hash.push('x');
+        assert!(proxy.authorize(&envelope, "example", now).is_err());
+        envelope.policy_hash.pop();
+        proxy.issuer = SigningKey::from_bytes(&[8; 32]).verifying_key();
+        assert!(proxy.authorize(&envelope, "example", now).is_err());
+    }
+
+    #[tokio::test]
+    async fn validated_request_reaches_the_configured_gateway() {
+        let (mut proxy, envelope) = fixture(OffsetDateTime::now_utc());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        proxy.kms_endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/sign",
+            axum::routing::post(|Json(request): Json<KmsSignRequest>| async move {
+                assert_eq!(request.key_id, "test-key");
+                assert_eq!(request.message, "ZXhhbXBsZQ==");
+                Json(KmsSignResponse {
+                    key_id: request.key_id,
+                    signature: "gateway-fixture".into(),
+                })
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = serde_json::json!({
+            "operation":"sign", "key_id":"test-key", "data":"example",
+            "attestation_token":envelope
+        });
+        let request = Request::post("/kms/sign")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let reply = handle_request(request, Arc::new(proxy)).await.unwrap();
+        server.abort();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["result"], "gateway-fixture");
+    }
+
+    #[test]
+    fn ledger_preserves_active_entries_and_rejects_clock_rollback() {
+        let mut ledger = Consumed::default();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let (_, first) = fixture(now);
+        let (_, second) = fixture(now + time::Duration::seconds(1));
+        assert_eq!(ledger.reserve(now, &first, 1), StatusCode::OK);
+        assert_eq!(
+            ledger.reserve(now + time::Duration::seconds(1), &second, 1),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            ledger.reserve(now + time::Duration::seconds(1), &first, 1),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            ledger.reserve(now + time::Duration::seconds(60), &second, 1),
+            StatusCode::OK
+        );
+        assert_eq!(
+            ledger.reserve(now, &first, 1),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicates_allow_only_one_provider_attempt() {
+        let (proxy, envelope) = fixture(OffsetDateTime::now_utc());
+        let proxy = Arc::new(proxy);
+        let body = serde_json::json!({
+            "operation":"sign", "key_id":"test-key", "data":"example",
+            "attestation_token":envelope
+        })
+        .to_string();
+        let send = || {
+            handle_request(
+                Request::post("/kms/sign")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+                proxy.clone(),
+            )
+        };
+        let (a, b) = tokio::join!(send(), send());
+        let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::CONFLICT, StatusCode::BAD_GATEWAY]);
+        assert_eq!(send().await.unwrap().status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn failures_never_yield_simulated_success() {
+        let (proxy, envelope) = fixture(OffsetDateTime::now_utc());
+        let proxy = Arc::new(proxy);
+        for (path, token, status) in [
+            ("/kms/verify", None, StatusCode::NOT_IMPLEMENTED),
+            ("/kms/sign", None, StatusCode::FORBIDDEN),
+            ("/kms/sign", Some(envelope), StatusCode::BAD_GATEWAY),
+        ] {
+            let body = serde_json::json!({
+                "operation":"sign", "key_id":"test-key", "data":"example",
+                "attestation_token":token
+            });
+            let request = Request::post(path)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = handle_request(request, proxy.clone()).await.unwrap();
+            assert_eq!(response.status(), status);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "dedicated disposable PostgreSQL database required by CI"]
+    async fn postgres_reservations_survive_reconnect() {
+        let url = required("PF_TEST_KMS_DATABASE_URL").unwrap();
+        assert!(Ledger::open(&url, false).await.is_err());
+        let a = Ledger::open(&url, true).await.unwrap();
+        assert!(Ledger::open(&url, true).await.is_err());
+        let b = Ledger::open(&url, false).await.unwrap();
+        // A separate pool observes the committed clock and row count after
+        // each Lean-generated decision. All fixture times precede day one.
+        let observer = sqlx::PgPool::connect(&url).await.unwrap();
+        let cases = include_str!("../grant-cases.txt");
+        assert_eq!(cases.lines().count(), 13);
+        for (index, line) in cases.lines().enumerate() {
+            let [now_ns, issued_ns, allowed, clock, rows]: [i64; 5] = line
+                .split_whitespace()
+                .map(|s| s.parse().unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let now = OffsetDateTime::from_unix_timestamp_nanos(now_ns.into()).unwrap();
+            let (_, grant) =
+                fixture(OffsetDateTime::from_unix_timestamp_nanos(issued_ns.into()).unwrap());
+            let pool = if index % 2 == 0 { &a } else { &b };
+            let status = pool.at(now, &grant).await;
+            assert_eq!(i64::from(status == StatusCode::OK), allowed, "{line}");
+            let actual: (i64, i64) = sqlx::query_as(
+                "SELECT last_ns, (SELECT count(*) FROM pf_kms.reservations) FROM pf_kms.replay_clock WHERE id=1",
+            )
+            .fetch_one(&observer)
+            .await
+            .unwrap();
+            assert_eq!(actual, (clock, rows), "{line}");
+        }
+        observer.close().await;
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        let (_, grant) = fixture(now);
+        let (_, next) = fixture(now + time::Duration::seconds(1));
+        let (x, y) = tokio::join!(a.at(now, &grant), b.at(now, &grant));
+        assert!(matches!(
+            (x, y),
+            (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+        ));
+        drop(a);
+        drop(b);
+        let db = Ledger::open(&url, false).await.unwrap();
+        assert_eq!(db.at(now, &grant).await, StatusCode::CONFLICT);
+        assert_eq!(
+            db.at(now - time::Duration::nanoseconds(1), &grant).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            db.at(now + time::Duration::seconds(1), &next).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let expiry = now + time::Duration::seconds(60);
+        assert_eq!(db.at(expiry, &grant).await, StatusCode::FORBIDDEN);
+        assert_eq!(db.at(expiry, &next).await, StatusCode::OK);
+        let (mut proxy, grant) = fixture(OffsetDateTime::now_utc());
+        proxy.consumed = ReservationStore::Postgres(db);
+        let payload = serde_json::json!({"operation":"sign","key_id":"test-key","data":"example","attestation_token":grant}).to_string();
+        let proxy = Arc::new(proxy);
+        for expected in [StatusCode::BAD_GATEWAY, StatusCode::CONFLICT] {
+            let req = Request::post("/kms/sign")
+                .body(Body::from(payload.clone()))
+                .unwrap();
+            assert_eq!(
+                handle_request(req, proxy.clone()).await.unwrap().status(),
+                expected
+            );
+        }
+    }
+
+    /// Reconstruct the same grant in separate processes on either side of promotion.
+    #[tokio::test]
+    #[ignore = "run via scripts/qualify-replay-failover.sh"]
+    async fn postgres_synchronous_promotion() {
+        let url = required("PF_TEST_KMS_DATABASE_URL").unwrap();
+        let phase = required("PF_TEST_REPLAY_PHASE").unwrap();
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        let (_, grant) = fixture(now);
+        let db = Ledger::open(&url, phase == "reserve").await.unwrap();
+        match phase.as_str() {
+            "reserve" => assert_eq!(db.at(now, &grant).await, StatusCode::OK),
+            "promoted" => {
+                let earlier = now - time::Duration::nanoseconds(1);
+                let (_, old) = fixture(earlier);
+                assert_eq!(db.at(earlier, &old).await, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(db.at(now, &grant).await, StatusCode::CONFLICT);
+                let later = now + time::Duration::seconds(60);
+                let (_, fresh) = fixture(later);
+                assert_eq!(db.at(later, &fresh).await, StatusCode::OK);
+                assert_eq!(db.at(later, &fresh).await, StatusCode::CONFLICT);
+            }
+            _ => panic!("unknown replay test phase"),
+        }
+    }
 }

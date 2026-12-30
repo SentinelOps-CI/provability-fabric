@@ -7,7 +7,7 @@ package spec {
 
 @[default_target]
 lean_lib Spec {
-  -- add library configuration options here
+  roots := #[`Spec, `PolicyTrace]
 }
 
 -- Use vendored mathlib instead of fetching from git

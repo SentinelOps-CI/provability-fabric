@@ -65,13 +65,13 @@ jobs:
         run: cd core/crypto/dsse && go test ./...
 
       - name: Set up Node receipt verifier
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
       - name: Verify signed v2 receipt in TypeScript
         run: |
           cd core/crypto/dsse-ts
-          npm install --ignore-scripts --no-package-lock --no-audit --no-fund
+          npm ci --ignore-scripts --no-audit --no-fund
           npm run build
           npm test -- --runInBand

@@ -15,11 +15,6 @@ limitations under the License.
 -/
 
 import ActionDSL
-import Mathlib.Data.List.Basic
-import Mathlib.Data.String.Basic
-import Mathlib.Data.Nat.Basic
-import Mathlib.Data.Fin.Basic
-import Mathlib.Data.Array.Basic
 
 namespace Fabric.ActionDSL
 
@@ -122,6 +117,18 @@ def combined_safety (action : ExtendedAction) (ctx : ABACContext) : Bool :=
   read_safety action ctx &&
   write_safety action ctx &&
   call_safety action ctx
+
+/-- A read-only context cannot pass the write check, even for an administrator. -/
+theorem readonly_denies_write (ctx : ABACContext) (doc : String) (path : List String)
+    (h : ctx.attributes.contains ("readonly", "true") = true) :
+    combined_safety (.Write doc path) ctx = false := by
+  simp [combined_safety, write_safety, h]
+
+/-- Every successful call check includes the current tenant attribute. -/
+theorem call_requires_tenant (ctx : ABACContext) (tool : String) (args : List String)
+    (h : combined_safety (.Call tool args) ctx = true) :
+    ctx.attributes.contains ("tenant", ctx.tenant) = true := by
+  exact ((Bool.and_eq_true_iff _ _).mp ((Bool.and_eq_true_iff _ _).mp h).2).2
 
 /-- Compile DSL policy to ProductDFA -/
 def compile_to_dfa (_rules : List DSLRule) : ProductDFA :=

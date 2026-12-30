@@ -46,3 +46,10 @@ pub fn duration_since_epoch() -> Duration {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
 }
+
+/// Log an explicit clock error in diagnostic events outside RFC3339's year range.
+pub fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "invalid-system-time".to_owned())
+}

@@ -5,11 +5,15 @@ on:
     branches: [main, develop]
     paths:
       - "adapters/**"
+      - "tests/test_adapter_seccomp_cli.py"
+      - "Cargo.lock"
       - ".github/workflows/adapters-ci.yml"
   pull_request:
     branches: [main, develop]
     paths:
       - "adapters/**"
+      - "tests/test_adapter_seccomp_cli.py"
+      - "Cargo.lock"
       - ".github/workflows/adapters-ci.yml"
 
 jobs:
@@ -17,13 +21,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "20"
       - name: Install and typecheck
         working-directory: adapters/express-cert-middleware
         run: |
-          npm install
+          npm ci --no-audit --no-fund
           npm run typecheck
       - name: Validate emitted CERT shape (sample)
         working-directory: adapters/express-cert-middleware
@@ -82,4 +86,13 @@ jobs:
       - name: Test Rust adapters
         run: |
           cargo test --locked -p httpget-adapter -p fileread-adapter
+          git diff --exit-code -- Cargo.lock
+      - name: Test optional Linux filters and run both adapter CLIs
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libseccomp-dev
+          cargo test --locked -p httpget-adapter -p fileread-adapter --features seccomp --bins
+          cargo build --locked -p httpget-adapter -p fileread-adapter --features seccomp
+          python3 tests/test_adapter_seccomp_cli.py
           git diff --exit-code -- Cargo.lock

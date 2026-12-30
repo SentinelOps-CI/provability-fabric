@@ -1,9 +1,9 @@
 name: Lean Offline Build
 
 # Two tracks:
-# 1) lean-offline-smoke (gated on push/PR/schedule): builds Runtime.MicroInterp
-#    (no mathlib imports) and checks F33 / ENFORCED sorry policy (includes MicroInterp).
-# 2) lean-offline-full (schedule + dispatch full=true): vendored-mathlib offline
+# 1) lean-offline-smoke checks tracked Lean sources including generated bundles
+#    without Mathlib and checks theorem dependencies.
+# 2) lean-offline-full (schedule, full dispatch or a packaging change): vendored-mathlib offline
 #    path (ActionDSL.Extended + Runtime.ExtendedAdapter). Cache keys/paths
 #    intentionally share lean-style's mathlib cache so weekly schedule hits a warm
 #    vendor tree instead of hanging on cold `lake exe cache get` (historical tip
@@ -16,6 +16,23 @@ on:
       - "**/lakefile.lean"
       - "lean-toolchain"
       - "scripts/vendor-mathlib.sh"
+      - "scripts/verify-lean.sh"
+      - "runtime/sidecar-watcher/fifo-traces.sha256"
+      - "runtime/kms-proxy/grant-cases.txt"
+      - "tests/lean/release-cases.csv"
+      - "runtime/wasm-sandbox/**"
+      - "adapters/common/**"
+      - "runtime/sidecar-watcher/cert-wire.json"
+      - "runtime/sidecar-watcher/src/crypto.rs"
+      - "runtime/sidecar-watcher/src/concurrency.rs"
+      - "runtime/sidecar-watcher/ni-label-order.jsonl"
+      - "runtime/sidecar-watcher/src/ni_monitor.rs"
+      - "tools/verify_ni_bridge.py"
+      - "tools/art_fetch.py"
+      - "bundles/art/*/spec.yaml"
+      - "tests/test_ni_reference_hashes.py"
+      - "artifact/dfa/dfa.json"
+      - "**/lean-toolchain"
       - ".github/workflows/lean-offline.yaml"
   pull_request:
     branches: [main, develop]
@@ -24,6 +41,23 @@ on:
       - "**/lakefile.lean"
       - "lean-toolchain"
       - "scripts/vendor-mathlib.sh"
+      - "scripts/verify-lean.sh"
+      - "runtime/sidecar-watcher/fifo-traces.sha256"
+      - "runtime/kms-proxy/grant-cases.txt"
+      - "tests/lean/release-cases.csv"
+      - "runtime/wasm-sandbox/**"
+      - "adapters/common/**"
+      - "runtime/sidecar-watcher/cert-wire.json"
+      - "runtime/sidecar-watcher/src/crypto.rs"
+      - "runtime/sidecar-watcher/src/concurrency.rs"
+      - "runtime/sidecar-watcher/ni-label-order.jsonl"
+      - "runtime/sidecar-watcher/src/ni_monitor.rs"
+      - "tools/verify_ni_bridge.py"
+      - "tools/art_fetch.py"
+      - "bundles/art/*/spec.yaml"
+      - "tests/test_ni_reference_hashes.py"
+      - "artifact/dfa/dfa.json"
+      - "**/lean-toolchain"
       - ".github/workflows/lean-offline.yaml"
   schedule:
     - cron: "30 5 * * 1"
@@ -46,10 +80,29 @@ jobs:
   lean-offline-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    name: "Lean Offline Smoke (Runtime + sorry scan)"
+    name: "Lean Offline Smoke (policy, runtime and axioms)"
+    outputs:
+      packaging: ${{ steps.scope.outputs.packaging }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect offline packaging changes
+        id: scope
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet "$BASE" HEAD -- .github/workflows/lean-offline.yaml \
+              scripts/vendor-mathlib.sh lean-toolchain '**/lakefile.lean' '**/lean-toolchain'; then
+            echo "packaging=false" >> "$GITHUB_OUTPUT"
+          else
+            test "$?" -eq 1
+            echo "packaging=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Test bounded mathlib retrieval control flow
         run: python3 -m unittest discover -s tests -p test_vendor_mathlib_cache.py
@@ -77,6 +130,12 @@ jobs:
           fi
           "$HOME/.elan/bin/elan" override set "$TOOLCHAIN"
           lean --version
+
+      - name: Rebuild policy, DSL, runtime and agent proofs and check axioms
+        run: bash scripts/verify-lean.sh
+
+      - name: Verify the bundled NI source references
+        run: python3 -m unittest discover -s tests -p test_ni_reference_hashes.py
 
       - name: Compile Runtime.MicroInterp
         working-directory: core/lean-libs
@@ -123,10 +182,11 @@ jobs:
           fi
           echo "No sorry/by admit in lean-style/lean-offline ENFORCED targets (includes Runtime.MicroInterp)"
 
-  # Full offline path: schedule (Monday) + explicit dispatch. Not on every lean
-  # push — cold vendor can exceed runner patience; smoke covers push/PR gates.
+  # Exercise the offline build when its packaging or toolchain changes.
   lean-offline-full:
+    needs: lean-offline-smoke
     if: >
+      needs.lean-offline-smoke.outputs.packaging == 'true' ||
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.full == true)
     runs-on: ubuntu-latest
@@ -208,7 +268,7 @@ jobs:
           test -n "$(ls -A vendor/mathlib/.lake/build/lib)"
 
       # Mathlib pulls std (and friends) via Lake; those clones must finish
-      # before iptables DROP or offline `lake build` dies on DNS.
+      # before network isolation or offline `lake build` dies on DNS.
       - name: Materialize Lake dependencies (online)
         timeout-minutes: 25
         run: |
@@ -220,49 +280,20 @@ jobs:
           done
           echo "lake deps complete $(date -u +%H:%M:%S)"
 
-      - name: Block network access
-        run: |
-          set -euo pipefail
-          # IPv4 only via iptables; ::1 must use ip6tables (iptables rejects it).
-          sudo iptables -P OUTPUT DROP
-          sudo iptables -A OUTPUT -o lo -j ACCEPT
-          sudo iptables -A OUTPUT -d 127.0.0.1 -j ACCEPT
-          if command -v ip6tables >/dev/null 2>&1; then
-            sudo ip6tables -P OUTPUT DROP
-            sudo ip6tables -A OUTPUT -o lo -j ACCEPT
-          fi
-
-      - name: Build Lean proofs (offline)
+      - name: Build Lean proofs in an isolated network namespace
         timeout-minutes: 45
         run: |
           set -euo pipefail
-          echo "offline build start $(date -u +%H:%M:%S)"
-          (cd core/lean-libs && lake build)
-          # Explicit Extended path (mathlib-backed; T13) — already in package roots.
-          (cd core/lean-libs && lake build ActionDSL.Extended Runtime.ExtendedAdapter)
-          (cd spec-templates/v1/proofs && lake build)
-          (cd bundles/my-agent/proofs && lake build)
-          (cd bundles/test-new-user-agent/proofs && lake build)
-          echo "offline build complete $(date -u +%H:%M:%S)"
-
-      - name: Confirm network still blocked
-        run: |
-          set -euo pipefail
-          if git ls-remote https://github.com/leanprover-community/mathlib4.git HEAD >/dev/null 2>&1; then
-            echo "Network block failed: git ls-remote succeeded"
-            exit 1
-          fi
-          echo "Network block confirmed (git ls-remote failed as expected)"
-
-      - name: Restore network access
-        if: always()
-        run: |
-          # ci-honesty: justified wave8-remediation — cleanup after intentional DROP
-          sudo iptables -P OUTPUT ACCEPT || true
-          if command -v ip6tables >/dev/null 2>&1; then
-            # ci-honesty: justified wave8-remediation — cleanup after intentional DROP
-            sudo ip6tables -P OUTPUT ACCEPT || true
-          fi
+          # Only the build loses network access. The Actions runner stays online.
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            env HOME="$HOME" PATH="$PATH" bash -seuo pipefail <<'OFFLINE'
+          interfaces=$(ip -o link show | awk -F': ' '{print $2}')
+          test "$interfaces" = lo
+          for d in core/lean-libs spec-templates/v1/proofs bundles/my-agent/proofs bundles/test-new-user-agent/proofs; do
+            (cd "$d" && lake build)
+          done
+          (cd core/lean-libs && lake build ActionDSL.Extended Runtime.ExtendedAdapter Runtime.BoundedFIFO Runtime.GrantLedger Runtime.Signing Runtime.Release)
+          OFFLINE
 
       - name: Write offline build report
         if: success()

@@ -7,7 +7,11 @@ authors = ["Provability Fabric Team"]
 description = "Egress firewall with PII detection using Hyperscan"
 
 [dependencies]
-actix-web = "4.4"
+# The plain HttpServer::bind listener uses HTTP/1. Avoid linking legacy h2.
+actix-web = { version = "4.24.2", default-features = false, features = [
+    "macros", "compress-brotli", "compress-gzip", "compress-zstd",
+    "cookies-0_18", "unicode", "compat", "ws",
+] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 tokio = { version = "1.0", features = [
@@ -30,7 +34,7 @@ tracing-subscriber = "0.3"
 anyhow = "1.0"
 thiserror = "1.0"
 # rustls avoids OpenSSL static link requirements on Alpine musl Docker builds.
-reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "http2", "rustls-tls"] }
 # Performance optimizations
 mimalloc = { version = "0.1", optional = true }
 bytes = "1.0"

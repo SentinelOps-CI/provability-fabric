@@ -4,6 +4,22 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// npm ci verifies downloaded bytes against the recorded integrity. A missing
+// digest leaves nothing to compare, even when both manifests agree on versions.
+export function checkLockMetadata(label, lock) {
+  const errors = [];
+  for (const [path, entry] of Object.entries(lock?.packages ?? {})) {
+    // The root, local workspace manifests and symlinks are not tarballs.
+    if (!path.includes("node_modules/") || entry?.link === true) continue;
+    for (const field of ["resolved", "integrity"]) {
+      if (typeof entry?.[field] !== "string" || !entry[field].trim()) {
+        errors.push(`${label}: ${path}: missing ${field}`);
+      }
+    }
+  }
+  return errors;
+}
+
 export function checkWorkspace(workspace, manifest, rootLock, standaloneLock) {
   const errors = [];
   if (rootLock?.lockfileVersion !== 3 || standaloneLock?.lockfileVersion !== 3) return [`${workspace}: expected lockfileVersion 3`];
@@ -33,15 +49,18 @@ function main() {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const read = path => JSON.parse(readFileSync(resolve(root, path), "utf8"));
   const rootLock = read("package-lock.json");
-  const errors = ["runtime/ledger", "core/sdk/typescript"].flatMap(ws =>
-    checkWorkspace(ws, read(ws + "/package.json"), rootLock, read(ws + "/package-lock.json"))
-  );
+  const errors = checkLockMetadata("root", rootLock);
+  for (const ws of ["runtime/ledger", "core/sdk/typescript"]) {
+    const standaloneLock = read(ws + "/package-lock.json");
+    errors.push(...checkLockMetadata(ws, standaloneLock));
+    errors.push(...checkWorkspace(ws, read(ws + "/package.json"), rootLock, standaloneLock));
+  }
   if (errors.length) {
     for (const error of errors) console.error(error);
     console.error("Synchronize both npm lockfiles and rerun the check.");
     process.exitCode = 1;
   } else {
-    console.log("Direct dependency parity verified for Ledger and TypeScript SDK.");
+    console.log("Lockfile metadata and direct dependency parity verified for Ledger and TypeScript SDK.");
   }
 }
 

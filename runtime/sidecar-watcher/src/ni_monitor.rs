@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn unix_timestamp_secs() -> u64 {
@@ -217,10 +218,8 @@ impl NIPrefix {
         false
     }
 
-    /// Get prefix hash for verification
-    ///
-    /// This hash is used to verify prefix integrity and is included in certificates
-    /// to provide cryptographic proof of the prefix state.
+    /// Digest of the grouping key, bounds, timestamps and event identifiers.
+    /// This is distinct from the prefix ID and does not cover event payloads.
     pub fn get_hash(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(self.prefix_id.as_bytes());
@@ -238,18 +237,26 @@ impl NIPrefix {
     }
 }
 
-/// Proof hashes for certificate integrity
-///
-/// These hashes ensure that the runtime implementation matches the formal proofs
-/// and provide cryptographic verification of the system's correctness.
+/// Source references for the policy shipped with this binary. A matching
+/// reference identifies the source bytes, not a proof of runtime execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProofHashes {
     pub policy_proof_hash: String, // SHA-256 of Policy.lean
     pub automata_hash: String,     // SHA-256 of generated DFA
     pub labeler_hash: String,      // SHA-256 of label derivation logic
-    pub ni_bridge_hash: String,    // SHA-256 of ni_bridge theorem
+    pub ni_bridge_hash: String,    // Domain-separated digest of both policy modules
     pub computed_at: u64,
 }
+
+static BUNDLED_HASHES: LazyLock<ProofHashes> = LazyLock::new(|| {
+    let mut hashes = ProofHashes::new();
+    hashes.compute_from_files(
+        include_str!("../../../proofs/Policy.lean"),
+        include_str!("../../../artifact/dfa/dfa.json"),
+        include_str!("../../../core/lean-tools/LabelerGen.lean"),
+    );
+    hashes
+});
 
 impl Default for ProofHashes {
     fn default() -> Self {
@@ -278,24 +285,21 @@ impl ProofHashes {
         automata_content: &str,
         labeler_content: &str,
     ) {
-        let mut hasher = Sha256::new();
-        hasher.update(policy_content.as_bytes());
-        self.policy_proof_hash = format!("{:x}", hasher.finalize());
+        let policy = Sha256::digest(policy_content.as_bytes());
+        let types = Sha256::digest(include_bytes!(
+            "../../../core/lean-libs/RolePolicy/Types.lean"
+        ));
+        self.policy_proof_hash = format!("{policy:x}");
+        self.automata_hash = format!("{:x}", Sha256::digest(automata_content.as_bytes()));
+        self.labeler_hash = format!("{:x}", Sha256::digest(labeler_content.as_bytes()));
 
-        let mut hasher = Sha256::new();
-        hasher.update(automata_content.as_bytes());
-        self.automata_hash = format!("{:x}", hasher.finalize());
-
-        let mut hasher = Sha256::new();
-        hasher.update(labeler_content.as_bytes());
-        self.labeler_hash = format!("{:x}", hasher.finalize());
-
-        // Compute hash of the ni_bridge theorem specifically
-        let ni_bridge_content = "theorem ni_bridge : ∀ (u : Principal) (a : Action) (γ : Ctx) (monitor : NIMonitor) (prefixes : List NIPrefix), permitD u a γ = true → (∀ prefix ∈ prefixes, monitor.accepts_prefix prefix) → GlobalNonInterference monitor prefixes";
-        let mut hasher = Sha256::new();
-        hasher.update(ni_bridge_content.as_bytes());
-        self.ni_bridge_hash = format!("{:x}", hasher.finalize());
-
+        // Hash the two modules, not a hand-maintained rendering of the theorem.
+        let bridge = Sha256::new()
+            .chain_update(b"PF-NI-BRIDGE-1\0")
+            .chain_update(types)
+            .chain_update(policy)
+            .finalize();
+        self.ni_bridge_hash = format!("{bridge:x}");
         self.computed_at = unix_timestamp_secs();
     }
 
@@ -331,7 +335,7 @@ impl NIMonitorState {
             violation_count: 0,
             last_audit: unix_timestamp_secs(),
             config,
-            proof_hashes: ProofHashes::new(),
+            proof_hashes: BUNDLED_HASHES.clone(),
         }
     }
 
@@ -416,7 +420,8 @@ impl NIMonitorState {
         }
 
         let hash = hasher.finalize();
-        format!("prefix_{:x}", hash)[..self.config.prefix_length].to_string()
+        let key = format!("prefix_{hash:x}");
+        key[..self.config.prefix_length.min(key.len())].to_string()
     }
 
     /// Log audit event
@@ -467,12 +472,8 @@ impl NIMonitorState {
 
     /// Generate bridge guarantee for the current monitor state
     ///
-    /// This method provides the local component of the global non-interference claim.
-    /// It ensures that the runtime's local checks match the proof preconditions
-    /// required by Theorem ni-bridge.
-    ///
-    /// The bridge guarantee is the key component that connects local runtime checks
-    /// to the global non-interference properties proven in the formal specification.
+    /// Reports the recorded-prefix check and reference comparison separately.
+    /// The named claim does not attest to the source of the event labels.
     pub fn generate_bridge_guarantee(&self) -> BridgeGuarantee {
         let local_checks_ok = self.check_bridge_conditions();
         let proof_verification = self.verify_proof_hashes();
@@ -487,54 +488,49 @@ impl NIMonitorState {
         }
     }
 
-    /// Check if all bridge conditions are satisfied
-    ///
-    /// These conditions must hold for the bridge guarantee to be valid.
-    /// They ensure that the runtime implementation matches the formal proof.
-    fn check_bridge_conditions(&self) -> bool {
-        // Condition 1: All prefixes respect the label ordering
-        let label_ordering_ok = self
-            .prefixes
-            .iter()
-            .all(|(_name, prefix)| prefix.input_label.le(&prefix.output_label));
-
-        // Condition 2: No violations in strict mode
-        let no_violations = self.violation_count == 0 || !self.config.strict_mode;
-
-        // Condition 3: Monitor state is consistent
-        let state_consistent = self.last_audit > 0 && !self.active_sessions.is_empty();
-
-        // Condition 4: Proof hashes are available
-        let proof_hashes_ok = !self.proof_hashes.policy_proof_hash.is_empty()
-            && !self.proof_hashes.automata_hash.is_empty()
-            && !self.proof_hashes.labeler_hash.is_empty()
-            && !self.proof_hashes.ni_bridge_hash.is_empty();
-
-        label_ordering_ok && no_violations && state_consistent && proof_hashes_ok
+    /// Compute the ordered-prefix and coherence conditions from
+    /// Fabric.NIMonitor.check_prefixes. A map checks all pairs with the
+    /// same input label without iterating over the Cartesian product.
+    fn check_prefixes(&self) -> bool {
+        if self.active_sessions.is_empty() || self.violation_count >= 1000 {
+            return false;
+        }
+        let mut outputs = HashMap::new();
+        self.prefixes.values().all(|prefix| {
+            prefix.input_label.le(&prefix.output_label)
+                && !prefix.violates_ni()
+                && *outputs
+                    .entry(&prefix.input_label)
+                    .or_insert(&prefix.output_label)
+                    == &prefix.output_label
+        })
     }
 
-    /// Verify that proof hashes match expected values
-    ///
-    /// This verification ensures that the runtime implementation matches
-    /// the formal proofs and generated artifacts.
-    fn verify_proof_hashes(&self) -> bool {
-        if !self.config.proof_hash_verification {
-            return true; // Verification disabled
-        }
+    /// The runtime additionally requires monitoring, a valid audit time,
+    /// its strict-mode policy and the bundled source references.
+    fn check_bridge_conditions(&self) -> bool {
+        self.config.enable_monitoring
+            && self.last_audit > 0
+            && (self.violation_count == 0 || !self.config.strict_mode)
+            && self.verify_proof_hashes()
+            && self.check_prefixes()
+    }
 
-        // In a real implementation, this would verify against the actual proof hashes
-        // For now, we'll return true if the hashes are non-empty
-        !self.proof_hashes.policy_proof_hash.is_empty()
-            && !self.proof_hashes.automata_hash.is_empty()
-            && !self.proof_hashes.labeler_hash.is_empty()
-            && !self.proof_hashes.ni_bridge_hash.is_empty()
+    /// A disabled comparison must never report successful verification.
+    fn verify_proof_hashes(&self) -> bool {
+        self.config.proof_hash_verification
+            && self.config.automata_hash_verification
+            && self.config.labeler_hash_verification
+            && self.proof_hashes.verify_hashes(&BUNDLED_HASHES)
     }
 
     /// Get the list of bridge conditions that must hold
     fn get_bridge_conditions(&self) -> Vec<String> {
         vec![
             "All prefixes respect label ordering".to_string(),
-            "No non-interference violations".to_string(),
+            "All recorded labels respect the prefix bounds".to_string(),
+            "Equal input bounds imply equal output bounds".to_string(),
+            "Violation count below 1000 and zero in strict mode".to_string(),
             "Monitor state is consistent".to_string(),
             "Proof hashes match expected values".to_string(),
             "Automata hashes verified".to_string(),
@@ -599,10 +595,8 @@ pub struct NIMonitorStats {
 
 /// Bridge guarantee linking local checks to global NI claims
 ///
-/// This structure provides the formal connection between runtime checks and
-/// the global non-interference properties proven in the formal specification.
-/// It is the key component that enables auditors to verify that the runtime
-/// implementation correctly implements the proven security properties.
+/// The claim names the target property. Consumers must check the two result
+/// bits and provide evidence for the policy decision and recorded inputs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeGuarantee {
     pub theorem_reference: String,
@@ -646,7 +640,7 @@ impl NIMonitor {
     /// that connects to the global non-interference properties proven offline.
     pub fn track_monni_online(&mut self, prefix: &NIPrefix) -> NIMonitorStatus {
         // Check if prefix violates non-interference
-        if prefix.violates_ni() {
+        if prefix.violates_ni() || !prefix.input_label.le(&prefix.output_label) {
             self.state.violation_count += 1;
             return NIMonitorStatus::Reject;
         }
@@ -657,7 +651,11 @@ impl NIMonitor {
         }
 
         // Check if all bridge conditions are satisfied
-        if !self.state.check_bridge_conditions() {
+        if !self.state.check_bridge_conditions()
+            || self.state.prefixes.values().any(|known| {
+                known.input_label == prefix.input_label && known.output_label != prefix.output_label
+            })
+        {
             return NIMonitorStatus::Reject;
         }
 
@@ -672,13 +670,14 @@ impl NIMonitor {
     /// required by the bridge theorem.
     pub fn get_monni_status(&self) -> HashMap<String, NIMonitorStatus> {
         let mut statuses = HashMap::new();
+        let checks_ok = self.state.check_bridge_conditions();
 
         for (prefix_id, prefix) in &self.state.prefixes {
             let status = if prefix.violates_ni() {
                 NIMonitorStatus::Reject
             } else if prefix.events.is_empty() {
                 NIMonitorStatus::Inapplicable
-            } else if self.state.check_bridge_conditions() {
+            } else if checks_ok {
                 NIMonitorStatus::Accept
             } else {
                 NIMonitorStatus::Reject
@@ -843,9 +842,7 @@ mod tests {
 
     #[test]
     fn test_ni_monitor_violation() {
-        let mut config = NIMonitorConfig::default();
-        config.strict_mode = true;
-        let mut monitor = NIMonitor::new(config);
+        let mut monitor = NIMonitor::new(NIMonitorConfig::default());
 
         let event = NIEvent {
             event_id: "event1".to_string(),
@@ -859,9 +856,34 @@ mod tests {
             metadata: HashMap::new(),
         };
 
-        let result = monitor.monitor_event(event);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Non-interference violation"));
+        // Recording establishes the initial bounds. The status also checks
+        // their ordering, which is a separate premise in the Lean model.
+        assert_eq!(monitor.monitor_event(event.clone()), Ok(true));
+        assert_eq!(
+            monitor.get_monni_status().values().collect::<Vec<_>>(),
+            vec![&NIMonitorStatus::Reject]
+        );
+        assert!(!monitor.generate_bridge_guarantee().local_checks_ok);
+
+        let mut valid = NIMonitor::new(NIMonitorConfig::default());
+        let mut ordered = event;
+        ordered.input_labels = vec![SecurityLabel::Public];
+        assert_eq!(valid.monitor_event(ordered.clone()), Ok(true));
+        assert_eq!(
+            valid.get_monni_status().values().collect::<Vec<_>>(),
+            vec![&NIMonitorStatus::Accept]
+        );
+        assert!(valid.generate_bridge_guarantee().local_checks_ok);
+
+        // A second input above the prefix bound is a strict violation
+        // at insertion, even before status is requested.
+        ordered.input_labels.push(SecurityLabel::Secret);
+        assert!(valid
+            .monitor_event(ordered)
+            .unwrap_err()
+            .contains("Non-interference violation"));
+        assert_eq!(valid.get_stats().violation_count, 1);
+        assert!(!valid.generate_bridge_guarantee().local_checks_ok);
     }
 
     #[test]
@@ -876,13 +898,17 @@ mod tests {
             SecurityLabel::Public,
         );
 
-        let hash = prefix.get_hash();
-        assert!(!hash.is_empty());
-        assert!(hash.starts_with("prefix_"));
+        let mut prefix = prefix;
+        prefix.created_at = 17;
+        prefix.last_updated = 20;
+        let expected = Sha256::digest(b"test_prefixinternalpublic1720");
+        assert_eq!(prefix.get_hash(), format!("{expected:x}"));
+        prefix.last_updated += 1;
+        assert_ne!(prefix.get_hash(), format!("{expected:x}"));
     }
 
     #[test]
-    fn test_concurrency_stress() {
+    fn test_distinct_prefixes_at_capacity() {
         let mut config = NIMonitorConfig::default();
         config.max_prefixes = 1000;
         let mut monitor = NIMonitor::new(config);
@@ -894,9 +920,9 @@ mod tests {
                 timestamp: 1000 + i as u64,
                 session_id: format!("session_{}", i % 100),
                 user_id: format!("user_{}", i % 50),
-                operation: "read".to_string(),
+                operation: format!("read_{}", i / 100),
                 input_labels: vec![SecurityLabel::Internal],
-                output_labels: vec![SecurityLabel::Public],
+                output_labels: vec![SecurityLabel::Internal],
                 data_paths: vec![format!("$.data_{}", i)],
                 metadata: HashMap::new(),
             };
@@ -921,6 +947,72 @@ mod tests {
         assert!(!hashes.automata_hash.is_empty());
         assert!(!hashes.labeler_hash.is_empty());
         assert!(!hashes.ni_bridge_hash.is_empty());
+    }
+
+    #[test]
+    fn test_bridge_checks_coherence_and_threshold() {
+        let mut state = NIMonitorState::new(NIMonitorConfig {
+            strict_mode: false,
+            ..Default::default()
+        });
+        assert!(!state.check_prefixes());
+        state.active_sessions.insert("s".into());
+        for id in ["first", "second"] {
+            state.prefixes.insert(
+                id.into(),
+                NIPrefix::new(id.into(), SecurityLabel::Public, SecurityLabel::Internal),
+            );
+        }
+        state.violation_count = 999;
+        assert!(state.check_bridge_conditions());
+        state.violation_count = 1000;
+        assert!(!state.check_bridge_conditions());
+        state.violation_count = 0;
+        state.prefixes.get_mut("second").unwrap().output_label = SecurityLabel::Secret;
+        assert!(!state.check_bridge_conditions());
+    }
+
+    #[test]
+    fn test_reference_matching() {
+        let mut monitor = NIMonitor::new(NIMonitorConfig::default());
+        assert!(monitor.generate_bridge_guarantee().proof_verification);
+        // CI computes the expected digests independently from the checked-out
+        // bytes using the Python reference reader. Local Rust tests do not
+        // need a Python interpreter.
+        if let Ok(json) = std::env::var("PF_NI_EXPECTED_HASHES") {
+            let expected: HashMap<String, String> = serde_json::from_str(&json).unwrap();
+            let actual = serde_json::to_value(&*BUNDLED_HASHES).unwrap();
+            assert_eq!(expected.len(), 4);
+            for (name, value) in expected {
+                assert_eq!(actual[&name], value, "{name}");
+            }
+        }
+        let mut hashes = BUNDLED_HASHES.clone();
+        hashes.ni_bridge_hash = "different".into();
+        monitor.update_proof_hashes(hashes);
+        assert!(!monitor.generate_bridge_guarantee().proof_verification);
+        monitor.update_proof_hashes(BUNDLED_HASHES.clone());
+        monitor.state.config.labeler_hash_verification = false;
+        assert!(!monitor.generate_bridge_guarantee().proof_verification);
+    }
+
+    #[test]
+    fn test_lean_label_table() {
+        #[derive(Deserialize)]
+        struct Decision {
+            source: String,
+            target: String,
+            flows: bool,
+        }
+        let mut seen = HashSet::new();
+        for row in include_str!("../ni-label-order.jsonl").lines() {
+            let item: Decision = serde_json::from_str(row).unwrap();
+            let src = SecurityLabel::from_string(&item.source).unwrap();
+            let dst = SecurityLabel::from_string(&item.target).unwrap();
+            assert_eq!(src.le(&dst), item.flows, "{src} to {dst}");
+            assert!(seen.insert((src, dst)));
+        }
+        assert_eq!(seen.len(), 36);
     }
 
     #[test]
@@ -955,6 +1047,10 @@ mod tests {
             assert!(monitor.monitor_event(event).is_ok());
         }
 
-        println!("Processed 10000 prefixes");
+        assert_eq!(monitor.get_stats().total_prefixes, 100);
+        assert!(monitor
+            .get_monni_status()
+            .values()
+            .all(|s| *s == NIMonitorStatus::Reject));
     }
 }

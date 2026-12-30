@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"text/template"
 	"time"
@@ -1254,9 +1255,6 @@ func executeBundle(bundlePath string, seed int64, recordFixtures bool) error {
 	fmt.Printf("🔧 Tools: %d\n", len(spec.Tools))
 	fmt.Printf("📊 Budget: %+v\n", spec.Budget)
 
-	// Set deterministic seed
-	rand.Seed(seed)
-
 	// Execute bundle according to specification
 	executionResult, err := executeBundleSpec(spec, seed)
 	if err != nil {
@@ -1294,9 +1292,6 @@ func replayBundleExecution(bundlePath, fixturePath string, driftThreshold float6
 	if err != nil {
 		return fmt.Errorf("failed to parse bundle spec: %w", err)
 	}
-
-	// Execute with same seed
-	rand.Seed(fixture.Seed)
 
 	// Execute bundle
 	currentResult, err := executeBundleSpec(spec, fixture.Seed)
@@ -1434,6 +1429,8 @@ func executeBundleSpec(spec *BundleSpec, seed int64) (*ExecutionResult, error) {
 	// Create execution context
 	ctx := context.Background()
 
+	// Use a per-run generator. Global rand.Seed is a no-op on recent Go toolchains.
+	rng := rand.New(rand.NewSource(seed))
 	// Execute tools according to specification
 	toolsExecuted := 0
 	var logs []string
@@ -1442,7 +1439,7 @@ func executeBundleSpec(spec *BundleSpec, seed int64) (*ExecutionResult, error) {
 		logs = append(logs, fmt.Sprintf("Executing tool: %s", tool.Name))
 
 		// Simulate tool execution
-		if err := executeTool(ctx, tool); err != nil {
+		if err := executeTool(ctx, tool, rng); err != nil {
 			logs = append(logs, fmt.Sprintf("Tool %s failed: %v", tool.Name, err))
 			return nil, fmt.Errorf("tool execution failed: %w", err)
 		}
@@ -1466,12 +1463,12 @@ func executeBundleSpec(spec *BundleSpec, seed int64) (*ExecutionResult, error) {
 	}, nil
 }
 
-func executeTool(ctx context.Context, tool Tool) error {
+func executeTool(ctx context.Context, tool Tool, rng *rand.Rand) error {
 	// Simulate tool execution with deterministic behavior
-	time.Sleep(time.Duration(rand.Intn(100)) * time.Millisecond)
+	time.Sleep(time.Duration(rng.Intn(100)) * time.Millisecond)
 
 	// Simulate occasional failures for testing
-	if rand.Float64() < 0.05 { // 5% failure rate
+	if rng.Float64() < 0.05 { // 5% failure rate
 		return fmt.Errorf("simulated tool failure")
 	}
 
@@ -1540,9 +1537,13 @@ func loadExecutionFixture(fixturePath string) (*ExecutionFixture, error) {
 }
 
 func detectExecutionDrift(original *ExecutionFixture, current *ExecutionResult, threshold float64) (*DriftResult, error) {
-	// Calculate drift metrics
+	if original.Duration <= 0 || threshold < 0 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+		return nil, fmt.Errorf("invalid replay duration or threshold")
+	}
 	timeDrift := math.Abs(float64(current.Duration-original.Duration)) / float64(original.Duration)
-	memoryDrift := math.Abs(float64(current.MemoryUsageMB-original.MemoryUsageMB)) / float64(original.MemoryUsageMB)
+	// Measurements are integer MiB. A zero baseline must not turn maxDrift into NaN.
+	memoryDrift := math.Abs(float64(current.MemoryUsageMB)-float64(original.MemoryUsageMB)) /
+		math.Max(1, math.Abs(float64(original.MemoryUsageMB)))
 
 	// Determine maximum drift
 	maxDrift := math.Max(timeDrift, memoryDrift)
@@ -2058,6 +2059,8 @@ func measureBaselinePerformance(duration, concurrency int) (*PerformanceMetrics,
 
 	var totalRequests, successfulRequests, failedRequests int64
 	var latencies []time.Duration
+	var latencyMu sync.Mutex
+	var workers sync.WaitGroup
 	var memoryReadings []int
 	var cpuReadings []float64
 
@@ -2065,7 +2068,9 @@ func measureBaselinePerformance(duration, concurrency int) (*PerformanceMetrics,
 	done := make(chan bool)
 
 	// Memory monitoring
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 
@@ -2080,7 +2085,9 @@ func measureBaselinePerformance(duration, concurrency int) (*PerformanceMetrics,
 	}()
 
 	// CPU monitoring (simplified)
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 
@@ -2098,14 +2105,18 @@ func measureBaselinePerformance(duration, concurrency int) (*PerformanceMetrics,
 	for time.Now().Before(endTime) {
 		// Simulate concurrent requests
 		for i := 0; i < concurrency; i++ {
+			workers.Add(1)
 			go func() {
+				defer workers.Done()
 				requestStart := time.Now()
 
 				// Simulate request processing
 				time.Sleep(time.Duration(rand.Intn(100)) * time.Millisecond)
 
 				latency := time.Since(requestStart)
+				latencyMu.Lock()
 				latencies = append(latencies, latency)
+				latencyMu.Unlock()
 
 				// Simulate occasional failures
 				if rand.Float64() < 0.001 { // 0.1% failure rate (more realistic)
@@ -2123,7 +2134,7 @@ func measureBaselinePerformance(duration, concurrency int) (*PerformanceMetrics,
 
 	// Stop monitoring
 	close(done)
-	time.Sleep(100 * time.Millisecond) // Allow monitoring to stop
+	workers.Wait()
 
 	// Calculate metrics
 	actualDuration := time.Since(startTime)

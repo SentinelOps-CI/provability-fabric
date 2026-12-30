@@ -1,70 +1,66 @@
-# WASM Sandbox
+# WASM sandbox
 
-WebAssembly sandbox for third-party adapters. Runs WASM modules with fuel limits, optional module-hash verification, and an in-process instance pool. Built on wasmtime 15 with WASI support.
+This CLI uses Wasmtime 36 and WASI Preview 1 to run one third-party adapter.
+It reads a regular file once, checks the optional SHA-256 digest of those exact
+bytes, compiles them and calls the exported `_start: () -> ()` function. Each
+invocation has a fresh store. Guest state ends with the invocation.
 
-## Current implementation
+## Build and run
 
-- **CLI binary**: Loads a single WASM module, verifies its hash (optional), runs it with optional input, and prints a JSON verification result.
-- **Instance pool**: Internally maintains a pool of WASM instances per module (keyed by SHA256 of the module). Instances are reused and health-checked; unhealthy instances are replaced.
-- **Fuel**: Execution is limited by a configurable fuel budget (default 1,000,000).
-- **WASI**: Uses wasmtime-wasi (WasiCtx / WasiCtxBuilder) for WASI preview1-style host bindings. Network and filesystem are disabled by default; `--allow-network` and `--allow-fs` are reserved for future use.
-
-## Prerequisites
-
-- Rust (edition 2021) and Cargo
-- Build from workspace root: `cargo build -p wasm-sandbox`
-
-## Usage
+Use the repository's Rust toolchain from the workspace root.
 
 ```bash
-# From repository root
-cargo run -p wasm-sandbox -- --module path/to/module.wasm
+cargo build --locked -p wasm-sandbox
+cargo test --locked -p wasm-sandbox
+cargo run --locked -p wasm-sandbox -- --module path/to/command.wasm
+```
 
-# With optional hash verification and input
-cargo run -p wasm-sandbox -- \
-  --module path/to/module.wasm \
-  --expected-hash <sha256-hex> \
+For a command that reads from standard input, enable descriptor imports and
+provide a trusted digest in `EXPECTED_SHA256`.
+
+```bash
+cargo run --locked -p wasm-sandbox -- \
+  --module path/to/command.wasm \
+  --expected-hash "$EXPECTED_SHA256" \
   --fuel-limit 2000000 \
-  --input '{"key":"value"}'
+  --allow-fs --input '{"key":"value"}'
 ```
 
-### CLI options
+## Options and limits
 
-| Option | Short | Default | Description |
-|--------|-------|---------|-------------|
-| `--module` | `-m` | (required) | Path to the WebAssembly module (.wasm) |
-| `--expected-hash` | `-e` | none | If set, module is verified against this SHA256 (hex) before execution |
-| `--fuel-limit` | `-f` | 1000000 | Maximum fuel units for execution |
-| `--allow-network` | | false | Reserved; network access remains disabled |
-| `--allow-fs` | | false | Reserved; filesystem access remains disabled |
-| `--input` | `-i` | none | Optional JSON string passed as input to the module |
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--module`, `-m` | Required | Path to a core WebAssembly binary or text file of at most 16 MiB |
+| `--expected-hash`, `-e` | Omitted | Check the file against a lowercase SHA-256 hex digest before compilation |
+| `--fuel-limit`, `-f` | 1000000 | Positive Wasmtime fuel budget shared between initialization and the command |
+| `--allow-network` | Off | Lift the socket import filter. No host network capabilities are granted |
+| `--allow-fs` | Off | Lift the path and descriptor import filter, including `fd_read`. No host directories are preopened |
+| `--input`, `-i` | `{}` | Supply UTF-8 bytes to guest stdin in memory |
 
-### Output
+Guest environment variables, arguments and standard streams are separate from
+the host. The guest has no inherited files or sockets. Guest output is discarded.
+The store permits one instance, one linear memory up to 64 MiB and one table
+up to 10,000 elements. A failed growth request traps. Fuel accounts for guest
+instructions. It provides no wall-clock deadline or limit on compilation,
+host calls or the operating system resources of the process.
 
-The program prints a JSON object to stdout:
+## Result
 
-- `success`: boolean
-- `witness`: optional JSON value (execution witness)
-- `error`: optional string (if failed)
-- `fuel_consumed`: number
-- `execution_time_ms`: number
+After an execution attempt the CLI writes one JSON object to stdout.
+`success` records a normal return or WASI exit code zero from the command.
+`error` describes a failed initialization or call. `fuel_consumed` covers both
+phases and `execution_time_ms` excludes loading and compilation. `witness` is
+null because executing a guest does not establish a proof of its result.
 
-On failure, the process exits with a non-zero code.
+Failures exit nonzero. Argument, digest, compilation and prohibited-import
+errors are reported on stderr before execution. Callers must check the exit
+status even when there is no JSON output.
 
-## Architecture (current)
+## Lean checks
 
-- **WasmSandbox**: Holds the wasmtime `Engine` and an `InstancePool`. Entry point for `execute_module` and `compute_module_hash`.
-- **InstancePool**: Maps module hash to a list of `PooledInstance`s. `get_instance` returns a healthy instance or creates one; `return_instance` returns it to the pool or replaces unhealthy instances. A background task runs health checks.
-- **Security**: Optional hash verification; `scan_for_prohibited_ops` checks module imports against policy: when `--allow-fs` is false, path/fd WASI imports are prohibited; when `--allow-network` is false, socket imports are prohibited. Fuel limits and WASI capabilities are enforced by the runtime.
-
-## Building and testing
-
-```bash
-cargo build -p wasm-sandbox
-cargo test -p wasm-sandbox
-```
-
-## Planned / future
-
-- Full WASI integration (preopened dirs, args, env) when `--allow-fs` or network is enabled.
-- Public library API (e.g. pool-based execution) for embedding in other services; current code is CLI-only.
+Run `make lean-offline` from the workspace root with the pinned Lean compiler.
+It proves the import criterion and regenerates all four filter configurations
+from `Runtime.WasiImports` for comparison with `import-tables.jsonl`. The Rust
+tests compare those tables with the sets used before instantiation. The
+separate syscall model in `Sandbox.lean` proves properties of supplied traces.
+Neither check establishes the correctness of Wasmtime or of an arbitrary guest.
