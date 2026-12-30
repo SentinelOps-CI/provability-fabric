@@ -12,7 +12,8 @@ lean_lib ActionDSL {
 
 /-- Runtime micro-interpreter + ActionDSL↔DFA coupling (F33 / P4). -/
 lean_lib Runtime {
-  roots := #[`Runtime.MicroInterp, `Runtime.Refinement, `Runtime.ResponseBound, `Runtime.WasiImports, `Runtime.ExtendedAdapter, `Runtime.Schedule]
+  roots := #[`Runtime.MicroInterp, `Runtime.Refinement, `Runtime.ResponseBound, `Runtime.WasiImports, `Runtime.ExtendedAdapter, `Runtime.Schedule,
+    `Runtime.BoundedFIFO, `Runtime.GrantLedger, `Runtime.Signing, `Runtime.Release]
 }
 
 lean_lib Budget {

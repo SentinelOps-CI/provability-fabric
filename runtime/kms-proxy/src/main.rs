@@ -563,6 +563,33 @@ mod tests {
         let a = Ledger::open(&url, true).await.unwrap();
         assert!(Ledger::open(&url, true).await.is_err());
         let b = Ledger::open(&url, false).await.unwrap();
+        // A separate pool observes the committed clock and row count after
+        // each Lean-generated decision. All fixture times precede day one.
+        let observer = sqlx::PgPool::connect(&url).await.unwrap();
+        let cases = include_str!("../grant-cases.txt");
+        assert_eq!(cases.lines().count(), 13);
+        for (index, line) in cases.lines().enumerate() {
+            let [now_ns, issued_ns, allowed, clock, rows]: [i64; 5] = line
+                .split_whitespace()
+                .map(|s| s.parse().unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let now = OffsetDateTime::from_unix_timestamp_nanos(now_ns.into()).unwrap();
+            let (_, grant) =
+                fixture(OffsetDateTime::from_unix_timestamp_nanos(issued_ns.into()).unwrap());
+            let pool = if index % 2 == 0 { &a } else { &b };
+            let status = pool.at(now, &grant).await;
+            assert_eq!(i64::from(status == StatusCode::OK), allowed, "{line}");
+            let actual: (i64, i64) = sqlx::query_as(
+                "SELECT last_ns, (SELECT count(*) FROM pf_kms.reservations) FROM pf_kms.replay_clock WHERE id=1",
+            )
+            .fetch_one(&observer)
+            .await
+            .unwrap();
+            assert_eq!(actual, (clock, rows), "{line}");
+        }
+        observer.close().await;
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
         let (_, grant) = fixture(now);
         let (_, next) = fixture(now + time::Duration::seconds(1));

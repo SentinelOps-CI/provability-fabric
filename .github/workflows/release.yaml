@@ -9,6 +9,7 @@ on:
       - ".github/workflows/release.yaml"
       - "scripts/verify_release_metrics.py"
       - "tests/test_release_metrics.py"
+      - "tests/lean/release-cases.csv"
       - "scripts/qualify-sidecar-timing.sh"
       - "scripts/sidecar_timing.py"
       - "tests/test_sidecar_timing.py"

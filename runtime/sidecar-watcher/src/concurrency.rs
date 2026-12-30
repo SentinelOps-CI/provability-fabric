@@ -416,34 +416,57 @@ mod tests {
 
     #[test]
     fn fifo_matches_reference_for_short_histories() {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+
+        // scripts/verify-lean.sh regenerates the same transcript from Lean.
+        let mut digest = Sha256::new();
         for capacity in [0, 1, 2, 3, 5, 8] {
             for history in 0..1024 {
                 let queue = LockFreeRingBuffer::new(capacity);
                 let mut expected = Vec::new();
                 let slots = capacity.next_power_of_two();
                 assert_eq!(queue.slot_capacity(), slots);
+                let mut row = format!("{capacity},{slots},{history}");
                 for i in 0..10 {
                     if history & (1 << i) == 0 {
+                        let outcome = queue.push(i);
                         if expected.len() == slots - 1 {
-                            assert_eq!(queue.push(i), Err(i));
+                            assert_eq!(outcome, Err(i));
                         } else {
-                            queue.push(i).unwrap();
+                            assert_eq!(outcome, Ok(()));
                             expected.push(i);
+                        }
+                        match outcome {
+                            Ok(()) => row.push_str(",A"),
+                            Err(x) => write!(row, ",R{x}").unwrap(),
                         }
                     } else {
                         let item = (!expected.is_empty()).then(|| expected.remove(0));
-                        assert_eq!(queue.pop(), item);
+                        let outcome = queue.pop();
+                        assert_eq!(outcome, item);
+                        match outcome {
+                            Some(x) => write!(row, ",P{x}").unwrap(),
+                            None => row.push_str(",E"),
+                        }
                     }
+                    write!(row, ":{}", queue.len()).unwrap();
                     assert_eq!(queue.len(), expected.len());
                     assert_eq!(queue.is_empty(), expected.is_empty());
                     assert_eq!(queue.is_full(), expected.len() == slots - 1);
                 }
+                row.push('\n');
+                digest.update(row.as_bytes());
                 for item in expected {
                     assert_eq!(queue.pop(), Some(item));
                 }
                 assert_eq!(queue.pop(), None);
             }
         }
+        assert_eq!(
+            format!("{:x}", digest.finalize()),
+            include_str!("../fifo-traces.sha256").trim()
+        );
     }
 
     #[test]

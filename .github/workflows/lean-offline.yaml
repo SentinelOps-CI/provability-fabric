@@ -17,6 +17,9 @@ on:
       - "lean-toolchain"
       - "scripts/vendor-mathlib.sh"
       - "scripts/verify-lean.sh"
+      - "runtime/sidecar-watcher/fifo-traces.sha256"
+      - "runtime/kms-proxy/grant-cases.txt"
+      - "tests/lean/release-cases.csv"
       - "runtime/wasm-sandbox/**"
       - "adapters/common/**"
       - "runtime/sidecar-watcher/cert-wire.json"
@@ -39,6 +42,9 @@ on:
       - "lean-toolchain"
       - "scripts/vendor-mathlib.sh"
       - "scripts/verify-lean.sh"
+      - "runtime/sidecar-watcher/fifo-traces.sha256"
+      - "runtime/kms-proxy/grant-cases.txt"
+      - "tests/lean/release-cases.csv"
       - "runtime/wasm-sandbox/**"
       - "adapters/common/**"
       - "runtime/sidecar-watcher/cert-wire.json"
@@ -286,7 +292,7 @@ jobs:
           for d in core/lean-libs spec-templates/v1/proofs bundles/my-agent/proofs bundles/test-new-user-agent/proofs; do
             (cd "$d" && lake build)
           done
-          (cd core/lean-libs && lake build ActionDSL.Extended Runtime.ExtendedAdapter)
+          (cd core/lean-libs && lake build ActionDSL.Extended Runtime.ExtendedAdapter Runtime.BoundedFIFO Runtime.GrantLedger Runtime.Signing Runtime.Release)
           OFFLINE
 
       - name: Write offline build report

@@ -30,6 +30,21 @@ private def required (name : Name) : List Name :=
       `PF.ActionDSL.sliding_window_tolerance, `PF.ActionDSL.sliding_window_prefix_closed,
       `PF.ActionDSL.sliding_window_clock_skew_safe, `PF.ActionDSL.sliding_window_clean,
       `PF.ActionDSL.sliding_window_update_iff]
+  | `Runtime.BoundedFIFO => [`PF.Runtime.BoundedFIFO.full_rejection,
+      `PF.Runtime.BoundedFIFO.step_valid, `PF.Runtime.BoundedFIFO.trace_valid,
+      `PF.Runtime.BoundedFIFO.conservation, `PF.Runtime.BoundedFIFO.drain]
+  | `Runtime.GrantLedger => [`PF.Runtime.GrantLedger.prune_preserves, `PF.Runtime.GrantLedger.preserved,
+      `PF.Runtime.GrantLedger.replay_denied, `PF.Runtime.GrantLedger.admitted,
+      `PF.Runtime.GrantLedger.bounded, `PF.Runtime.GrantLedger.never_again,
+      `PF.Runtime.GrantLedger.at_most_once, `PF.Runtime.GrantLedger.expiry_and_rollback]
+  | `Runtime.Signing => [`PF.Runtime.Signing.binding, `PF.Runtime.Signing.dispatch_safe,
+      `PF.Runtime.Signing.spent_persists, `PF.Runtime.Signing.dispatch_once,
+      `PF.Runtime.Signing.stale_pin_denied, `PF.Runtime.Signing.publication_safe,
+      `PF.Runtime.Signing.excluded, `PF.Runtime.Signing.history_unique, `PF.Runtime.Signing.cutover]
+  | `Runtime.Release => [`PF.Runtime.Release.metrics_iff, `PF.Runtime.Release.eligible_iff,
+      `PF.Runtime.Release.one_miss_blocks]
+  | `TimingEvidence => [`PF.TimingEvidence.recorded_population, `PF.TimingEvidence.recorded_block,
+      `PF.TimingEvidence.boundary]
   | `Runtime.Schedule => [`PF.Runtime.linearize_mem, `PF.Runtime.sgeq_linearization_preserves_order,
       `PF.Runtime.linearize_index_order, `PF.Runtime.linearize_stable,
       `PF.Runtime.scheduler_deterministic, `PF.Runtime.two_queue_fifo_preservation,

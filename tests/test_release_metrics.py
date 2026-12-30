@@ -2,6 +2,7 @@
 """Disposable signatures exercise the release validator, never a deployment."""
 import json
 import unittest
+from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -34,6 +35,28 @@ class ReleaseContract(unittest.TestCase):
             self.check(raw, Ed25519PrivateKey.generate().sign(raw))
         with self.assertRaises(ValueError):
             self.check(b'{"errors":0,' + raw[1:])
+
+    def test_lean_numeric_contract(self):
+        fields = ("start", "end", "certificates", "ni_passed", "requests", "errors",
+                  "p95_ms", "p99_ms", "sessions", "complete_sessions", "injection_cases",
+                  "blocked_cases", "abac_violations", "pii_detected")
+        components = ("plan", "retrieval", "policy", "egress", "replay")
+        rows = (Path(__file__).parent / "lean/release-cases.csv").read_text().splitlines()
+        self.assertEqual(len(rows), 66)
+        for index, row in enumerate(rows):
+            with self.subTest(case=index):
+                now, *values, expected = map(int, row.split(","))
+                self.assertIn(expected, (0, 1))
+                report = self.report | dict(zip(fields, values[:len(fields)], strict=True))
+                report["component_ms"] = dict(zip(components, values[len(fields):], strict=True))
+                raw = json.dumps(report).encode()
+                try:
+                    verify(raw, self.signer.sign(raw), self.key, "org/repo", "a" * 40, "v1", now)
+                except ValueError:
+                    accepted = False
+                else:
+                    accepted = True
+                self.assertEqual(accepted, bool(expected))
 
     def test_stale_report(self):
         raw = json.dumps(self.report).encode()
