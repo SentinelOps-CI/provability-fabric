@@ -58,8 +58,8 @@ def serve(handler, tls=None):
 
 
 @contextlib.contextmanager
-def launch(binary, environment, port):
-    with subprocess.Popen([binary], env=environment) as child:
+def launch(binary, environment, port, *, output=None):
+    with subprocess.Popen([binary], env=environment, stdout=output, stderr=output) as child:
         try:
             deadline = time.monotonic() + 30
             while child.poll() is None and time.monotonic() < deadline:
@@ -83,6 +83,20 @@ def read_metrics(opener):
     with opener.open("http://127.0.0.1:9090/metrics", timeout=5) as response:
         return dict(line.split() for line in response.read().decode().splitlines()
                     if line.startswith(("cert_issuance_", "privacy_violations_")))
+
+
+def watcher_settings(work, actions, issuer_url, key_id, public_key):
+    """Start with an explicit fixture environment. The watcher only receives the public pin."""
+    return {
+        "HOME": str(work), "PATH": os.environ["PATH"], "PORT": "0",
+        "LEDGER_URL": "", "LOG_FILE": str(actions), "PF_PROFILE": "production",
+        "KMS_POD_IDENTITY": "fixture-pod", "KMS_PROXY_URL": "http://127.0.0.1:8082",
+        "KMS_GRANT_URL": issuer_url + "/grant", "SIGNING_KEY_ID": key_id,
+        "KMS_SIGNING_PUBLIC_KEY_B64": b64(public_key.public_bytes(Encoding.Raw, PublicFormat.Raw)),
+        "POLICY_HASH": "policy", "PLAN_HASH": "plan", "RESOURCE_ID": "fixture",
+        "AUTOMATA_HASH": "automata", "LABELER_HASH": "labeler", "NI_MONITOR_HASH": "ni",
+        "TENANT_ID": "tenant", "SPEC_SIG": "spec", "RUST_LOG": "warn",
+    }
 
 
 def check_profiles(binary, watcher, opener):
@@ -167,16 +181,7 @@ def run(work):
         }
         subprocess.run([binaries / "kms-proxy", "--init-replay-db"], env=settings,
                        timeout=10, check=True)
-        watcher = {
-            "HOME": str(work), "PATH": os.environ["PATH"], "PORT": "0",
-            "LEDGER_URL": "", "LOG_FILE": str(actions), "PF_PROFILE": "production",
-            "KMS_POD_IDENTITY": "fixture-pod", "KMS_PROXY_URL": "http://127.0.0.1:8082",
-            "KMS_GRANT_URL": issuer_url + "/grant", "SIGNING_KEY_ID": "test-key",
-            "KMS_SIGNING_PUBLIC_KEY_B64": b64(provider.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)),
-            "POLICY_HASH": "policy", "PLAN_HASH": "plan", "RESOURCE_ID": "fixture",
-            "AUTOMATA_HASH": "automata", "LABELER_HASH": "labeler", "NI_MONITOR_HASH": "ni",
-            "TENANT_ID": "tenant", "SPEC_SIG": "spec", "RUST_LOG": "warn",
-        }
+        watcher = watcher_settings(work, actions, issuer_url, "test-key", provider.public_key())
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         check_profiles(binaries / "sidecar-watcher", watcher, opener)
         with launch(binaries / "kms-proxy", settings, 8082) as proxy, \

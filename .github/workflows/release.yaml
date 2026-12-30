@@ -10,6 +10,10 @@ on:
       - "scripts/verify_release_metrics.py"
       - "tests/test_release_metrics.py"
       - "scripts/qualify-sidecar-timing.sh"
+      - "scripts/sidecar_timing.py"
+      - "tests/test_sidecar_timing.py"
+      - ".cargo/config.toml"
+      - "rust-toolchain.toml"
       - "scripts/qualify-replay-failover.sh"
       - "scripts/qualify_vault_rotation.py"
       - "scripts/test_egress_signing.py"
@@ -53,9 +57,13 @@ jobs:
           sudo apt-get install -y python3-cryptography
           /usr/bin/python3 -m unittest discover -s tests -p test_release_metrics.py -v
 
-  sidecar-timing:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  timing-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [test, release]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,11 +75,49 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y protobuf-compiler
-      - name: Run three serial timing trials
+      - name: Validate timing evidence handling
+        run: python3 -m unittest discover -s tests -p test_sidecar_timing.py -v
+      - name: Build the locked test executable once per profile
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
           CARGO_INCREMENTAL: "0"
-        run: bash scripts/qualify-sidecar-timing.sh
+        run: |
+          python3 scripts/sidecar_timing.py build "$RUNNER_TEMP/timing" \
+            --source "$GITHUB_SHA" --profile "${{ matrix.profile }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timing-bin-${{ matrix.profile }}
+          path: ${{ runner.temp }}/timing/
+          if-no-files-found: error
+          retention-days: 7
+
+  sidecar-timing:
+    needs: timing-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: timing-bin-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/timing
+      - name: Run every trial and preserve all outcomes
+        run: |
+          python3 scripts/sidecar_timing.py run "$RUNNER_TEMP/timing" \
+            --source "$GITHUB_SHA" --lane "${{ matrix.lane }}" --report "$RUNNER_TEMP/observations"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timing-observations-${{ matrix.lane }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/observations/
+          if-no-files-found: error
 
   replay-failover:
     runs-on: ubuntu-24.04
@@ -103,7 +149,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: |
           set -euo pipefail
-          cargo build --locked -p kms-proxy --bin kms-proxy
+          cargo build --locked -p kms-proxy --bin kms-proxy -p sidecar-watcher --bin sidecar-watcher
           tools=$(mktemp -d)
           trap 'rm -rf "$tools"' EXIT
           curl --fail --silent --show-error --retry 3 --max-time 180 \

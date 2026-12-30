@@ -594,22 +594,39 @@ mod tests {
         ingress.shutdown().unwrap();
     }
 
+    // The thread clock brackets the wall timer and includes both timer reads.
+    // It is descriptive only. Preemption still counts against the wall limit.
+    #[cfg(target_os = "linux")]
+    fn thread_ns() -> u128 {
+        use rustix::time::{clock_gettime, ClockId};
+        let now = clock_gettime(ClockId::ThreadCPUTime);
+        now.tv_sec as u128 * 1_000_000_000 + now.tv_nsec as u128
+    }
+
     #[test]
     fn test_performance_benchmark() {
         // No consumer runs while filling. Retrying a failed push would hang.
         let buffer = Arc::new(LockFreeRingBuffer::new(100_000));
+        #[cfg(target_os = "linux")]
+        let before = thread_ns();
         let start = Instant::now();
         for i in 0..100_000 {
             buffer.push(i).expect("queue filled before capacity");
         }
         let push_duration = start.elapsed();
+        #[cfg(target_os = "linux")]
+        let push_cpu = thread_ns() - before;
 
+        #[cfg(target_os = "linux")]
+        let before = thread_ns();
         let start = Instant::now();
         let mut count = 0;
         while buffer.pop().is_some() {
             count += 1;
         }
         let pop_duration = start.elapsed();
+        #[cfg(target_os = "linux")]
+        let pop_cpu = thread_ns() - before;
         assert_eq!(count, 100_000);
 
         // Always record both observations, even if the first misses its limit.
@@ -620,6 +637,8 @@ mod tests {
         // Measure the uncontended primitive separately, after the queue, and
         // never subtract it from the elapsed times or adjust the thresholds.
         let cursor = AtomicUsize::new(0);
+        #[cfg(target_os = "linux")]
+        let before = thread_ns();
         let start = Instant::now();
         for _ in 0..100_000 {
             let at = cursor.load(Ordering::Relaxed);
@@ -628,8 +647,18 @@ mod tests {
                 .expect("private cursor changed");
         }
         let elapsed = start.elapsed();
+        #[cfg(target_os = "linux")]
+        let cas_cpu = thread_ns() - before;
         assert_eq!(cursor.load(Ordering::Relaxed), 100_000);
         println!("100k uncontended cursor updates: {:?}", elapsed);
+
+        #[cfg(target_os = "linux")]
+        println!(
+            "fifo_ns push={} pop={} cas={} push_cpu={push_cpu} pop_cpu={pop_cpu} cas_cpu={cas_cpu}",
+            push_duration.as_nanos(),
+            pop_duration.as_nanos(),
+            elapsed.as_nanos()
+        );
 
         let limit = Duration::from_millis(1);
         assert!(

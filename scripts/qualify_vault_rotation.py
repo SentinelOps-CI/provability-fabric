@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run the built proxy against ephemeral TLS Vault Transit and PostgreSQL.
 
-Run as a non-root user on an isolated Linux test host with TCP 8082 free,
+Run as a non-root user on an isolated Linux test host with TCP 8082 and 9090 free,
 Vault, initdb and pg_ctl on PATH, Python 3.11+ and cryptography installed.
 All grants, credentials, signing keys and databases are disposable.
 """
@@ -26,7 +26,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from test_egress_signing import b64, launch
+from test_egress_signing import b64, launch, read_metrics, serve, watcher_settings
 
 
 def free_port():
@@ -150,9 +150,49 @@ def verify(key, version, result, payload):
     return signature
 
 
+def watcher_phase(work, binary, issuer, pin, phase, expected):
+    """Exercise one real watcher process against the live local proxy and Transit key."""
+    grants = []
+
+    def authorize(path, claims):
+        allowed = {"audience": "provability-fabric/kms/sign/v1", "key_id": "fixture",
+                   "pod_identity": "fixture-pod", "policy_hash": "policy"}
+        if path != "/grant" or any(claims.get(k) != v for k, v in allowed.items()):
+            raise ValueError("unexpected watcher grant request")
+        grants.append(claims["data_sha256"])
+        claims["timestamp"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        token = json.dumps(claims, separators=(",", ":"))
+        return {"token": token, "signature": b64(issuer.sign(token.encode()))}
+
+    actions = work / f"{phase}.jsonl"
+    actions.write_text(json.dumps({"action": phase}) + "\n")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with serve(authorize) as origin, tempfile.TemporaryFile() as logs:
+        settings = watcher_settings(work, actions, origin, "fixture", pin)
+        with launch(binary, settings, 9090, output=logs) as child:
+            deadline = time.monotonic() + 30
+            while child.poll() is None and time.monotonic() < deadline:
+                metrics = read_metrics(opener)
+                counts = (int(metrics["cert_issuance_total_total"]),
+                          int(metrics["cert_issuance_failures_total_total"]))
+                if sum(counts):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(f"{phase}: no watcher decision")
+            if counts != expected or len(grants) != 1:
+                raise RuntimeError(f"{phase}: unexpected counters {counts}, grants {len(grants)}")
+        if expected == (0, 1):
+            logs.seek(0)
+            if b"signature error" not in logs.read():
+                raise RuntimeError("stale pin was not rejected by signature verification")
+    print(f"Watcher {phase} issued={counts[0]} rejected={counts[1]}")
+
+
 def run(work):
     env = {"HOME": str(work), "PATH": os.environ["PATH"]}
     binary = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/kms-proxy"
+    watcher = binary.with_name("sidecar-watcher")
     issuer = Ed25519PrivateKey.generate()
     with database(work, env) as url, vault(work, env) as (api, provider):
         settings = {**env, **provider, "KMS_REPLAY_DATABASE_URL": url,
@@ -161,8 +201,9 @@ def run(work):
                     "KMS_POD_IDENTITY": "fixture-pod", "KMS_POLICY_HASH": "policy", "KMS_KEY_ID": "fixture"}
         subprocess.run([binary, "--init-replay-db"], env=settings, timeout=10, check=True)
         old = public_key(api, 1)
-        first = request(issuer, "before")
         with launch(binary, settings, 8082):
+            watcher_phase(work, watcher, issuer, old, "original", (1, 0))
+            first = request(issuer, "before")
             verify(old, 1, sign(first, 200), "before")
             sign(first, 409)
         api("transit/keys/fixture/rotate", {})
@@ -178,13 +219,17 @@ def run(work):
             else:
                 raise RuntimeError("old key accepted the rotated signature")
             sign(second, 409)
+            watcher_phase(work, watcher, issuer, old, "stale", (0, 1))
+            watcher_phase(work, watcher, issuer, new, "updated", (1, 0))
         entries = [json.loads(line) for line in (work / "audit.jsonl").read_text().splitlines()]
         calls = [e["request"]["id"] for e in entries if e["type"] == "request"
                  and e["request"]["path"] == "transit/sign/fixture"]
-        if len(calls) != 2 or len(set(calls)) != 2:
-            raise RuntimeError("expected exactly two audited signing operations")
+        responses = [e["request"]["id"] for e in entries if e["type"] == "response"
+                     and e["request"]["path"] == "transit/sign/fixture" and not e.get("error")]
+        if len(calls) != 5 or len(set(calls)) != 5 or sorted(calls) != sorted(responses):
+            raise RuntimeError("expected five matched Transit signing requests and responses")
         print("Vault Transit verified v1 and v2, rejected the stale key, "
-              "denied three replays across restart and audited exactly two signing calls")
+              "denied three replays across restart and audited exactly five signing calls")
 
 
 if __name__ == "__main__":

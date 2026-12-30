@@ -85,9 +85,9 @@ former writer, verified TLS, endpoint switching and provider-backed signing.
 
 ### Vault Transit rotation test
 
-Build `cargo build --locked -p kms-proxy --bin kms-proxy` and run
+Build `cargo build --locked -p kms-proxy --bin kms-proxy -p sidecar-watcher --bin sidecar-watcher` and run
 `python3 scripts/qualify_vault_rotation.py` from the repository root as an
-unprivileged user on an isolated Linux test host with port 8082 free.
+unprivileged user on an isolated Linux test host with ports 8082 and 9090 free.
 Install Python 3.11+ with cryptography and put Vault 2.2.3, initdb and
 pg_ctl on PATH. The release workflow pins the Linux amd64 Vault checksum
 and runs the test in a loopback-only network namespace.
@@ -98,5 +98,14 @@ The proxy receives a short-lived token scoped to signing with one Transit
 key. The test verifies both signature versions, checks the old key rejects
 the new signature, and counts provider audit requests across replay and
 proxy restart. It rotates the key through Transit while the proxy is stopped.
-Production key distribution, watcher cutover and recovery still need a
-deployment rehearsal with the actual issuer and workload identity.
+Three watcher processes use separate action files. The first accepts the original
+key. After rotation the second keeps the stale public key and must report a
+signature verification error with zero issuances. The third accepts the new key.
+Five successful Transit operations (two direct proxy requests and three watcher
+actions) must match five distinct audit request IDs. The three replays must
+return HTTP 409 without extra provider calls.
+
+This exercises restart-based cutover, with a rejection interval between rotation
+and configuration update. It does not demonstrate uninterrupted service.
+Production key distribution and recovery still need a deployment rehearsal
+with the actual issuer, workload identity and separately provisioned public key.
