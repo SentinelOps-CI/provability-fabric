@@ -36,7 +36,7 @@ pub struct AuditEntry {
     /// Operation that generated this entry
     pub operation_id: String,
     /// Entry timestamp
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
     pub timestamp: OffsetDateTime,
     /// Type of audit event
     pub event_type: AuditEventType,
@@ -112,7 +112,7 @@ pub struct AuditPerformanceMetrics {
     /// Network I/O in bytes
     pub network_io_bytes: usize,
     /// Timestamp when metrics were captured
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
     pub metrics_timestamp: OffsetDateTime,
 }
 
@@ -178,7 +178,7 @@ pub struct RegulatoryAlert {
     /// Alert message
     pub message: String,
     /// Alert timestamp
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
     pub timestamp: OffsetDateTime,
     /// Required actions
     pub required_actions: Vec<String>,
@@ -205,7 +205,7 @@ pub struct ComplianceVerificationResult {
     /// Individual check results
     pub check_results: HashMap<String, CheckResult>,
     /// Verification timestamp
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
     pub verification_timestamp: OffsetDateTime,
     /// Verifier information
     pub verifier: String,
@@ -240,7 +240,7 @@ pub struct CheckResult {
     /// Evidence provided
     pub evidence: Option<String>,
     /// Check timestamp
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
     pub timestamp: OffsetDateTime,
 }
 
@@ -298,10 +298,10 @@ pub struct ComplianceReport {
     /// Report ID
     pub report_id: String,
     /// Report period start
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
     pub period_start: OffsetDateTime,
     /// Report period end
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
     pub period_end: OffsetDateTime,
     /// Total transactions processed
     pub total_transactions: u64,
@@ -312,7 +312,7 @@ pub struct ComplianceReport {
     /// Performance summary
     pub performance_summary: PerformanceSummary,
     /// Report generation timestamp
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(serialize_with = "serialize_audit_time", deserialize_with = "time::serde::rfc3339::deserialize")]
     pub generated_at: OffsetDateTime,
 }
 
@@ -851,10 +851,21 @@ mod tests {
     }
 }
 
+// The event JSON embedded in the digest historically used Z, while the
+// separately hashed timestamp used +00:00. Both retain grouped fractions.
+fn serialize_audit_time<S: serde::Serializer>(
+    value: &OffsetDateTime,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let encoded = audit_timestamp(*value).map_err(serde::ser::Error::custom)?;
+    serializer.serialize_str(&format!("{}Z", encoded.trim_end_matches("+00:00")))
+}
+
 // The existing audit digest uses UTC +00:00 and 0, 3, 6 or 9 fractional digits.
 // RFC3339's shorter equivalent spellings would change historical hashes.
 fn audit_timestamp(value: OffsetDateTime) -> Result<String, AuditError> {
-    let utc = value.to_offset(time::UtcOffset::UTC);
+    let utc = value.checked_to_offset(time::UtcOffset::UTC)
+        .ok_or_else(|| AuditError::SerializationError("UTC timestamp out of range".into()))?;
     let whole = utc.replace_nanosecond(0)
         .map_err(|e| AuditError::SerializationError(e.to_string()))?
         .format(&time::format_description::well_known::Rfc3339)
@@ -882,5 +893,15 @@ fn historical_audit_timestamp_bytes() {
     ] {
         let t = OffsetDateTime::parse(input, &time::format_description::well_known::Rfc3339).unwrap();
         assert_eq!(audit_timestamp(t).unwrap(), format!("1970-01-01T00:00:00{fraction}+00:00"));
+        let metrics = AuditPerformanceMetrics {
+            latency_us: 0,
+            memory_usage_bytes: 0,
+            cpu_usage_percent: 0.0,
+            network_io_bytes: 0,
+            metrics_timestamp: t,
+        };
+        let json = serde_json::to_value(metrics).unwrap();
+        assert_eq!(json["metrics_timestamp"], format!("1970-01-01T00:00:00{fraction}Z"));
+        assert_eq!(serde_json::from_value::<AuditPerformanceMetrics>(json).unwrap().metrics_timestamp, t);
     }
 }

@@ -372,6 +372,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validated_request_reaches_the_configured_gateway() {
+        let (mut proxy, envelope) = fixture(OffsetDateTime::now_utc());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        proxy.kms_endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/sign",
+            axum::routing::post(|Json(request): Json<KmsSignRequest>| async move {
+                assert_eq!(request.key_id, "test-key");
+                assert_eq!(request.message, "ZXhhbXBsZQ==");
+                Json(KmsSignResponse {
+                    key_id: request.key_id,
+                    signature: "gateway-fixture".into(),
+                })
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = serde_json::json!({
+            "operation":"sign", "key_id":"test-key", "data":"example",
+            "attestation_token":envelope
+        });
+        let request = Request::post("/kms/sign")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let reply = handle_request(request, Arc::new(proxy)).await.unwrap();
+        server.abort();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["result"], "gateway-fixture");
+    }
+
+    #[tokio::test]
     async fn failures_never_yield_simulated_success() {
         let (proxy, envelope) = fixture(OffsetDateTime::now_utc());
         let proxy = Arc::new(proxy);
