@@ -60,5 +60,7 @@ jobs:
 
       - name: Admission audit normalize parity (PR-4)
         env:
+          # Use the installed compiler without a second component sync.
+          RUSTUP_TOOLCHAIN: "1.98.1"
           PF_CORE_REF: ${{ github.workspace }}/pf-core-ref
         run: bash scripts/test_admission_parity.sh
