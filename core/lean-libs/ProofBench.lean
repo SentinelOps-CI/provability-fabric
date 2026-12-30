@@ -98,18 +98,18 @@ theorem replay_eq (spent : Nat) (xs : List Fabric.Action) :
   | nil => rfl
   | cons a xs ih => cases a <;> simp [replay, Fabric.total_spend, ih, Nat.add_assoc]
 
-def canUse : Fabric.Tool → Fabric.Action → Bool
-  | .SendEmail, .SendEmail _ | .LogAction, .SendEmail _ | .LogSpend, .LogSpend _ => true
-  | _, _ => false
+/-- Execute the same capability relation that the policy proofs use.
+The benchmark does not declare any additional tools or grants. -/
+private instance (tool : Fabric.Tool) (a : Fabric.Action) :
+    Decidable (Fabric.CanUse tool a) := by
+  cases tool <;> cases a <;> unfold Fabric.CanUse <;> infer_instance
 
-def capabilityProperty (t : Trace) : Bool := t.actions.all (canUse t.capability)
+def capabilityProperty (t : Trace) : Bool :=
+  t.actions.all (fun action => decide (Fabric.CanUse t.capability action))
 
 theorem capability_iff (t : Trace) :
     capabilityProperty t = true ↔ ∀ a ∈ t.actions, Fabric.CanUse t.capability a := by
-  have check (tool : Fabric.Tool) (a : Fabric.Action) :
-      canUse tool a = true ↔ Fabric.CanUse tool a := by
-    cases tool <;> cases a <;> simp [canUse, Fabric.CanUse]
-  simp only [capabilityProperty, List.all_eq_true, check]
+  simp only [capabilityProperty, List.all_eq_true, decide_eq_true_eq]
 
 def sandboxProperty (t : Trace) : Bool :=
   match t.syscall with
