@@ -10,6 +10,11 @@ on:
       - "scripts/verify_release_metrics.py"
       - "tests/test_release_metrics.py"
       - "scripts/qualify-sidecar-timing.sh"
+      - "scripts/qualify-replay-failover.sh"
+      - "runtime/kms-proxy/**"
+      - "runtime/sidecar-watcher/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
   push:
     tags:
       - "v*"
@@ -66,8 +71,33 @@ jobs:
           CARGO_INCREMENTAL: "0"
         run: bash scripts/qualify-sidecar-timing.sh
 
+  replay-failover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.98.1"
+      - name: Test acknowledged grant survival across primary loss
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16 postgresql-client-16 libpq-dev
+          binary=$(cargo test --locked -p kms-proxy --bin kms-proxy --no-run --message-format=json |
+            jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "kms-proxy" and .profile.test and .executable) | .executable] | if length == 1 then .[0] else error("expected one test binary") end')
+          sudo unshare --net bash -ec '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups bash scripts/qualify-replay-failover.sh "$3"
+          ' _ "$(id -u)" "$(id -g)" "$binary"
+
   release-decision:
-    needs: [validator-contract, sidecar-timing]
+    needs: [validator-contract, sidecar-timing, replay-failover]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     env:

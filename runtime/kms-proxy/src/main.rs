@@ -600,4 +600,29 @@ mod tests {
             );
         }
     }
+
+    /// Reconstruct the same grant in separate processes on either side of promotion.
+    #[tokio::test]
+    #[ignore = "run via scripts/qualify-replay-failover.sh"]
+    async fn postgres_synchronous_promotion() {
+        let url = required("PF_TEST_KMS_DATABASE_URL").unwrap();
+        let phase = required("PF_TEST_REPLAY_PHASE").unwrap();
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        let (_, grant) = fixture(now);
+        let db = Ledger::open(&url, phase == "reserve").await.unwrap();
+        match phase.as_str() {
+            "reserve" => assert_eq!(db.at(now, &grant).await, StatusCode::OK),
+            "promoted" => {
+                let earlier = now - time::Duration::nanoseconds(1);
+                let (_, old) = fixture(earlier);
+                assert_eq!(db.at(earlier, &old).await, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(db.at(now, &grant).await, StatusCode::CONFLICT);
+                let later = now + time::Duration::seconds(60);
+                let (_, fresh) = fixture(later);
+                assert_eq!(db.at(later, &fresh).await, StatusCode::OK);
+                assert_eq!(db.at(later, &fresh).await, StatusCode::CONFLICT);
+            }
+            _ => panic!("unknown replay test phase"),
+        }
+    }
 }

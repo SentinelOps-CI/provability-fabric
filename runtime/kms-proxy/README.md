@@ -70,3 +70,15 @@ python3 scripts/test_egress_signing.py
 ```
 
 The test uses disposable keys, a loopback grant issuer and an HTTPS provider fixture. It expects two distinct payloads, one accepted response and one wrong-key rejection. It also checks that a missing privacy budget and an incomplete charge do not reach the issuer. Production authorization, provider configuration, operational key rotation and database failover qualification remain deployment obligations. Unsupported encryption, decryption, verification and rotation endpoints return HTTP 501.
+
+### Synchronous failover test
+
+The Release Fence workflow builds the locked proxy test binary and runs
+`scripts/qualify-replay-failover.sh` inside a private network namespace.
+The script starts a disposable PostgreSQL 16 primary and physical standby,
+checks synchronous streaming, reserves a deterministic grant, stops the
+primary immediately and promotes the standby. A second process checks the
+persisted clock, replay denial, expiry and fresh grant acceptance. Both nodes
+run on one CI host. This exercises the database protocol and proxy ledger.
+Deployment sign-off still needs independent failure domains, fencing of the
+former writer, verified TLS, endpoint switching and provider-backed signing.
