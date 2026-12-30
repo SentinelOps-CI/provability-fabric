@@ -358,7 +358,8 @@ impl PermissionSystemTestSuite {
         }
 
         // Test certificate signing
-        if let Err(e) = cert.sign("private-key") {
+        let key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        if let Err(e) = cert.sign(&key) {
             return Err(format!("Certificate signing failed: {}", e));
         }
 
@@ -367,8 +368,8 @@ impl PermissionSystemTestSuite {
         }
 
         // Test signature verification
-        if let Err(e) = cert.verify_signature() {
-            return Err(format!("Certificate signature verification failed: {}", e));
+        if !cert.verify_signature(&key.verifying_key()).map_err(|e| e.to_string())? {
+            return Err("Certificate signature verification failed".into());
         }
 
         println!("✅ Certificate generation tests passed");

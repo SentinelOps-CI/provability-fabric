@@ -16,7 +16,6 @@ use std::time::Instant;
 use std::{
     env,
     fs::File,
-    io::{BufRead, BufReader},
     net::SocketAddr,
     sync::Arc,
     time::Duration,
@@ -27,6 +26,8 @@ use tracing::{error, info, warn};
 mod deterministic_egress;
 mod dfa;
 mod http_health;
+mod egress_signer;
+mod log_cursor;
 mod ifc_labels;
 mod ni_monitor;
 mod privacy;
@@ -209,8 +210,8 @@ struct Watcher {
     http_client: Client,
 
     // KMS integration
-    kms_proxy_url: String,
-    signing_key_id: String,
+    signer: Option<egress_signer::EgressSigner>,
+    cursor: log_cursor::LogCursor,
 }
 
 impl Watcher {
@@ -262,10 +263,7 @@ impl Watcher {
         let tenant_id = env::var("TENANT_ID").unwrap_or_default();
         let ledger_url =
             env::var("LEDGER_URL").unwrap_or_else(|_| "http://localhost:4000".to_string());
-        let kms_proxy_url =
-            env::var("KMS_PROXY_URL").unwrap_or_else(|_| "http://kms-proxy:8082".to_string());
-        let signing_key_id = env::var("SIGNING_KEY_ID")
-            .unwrap_or_else(|_| "provability-fabric-signing-key".to_string());
+        let signer = egress_signer::EgressSigner::from_env()?;
         let http_client = Client::new();
 
         Ok(Self {
@@ -282,13 +280,19 @@ impl Watcher {
             tenant_id,
             ledger_url,
             http_client,
-            kms_proxy_url,
-            signing_key_id,
+            signer,
+            cursor: Default::default(),
         })
     }
 
-    fn process_action(&mut self, action: &Action) -> Result<bool> {
+    async fn process_action(&mut self, action: &Action) -> Result<bool> {
         self.metrics.total_actions.inc();
+
+        if action.privacy_epsilon.is_some() != action.privacy_delta.is_some() {
+            self.metrics.privacy_violations.inc();
+            self.log_violation("missing privacy parameter");
+            return Ok(false);
+        }
 
         // 1. DFA Step Evaluation (if DFA is loaded)
         if let Some(ref mut dfa) = self.dfa_interpreter {
@@ -341,14 +345,13 @@ impl Watcher {
 
         // 3. Permission Epochs (existing budget checks)
         if let (Some(epsilon), Some(delta)) = (action.privacy_epsilon, action.privacy_delta) {
-            let allowed = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.block_on(self.epsilon_guard.check_query(
-                    &self.tenant_id,
-                    epsilon,
-                    delta,
-                ))?
-            } else {
-                return Err(anyhow::anyhow!("async runtime required for privacy checks"));
+            let allowed = match self.epsilon_guard.check_query(&self.tenant_id, epsilon, delta).await {
+                Ok(allowed) => allowed,
+                Err(err) => {
+                    self.metrics.privacy_violations.inc();
+                    self.log_violation("privacy charge rejected or budget unavailable");
+                    return Err(err);
+                }
             };
 
             if !allowed {
@@ -362,14 +365,8 @@ impl Watcher {
         }
 
         // Update privacy budget metric from guard (store epsilon * 1000)
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if let Ok((remaining_epsilon, _)) =
-                handle.block_on(self.epsilon_guard.get_remaining_budget(&self.tenant_id))
-            {
-                self.metrics
-                    .privacy_budget_remaining
-                    .set((remaining_epsilon * 1000.0) as i64);
-            }
+        if let Ok((remaining_epsilon, _)) = self.epsilon_guard.get_remaining_budget(&self.tenant_id).await {
+            self.metrics.privacy_budget_remaining.set((remaining_epsilon * 1000.0) as i64);
         }
 
         // 4. Witness Checks (existing budget and spam checks)
@@ -398,11 +395,21 @@ impl Watcher {
 
         // 5. Generate egress certificate with PAB hashes
         let cert_start_time = Instant::now();
-        let Some(certificate) = self.generate_egress_certificate(action) else {
+        let Some(mut certificate) = self.generate_egress_certificate(action) else {
             self.metrics.cert_issuance_failures.inc();
             self.log_violation("egress certificate denied: missing or placeholder evidence hashes");
             return Ok(false);
         };
+        let Some(signer) = &self.signer else {
+            // Development without a signer only observes the decision.
+            info!("Unsigned development observation: {}", certificate.get_summary());
+            return Ok(certificate.content.permission_evidence.permit_decision == "accept");
+        };
+        if let Err(err) = signer.issue(&mut certificate).await {
+            self.metrics.cert_issuance_failures.inc();
+            self.log_violation("egress signing or verification failed");
+            return Err(err);
+        }
         let cert_duration = cert_start_time.elapsed();
 
         // Track certificate issuance metrics
@@ -420,7 +427,7 @@ impl Watcher {
             certificate.get_summary()
         );
 
-        Ok(true)
+        Ok(certificate.content.permission_evidence.permit_decision == "accept")
     }
 
     fn process_assumption(&mut self, assumption: Assumption) -> Result<bool> {
@@ -486,11 +493,8 @@ impl Watcher {
         }
     }
 
-    /// Generate egress certificate with PAB hashes
-    ///
-    /// This method creates an egress certificate that includes the proof carries code
-    /// hashes from the PAB, providing cryptographic verification of the system's
-    /// correctness without requiring Lean proof execution at runtime.
+    /// Record the supplied hashes and observed decision. A signature binds
+    /// these fields to the signer, without proving the underlying claims.
     fn generate_egress_certificate(&self, action: &Action) -> Option<EgressCertificate> {
         let session_id = self.tenant_id.clone();
         let bundle_id = format!("bundle_{}", self.spec_sig);
@@ -584,50 +588,6 @@ impl Watcher {
         self.metrics.replay_pass_rate.set(pass_rate as i64);
     }
 
-    /// Sign data using KMS proxy
-    async fn sign_with_kms(&self, data: &str) -> Result<String> {
-        let start_time = Instant::now();
-
-        let token = env::var("ATTESTATION_TOKEN")?;
-        let claims: serde_json::Value = serde_json::from_str(&token)?;
-        let request_body = serde_json::json!({
-            "operation": "sign",
-            "key_id": self.signing_key_id,
-            "data": data,
-            "attestation_token": {
-                "token": token,
-                "pod_identity": self.tenant_id,
-                "policy_hash": self.spec_sig,
-                "timestamp": claims["timestamp"],
-                "signature": env::var("ATTESTATION_SIG")?
-            }
-        });
-
-        let response = self
-            .http_client
-            .post(format!("{}/kms/sign", self.kms_proxy_url))
-            .json(&request_body)
-            .send()
-            .await?;
-
-        let duration = start_time.elapsed();
-
-        if response.status().is_success() {
-            let kms_response: serde_json::Value = response.json().await?;
-            if let Some(result) = kms_response.get("result").and_then(|r| r.as_str()) {
-                info!("Successfully signed data with KMS in {:?}", duration);
-                Ok(result.to_string())
-            } else {
-                Err(anyhow::anyhow!("Invalid KMS response format"))
-            }
-        } else {
-            Err(anyhow::anyhow!(
-                "KMS signing failed with status: {}",
-                response.status()
-            ))
-        }
-    }
-
     async fn publish_usage_metrics(&self) -> Result<()> {
         // Allow disabling by leaving LEDGER_URL empty
         if self.ledger_url.trim().is_empty() {
@@ -664,22 +624,14 @@ impl Watcher {
         let log_file =
             env::var("LOG_FILE").unwrap_or_else(|_| "/var/log/container.log".to_string());
 
-        let lines = tokio::task::spawn_blocking(move || -> Vec<String> {
-            let mut collected = Vec::new();
-            if let Ok(file) = File::open(&log_file) {
-                let reader = BufReader::new(file);
-                for line in reader.lines().map_while(Result::ok) {
-                    collected.push(line);
-                }
-            }
-            collected
-        })
-        .await?;
+        let cursor = self.cursor;
+        let (next, lines) = tokio::task::spawn_blocking(move || cursor.poll(log_file.as_ref())).await??;
+        self.cursor = next;
 
         for line in lines {
             if line.contains("\"action\"") {
                 if let Ok(action) = serde_json::from_str::<Action>(&line) {
-                    if let Err(e) = self.process_action(&action) {
+                    if let Err(e) = self.process_action(&action).await {
                         error!("Failed to process action: {}", e);
                     }
                 }

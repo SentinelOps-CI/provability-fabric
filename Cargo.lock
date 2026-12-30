@@ -4612,6 +4612,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "axum",
+ "base64 0.22.1",
  "blake3",
  "cbor4ii",
  "ed25519-dalek",

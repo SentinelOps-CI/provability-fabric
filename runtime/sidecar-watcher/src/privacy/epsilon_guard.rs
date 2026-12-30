@@ -27,6 +27,12 @@ pub struct Query {
     pub timestamp: time::OffsetDateTime,
 }
 
+fn validate_charge(epsilon: f64, delta: f64) -> Result<()> {
+    anyhow::ensure!(epsilon.is_finite() && epsilon >= 0.0 && (0.0..1.0).contains(&delta),
+        "expected finite nonnegative epsilon and delta in [0, 1)");
+    Ok(())
+}
+
 impl MomentsAccountant {
     pub fn new(epsilon: f64, delta: f64) -> Self {
         Self {
@@ -39,6 +45,9 @@ impl MomentsAccountant {
 
     /// Add a query to the accountant
     pub fn add_query(&mut self, epsilon: f64, delta: f64) -> Result<()> {
+        validate_charge(epsilon, delta)?;
+        anyhow::ensure!((self.epsilon + epsilon).is_finite() && (self.delta + delta).is_finite(),
+            "privacy budget overflow");
         let query = Query {
             epsilon,
             delta,
@@ -144,15 +153,22 @@ impl EpsilonGuard {
             .data
             .ok_or_else(|| anyhow!("No data in privacy ConfigMap"))?;
 
-        let mut configs = self.configs.write().await;
-
+        // Publish only after validating every entry. Removed tenants must not
+        // survive a successful reload. Preserve cumulative charges separately.
+        let mut configs = HashMap::new();
         for (tenant_id, config_json) in &data {
             let config: PrivacyConfig = serde_json::from_str(config_json)
                 .context(format!("Failed to parse config for tenant {}", tenant_id))?;
+            anyhow::ensure!(!tenant_id.trim().is_empty() && config.tenant_id == *tenant_id,
+                "privacy tenant does not match ConfigMap key");
+            validate_charge(config.epsilon_limit, config.delta_limit)?;
+            anyhow::ensure!(config.reset_period_hours > 0, "invalid privacy reset interval");
             configs.insert(tenant_id.clone(), config);
         }
 
-        info!("Loaded {} privacy configurations", configs.len());
+        let count = configs.len();
+        *self.configs.write().await = configs;
+        info!("Loaded {} privacy configurations", count);
         Ok(())
     }
 
@@ -163,8 +179,8 @@ impl EpsilonGuard {
         query_epsilon: f64,
         query_delta: f64,
     ) -> Result<bool> {
-        // Determine mode
-        let dev_mode = self.kube_client.is_none();
+        validate_charge(query_epsilon, query_delta)?;
+        let dev_mode = self.kube_client.is_none() && !sidecar_watcher::env_config::is_production_profile();
 
         // Get tenant configuration
         let configs = self.configs.read().await;
@@ -222,7 +238,7 @@ impl EpsilonGuard {
 
     /// Get remaining budget for a tenant
     pub async fn get_remaining_budget(&self, tenant_id: &str) -> Result<(f64, f64)> {
-        let dev_mode = self.kube_client.is_none();
+        let dev_mode = self.kube_client.is_none() && !sidecar_watcher::env_config::is_production_profile();
         let configs = self.configs.read().await;
 
         let config = match configs.get(tenant_id) {
@@ -380,6 +396,17 @@ mod tests {
         let (remaining_epsilon, remaining_delta) = accountant.remaining_budget(1.0, 0.1);
         assert_eq!(remaining_epsilon, 1.0 - epsilon);
         assert_eq!(remaining_delta, 0.1 - delta);
+    }
+
+    #[test]
+    fn invalid_charges_cannot_reduce_or_poison_the_budget() {
+        let mut accountant = MomentsAccountant::new(0.5, 0.01);
+        for (epsilon, delta) in [(-0.1, 0.0), (0.0, -0.01), (f64::NAN, 0.0),
+                (f64::INFINITY, 0.0), (0.0, f64::NAN), (0.0, 1.0)] {
+            assert!(accountant.add_query(epsilon, delta).is_err());
+        }
+        assert_eq!((accountant.epsilon, accountant.delta), (0.5, 0.01));
+        assert!(accountant.queries.is_empty());
     }
 
     #[tokio::test]

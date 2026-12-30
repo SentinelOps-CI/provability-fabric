@@ -23,104 +23,73 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Lock-free ring buffer for high-performance event ingress
+/// Bounded FIFO. The historical type name is retained for API compatibility.
+/// Operations serialize on one mutex. Removing an item transfers ownership
+/// to the consumer without cloning or retaining the value in a vacated slot.
 pub struct LockFreeRingBuffer<T> {
-    buffer: Mutex<Vec<T>>,
-    head: AtomicUsize,
-    tail: AtomicUsize,
-    mask: usize,
+    queue: Mutex<std::collections::VecDeque<T>>,
     capacity: usize,
 }
 
-impl<T: Default + Clone> LockFreeRingBuffer<T> {
-    /// Create new lock-free ring buffer with power-of-2 capacity
+impl<T> LockFreeRingBuffer<T> {
+    /// Round up to a power of two and preserve the original reserved slot.
+    /// A request of zero or one therefore has no usable slots.
     pub fn new(capacity: usize) -> Self {
-        let actual_capacity = capacity.next_power_of_two();
-        let buffer = Mutex::new(vec![T::default(); actual_capacity]);
-
+        let capacity = capacity
+            .checked_next_power_of_two()
+            .expect("ring capacity overflow");
         Self {
-            buffer,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            mask: actual_capacity - 1,
-            capacity: actual_capacity,
+            queue: Mutex::new(std::collections::VecDeque::with_capacity(capacity - 1)),
+            capacity,
         }
     }
 
-    /// Report configured buffer capacity.
+    /// Number of slots including the reserved slot.
     pub fn slot_capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Push item to ring buffer.
-    ///
-    /// Head/tail updates must run under the same mutex as the slot write. A prior
-    /// lock-free-looking path raced concurrent producers (lost items), which made
-    /// multi-consumer benches spin forever waiting for pops that never arrived.
-    #[inline(always)]
+    /// Return the unmodified item if the queue is full.
+    #[inline]
     pub fn push(&self, item: T) -> Result<(), T> {
-        let mut buffer = self.buffer.lock();
-        let current_tail = self.tail.load(Ordering::Relaxed);
-        let next_tail = (current_tail + 1) & self.mask;
-
-        // Check if buffer is full (one slot left unused to distinguish empty/full).
-        if next_tail == self.head.load(Ordering::Relaxed) {
+        let mut queue = self.queue.lock();
+        if queue.len() == self.capacity - 1 {
             return Err(item);
         }
-
-        buffer[current_tail] = item;
-        self.tail.store(next_tail, Ordering::Relaxed);
+        queue.push_back(item);
         Ok(())
     }
 
-    /// Pop item from ring buffer (mutex covers empty-check + slot read + head update).
-    #[inline(always)]
+    #[inline]
     pub fn pop(&self) -> Option<T> {
-        let buffer = self.buffer.lock();
-        let current_head = self.head.load(Ordering::Relaxed);
-
-        // Check if buffer is empty
-        if current_head == self.tail.load(Ordering::Relaxed) {
-            return None;
-        }
-
-        let item = buffer[current_head].clone();
-        let next_head = (current_head + 1) & self.mask;
-        self.head.store(next_head, Ordering::Relaxed);
-        Some(item)
+        self.queue.lock().pop_front()
     }
 
-    /// Get current size (approximate)
-    #[inline(always)]
+    /// Snapshot under the same lock as insertion and removal.
+    #[inline]
     pub fn len(&self) -> usize {
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
-        (tail.wrapping_sub(head)) & self.mask
+        self.queue.lock().len()
     }
 
-    /// Check if buffer is empty
-    #[inline(always)]
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+        self.len() == 0
     }
 
-    /// Check if buffer is full
-    #[inline(always)]
+    #[inline]
     pub fn is_full(&self) -> bool {
-        let tail = self.tail.load(Ordering::Acquire);
-        let next_tail = (tail + 1) & self.mask;
-        next_tail == self.head.load(Ordering::Acquire)
+        self.len() == self.capacity - 1
     }
 }
 
-/// High-performance event ingress with lock-free ring buffer
+/// Event ingress backed by a bounded FIFO.
 pub struct EventIngress<T> {
     ring_buffer: Arc<LockFreeRingBuffer<T>>,
     worker_handles: Vec<thread::JoinHandle<()>>,
     shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl<T: Default + Clone + Send + 'static> EventIngress<T> {
+impl<T: Send + 'static> EventIngress<T> {
     /// Create new event ingress with worker threads
     pub fn new(capacity: usize, worker_count: usize) -> Self {
         let ring_buffer = Arc::new(LockFreeRingBuffer::new(capacity));
@@ -449,55 +418,92 @@ mod tests {
     }
 
     #[test]
+    fn fifo_matches_reference_for_short_histories() {
+        for capacity in [0, 1, 2, 3, 5, 8] {
+            for history in 0..1024 {
+                let queue = LockFreeRingBuffer::new(capacity);
+                let mut expected = Vec::new();
+                let slots = capacity.next_power_of_two();
+                assert_eq!(queue.slot_capacity(), slots);
+                for i in 0..10 {
+                    if history & (1 << i) == 0 {
+                        if expected.len() == slots - 1 {
+                            assert_eq!(queue.push(i), Err(i));
+                        } else {
+                            queue.push(i).unwrap();
+                            expected.push(i);
+                        }
+                    } else {
+                        let item = (!expected.is_empty()).then(|| expected.remove(0));
+                        assert_eq!(queue.pop(), item);
+                    }
+                    assert_eq!(queue.len(), expected.len());
+                    assert_eq!(queue.is_empty(), expected.is_empty());
+                    assert_eq!(queue.is_full(), expected.len() == slots - 1);
+                }
+                for item in expected {
+                    assert_eq!(queue.pop(), Some(item));
+                }
+                assert_eq!(queue.pop(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn fifo_transfers_ownership_without_retaining_a_copy() {
+        let queue = LockFreeRingBuffer::new(2);
+        let item = Arc::new(42);
+        let weak = Arc::downgrade(&item);
+        queue.push(item).unwrap();
+        assert_eq!(queue.push(Arc::new(7)).unwrap_err().as_ref(), &7);
+        let popped = queue.pop().unwrap();
+        assert!(weak.ptr_eq(&Arc::downgrade(&popped)));
+        drop(popped);
+        assert!(weak.upgrade().is_none());
+        assert!(queue.is_empty());
+    }
+
+    #[test]
     fn test_concurrent_ring_buffer() {
-        use std::sync::mpsc;
-
-        let buffer = Arc::new(LockFreeRingBuffer::new(1024));
-        let (done_tx, done_rx) = mpsc::channel();
-
-        thread::spawn(move || {
-            let mut handles = Vec::new();
-
-            // Spawn producer threads
-            for thread_id in 0..4 {
-                let buffer = Arc::clone(&buffer);
-                let handle = thread::spawn(move || {
+        // Count alone misses a duplicate paired with a loss. Check every ID.
+        let queue = LockFreeRingBuffer::new(32);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        thread::scope(|scope| {
+            for producer in 0..4 {
+                let queue = &queue;
+                scope.spawn(move || {
                     for i in 0..1000 {
-                        let value = thread_id * 1000 + i;
-                        while buffer.push(value).is_err() {
+                        while queue.push(producer * 1000 + i).is_err() {
+                            assert!(Instant::now() < deadline, "producer stalled");
                             thread::yield_now();
                         }
                     }
                 });
-                handles.push(handle);
             }
-
-            // Spawn consumer thread
-            let buffer_clone = Arc::clone(&buffer);
-            let consumer_handle = thread::spawn(move || {
-                let mut count = 0;
-                while count < 4000 {
-                    if buffer_clone.pop().is_some() {
-                        count += 1;
-                    } else {
-                        thread::yield_now();
-                    }
-                }
-                count
-            });
-
-            for handle in handles {
-                handle.join().unwrap();
-            }
-
-            let consumed = consumer_handle.join().unwrap();
-            let _ = done_tx.send(consumed);
+            let consumers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut ids = Vec::new();
+                        while ids.len() < 2000 {
+                            if let Some(id) = queue.pop() {
+                                ids.push(id);
+                            } else {
+                                assert!(Instant::now() < deadline, "consumer stalled");
+                                thread::yield_now();
+                            }
+                        }
+                        ids
+                    })
+                })
+                .collect();
+            let mut ids: Vec<_> = consumers
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect();
+            ids.sort_unstable();
+            assert!(ids.into_iter().eq(0..4000));
         });
-
-        let consumed = done_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("concurrent ring buffer hung (likely lost items under MPMC race)");
-        assert_eq!(consumed, 4000);
+        assert!(queue.is_empty());
     }
 
     #[test]

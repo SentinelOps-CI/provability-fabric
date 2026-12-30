@@ -88,7 +88,49 @@ struct KmsSignResponse {
     key_id: String,
 }
 
+// Keep consumed grants until their signed expiry. Never evict a valid entry
+// to accept another request. The scope of this ledger is one proxy process.
+#[derive(Default)]
+struct Consumed {
+    tokens: std::collections::BTreeSet<(OffsetDateTime, [u8; 32])>,
+    last_time: Option<OffsetDateTime>,
+}
+
+impl Consumed {
+    fn reserve(
+        &mut self,
+        now: OffsetDateTime,
+        grant: &AttestationToken,
+        capacity: usize,
+    ) -> StatusCode {
+        if self.last_time.is_some_and(|last| now < last) {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        self.last_time = Some(now);
+        while self
+            .tokens
+            .first()
+            .is_some_and(|(issued, _)| now - *issued >= time::Duration::minutes(1))
+        {
+            self.tokens.pop_first();
+        }
+        let entry = (
+            grant.timestamp,
+            Sha256::digest(grant.token.as_bytes()).into(),
+        );
+        if self.tokens.contains(&entry) {
+            return StatusCode::CONFLICT;
+        }
+        if self.tokens.len() >= capacity {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        self.tokens.insert(entry);
+        StatusCode::OK
+    }
+}
+
 struct KmsProxy {
+    consumed: std::sync::Mutex<Consumed>,
     issuer: VerifyingKey,
     policy_hash: String,
     pod_identity: String,
@@ -143,6 +185,7 @@ impl KmsProxy {
             required("VAULT_TOKEN")?
         };
         Ok(Self {
+            consumed: Default::default(),
             issuer,
             policy_hash: required("KMS_POLICY_HASH")?,
             pod_identity: required("KMS_POD_IDENTITY")?,
@@ -277,15 +320,31 @@ async fn handle_request(
     let Some(data) = request.data.filter(|d| !d.is_empty()) else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
+    let Some(token) = request.attestation_token else {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    };
     if request.operation != "sign"
         || request.key_id != proxy.kms_key_id
-        || !request.attestation_token.is_some_and(|token| {
-            proxy
-                .authorize(&token, &data, OffsetDateTime::now_utc())
-                .is_ok()
-        })
+        || proxy
+            .authorize(&token, &data, OffsetDateTime::now_utc())
+            .is_err()
     {
         return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    // Reserve before provider I/O, including ambiguous timeouts. Never hold
+    // the lock across an await and sample the clock inside the lock.
+    let status = {
+        let Ok(mut ledger) = proxy.consumed.lock() else {
+            return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        };
+        let now = OffsetDateTime::now_utc();
+        if now < token.timestamp || now - token.timestamp >= time::Duration::minutes(1) {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        }
+        ledger.reserve(now, &token, 65_536)
+    };
+    if status != StatusCode::OK {
+        return Ok(status.into_response());
     }
     let Ok(signature) = proxy.sign_with_kms(&data).await else {
         return Ok(StatusCode::BAD_GATEWAY.into_response());
@@ -322,6 +381,7 @@ mod tests {
     fn fixture(now: OffsetDateTime) -> (KmsProxy, AttestationToken) {
         let issuer = SigningKey::from_bytes(&[7; 32]);
         let proxy = KmsProxy {
+            consumed: Default::default(),
             issuer: issuer.verifying_key(),
             pod_identity: "test-pod".into(),
             policy_hash: "test-policy".into(),
@@ -401,6 +461,55 @@ mod tests {
         let bytes = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
         let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["result"], "gateway-fixture");
+    }
+
+    #[test]
+    fn ledger_preserves_active_entries_and_rejects_clock_rollback() {
+        let mut ledger = Consumed::default();
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let (_, first) = fixture(now);
+        let (_, second) = fixture(now + time::Duration::seconds(1));
+        assert_eq!(ledger.reserve(now, &first, 1), StatusCode::OK);
+        assert_eq!(
+            ledger.reserve(now + time::Duration::seconds(1), &second, 1),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            ledger.reserve(now + time::Duration::seconds(1), &first, 1),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            ledger.reserve(now + time::Duration::seconds(60), &second, 1),
+            StatusCode::OK
+        );
+        assert_eq!(
+            ledger.reserve(now, &first, 1),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicates_allow_only_one_provider_attempt() {
+        let (proxy, envelope) = fixture(OffsetDateTime::now_utc());
+        let proxy = Arc::new(proxy);
+        let body = serde_json::json!({
+            "operation":"sign", "key_id":"test-key", "data":"example",
+            "attestation_token":envelope
+        })
+        .to_string();
+        let send = || {
+            handle_request(
+                Request::post("/kms/sign")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+                proxy.clone(),
+            )
+        };
+        let (a, b) = tokio::join!(send(), send());
+        let mut statuses = [a.unwrap().status(), b.unwrap().status()];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::CONFLICT, StatusCode::BAD_GATEWAY]);
+        assert_eq!(send().await.unwrap().status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
