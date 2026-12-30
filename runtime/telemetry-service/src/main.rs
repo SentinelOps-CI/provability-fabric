@@ -2,10 +2,8 @@
 // Copyright 2025 Provability-Fabric Contributors
 
 use anyhow::Result;
-use hyper::{
-    service::{make_service_fn, service_fn},
-    Body, Request, Response, Server,
-};
+use axum::{body::Body, http::{Request, Response}, Router};
+use axum::{body::Bytes, extract::{FromRequest, rejection::BytesRejection}};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -300,13 +298,13 @@ impl Clone for TelemetryService {
 async fn handle_request(
     req: Request<Body>,
     service: Arc<TelemetryService>,
-) -> Result<Response<Body>, hyper::Error> {
+) -> Result<Response<Body>, BytesRejection> {
     let path = req.uri().path();
     let method = req.method();
 
     match (method.as_str(), path) {
         ("POST", "/telemetry/collect") => {
-            let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+            let body_bytes = Bytes::from_request(req, &()).await?;
             let telemetry_data: TelemetryData = serde_json::from_slice(&body_bytes)
                 .unwrap_or_else(|_| TelemetryData {
                     time_to_first_cert_samples: Vec::new(),
@@ -390,23 +388,9 @@ async fn main() -> Result<()> {
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], 8084));
 
-    let make_svc = make_service_fn(move |_conn| {
-        let service = service.clone();
-        async move {
-            Ok::<_, hyper::Error>(service_fn(move |req| {
-                let service = service.clone();
-                handle_request(req, service)
-            }))
-        }
-    });
-
-    let server = Server::bind(&addr).serve(make_svc);
-
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let app = Router::new().fallback(move |req| handle_request(req, service.clone()));
     info!("Telemetry Service listening on {}", addr);
-
-    if let Err(e) = server.await {
-        error!("Server error: {}", e);
-    }
-
+    axum::serve(listener, app).await?;
     Ok(())
 }

@@ -2,7 +2,9 @@
 
 use tonic::transport::{Channel, Endpoint};
 use tonic::metadata::MetadataValue;
-use tonic::service::Interceptor;
+use tonic::service::{interceptor::InterceptedService, Interceptor};
+
+pub type ClientTransport = InterceptedService<Channel, AuthInterceptor>;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -10,25 +12,32 @@ use crate::generated::{
     policy_kernel_service_client::PolicyKernelServiceClient,
     access_receipt_service_client::AccessReceiptServiceClient,
     egress_firewall_service_client::EgressFirewallServiceClient,
-    safety_case_service_client::SafetyCaseClient,
+    safety_case_service_client::SafetyCaseServiceClient,
 };
 
 /// Authentication interceptor for adding auth headers
 #[derive(Clone)]
 pub struct AuthInterceptor {
-    auth_token: MetadataValue<tonic::metadata::Ascii>,
+    auth_token: Option<MetadataValue<tonic::metadata::Ascii>>,
 }
 
 impl AuthInterceptor {
     pub fn new(token: String) -> Result<Self> {
-        let auth_token = MetadataValue::try_from(format!("Bearer {}", token))?;
-        Ok(Self { auth_token })
+        if token.trim().is_empty() {
+            return Err(Error::invalid_argument("Empty bearer token"));
+        }
+        let mut value = MetadataValue::try_from(format!("Bearer {}", token))
+            .map_err(|_| Error::invalid_argument("Invalid bearer token"))?;
+        value.set_sensitive(true);
+        Ok(Self { auth_token: Some(value) })
     }
 }
 
 impl Interceptor for AuthInterceptor {
-    fn call(&mut self, mut request: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
-        request.metadata_mut().insert("authorization", self.auth_token.clone());
+    fn call(&mut self, mut request: tonic::Request<()>) -> std::result::Result<tonic::Request<()>, tonic::Status> {
+        if let Some(token) = &self.auth_token {
+            request.metadata_mut().insert("authorization", token.clone());
+        }
         Ok(request)
     }
 }
@@ -36,7 +45,7 @@ impl Interceptor for AuthInterceptor {
 /// Policy Kernel client for plan validation and enforcement
 #[derive(Clone)]
 pub struct PolicyKernelClient {
-    client: PolicyKernelServiceClient<Channel>,
+    client: PolicyKernelServiceClient<ClientTransport>,
 }
 
 impl PolicyKernelClient {
@@ -48,7 +57,7 @@ impl PolicyKernelClient {
             .connect()
             .await?;
 
-        let client = PolicyKernelServiceClient::new(channel);
+        let client = PolicyKernelServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None });
         Ok(Self { client })
     }
 
@@ -57,21 +66,20 @@ impl PolicyKernelClient {
         let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
-            .intercept_with(AuthInterceptor::new(auth_token)?)
             .connect()
             .await?;
 
-        let client = PolicyKernelServiceClient::new(channel);
+        let client = PolicyKernelServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
         Ok(Self { client })
     }
 
     /// Get the underlying gRPC client
-    pub fn client(&self) -> &PolicyKernelServiceClient<Channel> {
+    pub fn client(&self) -> &PolicyKernelServiceClient<ClientTransport> {
         &self.client
     }
 
     /// Get a mutable reference to the underlying gRPC client
-    pub fn client_mut(&mut self) -> &mut PolicyKernelServiceClient<Channel> {
+    pub fn client_mut(&mut self) -> &mut PolicyKernelServiceClient<ClientTransport> {
         &mut self.client
     }
 }
@@ -79,7 +87,7 @@ impl PolicyKernelClient {
 /// Access Receipt client for data access verification
 #[derive(Clone)]
 pub struct AccessReceiptClient {
-    client: AccessReceiptServiceClient<Channel>,
+    client: AccessReceiptServiceClient<ClientTransport>,
 }
 
 impl AccessReceiptClient {
@@ -91,7 +99,7 @@ impl AccessReceiptClient {
             .connect()
             .await?;
 
-        let client = AccessReceiptServiceClient::new(channel);
+        let client = AccessReceiptServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None });
         Ok(Self { client })
     }
 
@@ -100,21 +108,20 @@ impl AccessReceiptClient {
         let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
-            .intercept_with(AuthInterceptor::new(auth_token)?)
             .connect()
             .await?;
 
-        let client = AccessReceiptServiceClient::new(channel);
+        let client = AccessReceiptServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
         Ok(Self { client })
     }
 
     /// Get the underlying gRPC client
-    pub fn client(&self) -> &AccessReceiptServiceClient<Channel> {
+    pub fn client(&self) -> &AccessReceiptServiceClient<ClientTransport> {
         &self.client
     }
 
     /// Get a mutable reference to the underlying gRPC client
-    pub fn client_mut(&mut self) -> &mut AccessReceiptServiceClient<Channel> {
+    pub fn client_mut(&mut self) -> &mut AccessReceiptServiceClient<ClientTransport> {
         &mut self.client
     }
 }
@@ -122,7 +129,7 @@ impl AccessReceiptClient {
 /// Egress Firewall client for content scanning
 #[derive(Clone)]
 pub struct EgressFirewallClient {
-    client: EgressFirewallServiceClient<Channel>,
+    client: EgressFirewallServiceClient<ClientTransport>,
 }
 
 impl EgressFirewallClient {
@@ -134,7 +141,7 @@ impl EgressFirewallClient {
             .connect()
             .await?;
 
-        let client = EgressFirewallServiceClient::new(channel);
+        let client = EgressFirewallServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None });
         Ok(Self { client })
     }
 
@@ -143,21 +150,20 @@ impl EgressFirewallClient {
         let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
-            .intercept_with(AuthInterceptor::new(auth_token)?)
             .connect()
             .await?;
 
-        let client = EgressFirewallServiceClient::new(channel);
+        let client = EgressFirewallServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
         Ok(Self { client })
     }
 
     /// Get the underlying gRPC client
-    pub fn client(&self) -> &EgressFirewallServiceClient<Channel> {
+    pub fn client(&self) -> &EgressFirewallServiceClient<ClientTransport> {
         &self.client
     }
 
     /// Get a mutable reference to the underlying gRPC client
-    pub fn client_mut(&mut self) -> &mut EgressFirewallServiceClient<Channel> {
+    pub fn client_mut(&mut self) -> &mut EgressFirewallServiceClient<ClientTransport> {
         &mut self.client
     }
 }
@@ -165,7 +171,7 @@ impl EgressFirewallClient {
 /// Safety Case client for AI system validation
 #[derive(Clone)]
 pub struct SafetyCaseClient {
-    client: SafetyCaseClient<Channel>,
+    client: SafetyCaseServiceClient<ClientTransport>,
 }
 
 impl SafetyCaseClient {
@@ -177,7 +183,7 @@ impl SafetyCaseClient {
             .connect()
             .await?;
 
-        let client = SafetyCaseClient::new(channel);
+        let client = SafetyCaseServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None });
         Ok(Self { client })
     }
 
@@ -186,21 +192,20 @@ impl SafetyCaseClient {
         let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
-            .intercept_with(AuthInterceptor::new(auth_token)?)
             .connect()
             .await?;
 
-        let client = SafetyCaseClient::new(channel);
+        let client = SafetyCaseServiceClient::with_interceptor(channel, AuthInterceptor::new(auth_token)?);
         Ok(Self { client })
     }
 
     /// Get the underlying gRPC client
-    pub fn client(&self) -> &SafetyCaseClient<Channel> {
+    pub fn client(&self) -> &SafetyCaseServiceClient<ClientTransport> {
         &self.client
     }
 
     /// Get a mutable reference to the underlying gRPC client
-    pub fn client_mut(&mut self) -> &mut SafetyCaseClient<Channel> {
+    pub fn client_mut(&mut self) -> &mut SafetyCaseServiceClient<ClientTransport> {
         &mut self.client
     }
 }
@@ -301,69 +306,65 @@ impl ClientBuilder {
 
     /// Build a Policy Kernel client
     pub async fn build_policy_kernel_client(self, addr: &str) -> Result<PolicyKernelClient> {
-        let mut endpoint = Endpoint::from_shared(addr.to_string())?
+        let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(self.config.request_timeout)
             .connect_timeout(self.config.connect_timeout)
-            .max_message_size(self.config.max_message_size);
-
+            .connect().await?;
+        let mut client = PolicyKernelServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None })
+            .max_decoding_message_size(self.config.max_message_size)
+            .max_encoding_message_size(self.config.max_message_size);
         if self.config.enable_compression {
-            endpoint = endpoint.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            client = client.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                 .send_compressed(tonic::codec::CompressionEncoding::Gzip);
         }
-
-        let channel = endpoint.connect().await?;
-        let client = PolicyKernelServiceClient::new(channel);
         Ok(PolicyKernelClient { client })
     }
 
     /// Build an Access Receipt client
     pub async fn build_access_receipt_client(self, addr: &str) -> Result<AccessReceiptClient> {
-        let mut endpoint = Endpoint::from_shared(addr.to_string())?
+        let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(self.config.request_timeout)
             .connect_timeout(self.config.connect_timeout)
-            .max_message_size(self.config.max_message_size);
-
+            .connect().await?;
+        let mut client = AccessReceiptServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None })
+            .max_decoding_message_size(self.config.max_message_size)
+            .max_encoding_message_size(self.config.max_message_size);
         if self.config.enable_compression {
-            endpoint = endpoint.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            client = client.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                 .send_compressed(tonic::codec::CompressionEncoding::Gzip);
         }
-
-        let channel = endpoint.connect().await?;
-        let client = AccessReceiptServiceClient::new(channel);
         Ok(AccessReceiptClient { client })
     }
 
     /// Build an Egress Firewall client
     pub async fn build_egress_firewall_client(self, addr: &str) -> Result<EgressFirewallClient> {
-        let mut endpoint = Endpoint::from_shared(addr.to_string())?
+        let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(self.config.request_timeout)
             .connect_timeout(self.config.connect_timeout)
-            .max_message_size(self.config.max_message_size);
-
+            .connect().await?;
+        let mut client = EgressFirewallServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None })
+            .max_decoding_message_size(self.config.max_message_size)
+            .max_encoding_message_size(self.config.max_message_size);
         if self.config.enable_compression {
-            endpoint = endpoint.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            client = client.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                 .send_compressed(tonic::codec::CompressionEncoding::Gzip);
         }
-
-        let channel = endpoint.connect().await?;
-        let client = EgressFirewallServiceClient::new(channel);
         Ok(EgressFirewallClient { client })
     }
 
     /// Build a Safety Case client
     pub async fn build_safety_case_client(self, addr: &str) -> Result<SafetyCaseClient> {
-        let mut endpoint = Endpoint::from_shared(addr.to_string())?
+        let channel = Endpoint::from_shared(addr.to_string())?
             .timeout(self.config.request_timeout)
             .connect_timeout(self.config.connect_timeout)
-            .max_message_size(self.config.max_message_size);
-
+            .connect().await?;
+        let mut client = SafetyCaseServiceClient::with_interceptor(channel, AuthInterceptor { auth_token: None })
+            .max_decoding_message_size(self.config.max_message_size)
+            .max_encoding_message_size(self.config.max_message_size);
         if self.config.enable_compression {
-            endpoint = endpoint.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+            client = client.accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                 .send_compressed(tonic::codec::CompressionEncoding::Gzip);
         }
-
-        let channel = endpoint.connect().await?;
-        let client = SafetyCaseClient::new(channel);
         Ok(SafetyCaseClient { client })
     }
 }
@@ -377,6 +378,17 @@ impl Default for ClientBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bearer_metadata_is_sensitive_and_validated() {
+        assert!(AuthInterceptor::new(String::new()).is_err());
+        assert!(AuthInterceptor::new("bad\nvalue".into()).is_err());
+        let mut auth = AuthInterceptor::new("example".into()).unwrap();
+        let request = auth.call(tonic::Request::new(())).unwrap();
+        let header = request.metadata().get("authorization").unwrap();
+        assert_eq!(header, "Bearer example");
+        assert!(header.is_sensitive());
+    }
 
     #[tokio::test]
     async fn test_client_builder() {

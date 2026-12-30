@@ -63,7 +63,8 @@ pub struct SignatureMetadata {
     /// Participating parties
     pub parties: Vec<u32>,
     /// Signature timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: time::OffsetDateTime,
     /// Signature round number
     pub round: u32,
     /// Performance metrics
@@ -259,7 +260,7 @@ impl ThresholdSigner {
             metadata: SignatureMetadata {
                 algorithm: SignatureAlgorithm::EcdsaSecp256k1,
                 parties: signature_result.participating_parties,
-                timestamp: chrono::Utc::now(),
+                timestamp: time::OffsetDateTime::now_utc(),
                 round: 1,
                 performance: performance_metrics,
             },
@@ -441,7 +442,7 @@ impl ThresholdSigner {
             to_account: transaction.to_account.clone(),
             amount: transaction.amount,
             currency: transaction.currency.clone(),
-            timestamp: transaction.timestamp.timestamp(),
+            timestamp: transaction.timestamp.unix_timestamp(),
         };
         
         Ok(serde_json::to_vec(&signing_data)?)
@@ -607,7 +608,7 @@ mod tests {
             to_account: "account-002".to_string(),
             amount: 1000000,
             currency: "USD".to_string(),
-            timestamp: chrono::Utc::now(),
+            timestamp: time::OffsetDateTime::now_utc(),
             metadata: std::collections::HashMap::new(),
             compliance_flags: ComplianceFlags {
                 requires_kyc: true,
@@ -637,7 +638,7 @@ mod tests {
             to_account: "account-004".to_string(),
             amount: 5000000,
             currency: "USD".to_string(),
-            timestamp: chrono::Utc::now(),
+            timestamp: time::OffsetDateTime::now_utc(),
             metadata: std::collections::HashMap::new(),
             compliance_flags: ComplianceFlags {
                 requires_kyc: true,
@@ -664,7 +665,7 @@ mod tests {
             to_account: "account-cache-2".to_string(),
             amount: 100000,
             currency: "USD".to_string(),
-            timestamp: chrono::Utc::now(),
+            timestamp: time::OffsetDateTime::now_utc(),
             metadata: std::collections::HashMap::new(),
             compliance_flags: ComplianceFlags {
                 requires_kyc: false,

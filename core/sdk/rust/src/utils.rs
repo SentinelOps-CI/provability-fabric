@@ -62,7 +62,7 @@ pub fn validate_uuid(uuid: &str) -> bool {
             r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         ).unwrap();
     }
-    UUID_REGEX.is_match(uuid.to_lowercase())
+    UUID_REGEX.is_match(&uuid.to_lowercase())
 }
 
 /// Validate hash format
@@ -73,15 +73,15 @@ pub fn validate_hash(hash: &str) -> bool {
             r"^(sha256|sha512|blake3):[a-f0-9]{64,128}$"
         ).unwrap();
     }
-    HASH_REGEX.is_match(hash.to_lowercase())
+    HASH_REGEX.is_match(&hash.to_lowercase())
 }
 
 /// Validate timestamp format
 pub fn validate_timestamp(timestamp: &str) -> bool {
-    use chrono::{DateTime, Utc};
-    DateTime::parse_from_rfc3339(timestamp).is_ok() || 
-    DateTime::parse_from_rfc2822(timestamp).is_ok() ||
-    timestamp.parse::<i64>().is_ok()
+    use time::{format_description::well_known::{Rfc2822, Rfc3339}, OffsetDateTime};
+    OffsetDateTime::parse(timestamp, &Rfc3339).is_ok()
+        || OffsetDateTime::parse(timestamp, &Rfc2822).is_ok()
+        || timestamp.parse::<i64>().is_ok()
 }
 
 /// Parse duration string (e.g., "1h", "30m", "45s")
@@ -254,15 +254,10 @@ pub fn generate_random_string(length: usize) -> String {
 
 /// Generate a secure random string
 pub fn generate_secure_random_string(length: usize) -> Result<String> {
-    use rand::{distributions::Alphanumeric, Rng};
-    let mut rng = rand::rngs::OsRng::new()
+    use rand::{distributions::Alphanumeric, Rng, SeedableRng};
+    let rng = rand::rngs::StdRng::from_rng(rand::rngs::OsRng)
         .map_err(|_| Error::internal("Failed to initialize secure RNG"))?;
-    
-    Ok(rng
-        .sample_iter(&Alphanumeric)
-        .take(length)
-        .map(char::from)
-        .collect())
+    Ok(rng.sample_iter(Alphanumeric).take(length).map(char::from).collect())
 }
 
 /// Truncate string to specified length

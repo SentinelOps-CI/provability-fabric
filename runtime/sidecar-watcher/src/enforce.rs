@@ -95,6 +95,11 @@ pub struct EnforcementConfig {
     pub broker_endpoint: String,
 }
 
+fn approval_expired(value: &str, now: time::OffsetDateTime) -> bool {
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+        .map_or(true, |expiry| expiry <= now)
+}
+
 impl Default for EnforcementConfig {
     fn default() -> Self {
         Self {
@@ -144,7 +149,7 @@ impl EnforcementEngine {
                         session_id: tool_call.session_id.clone(),
                         violation_type: ViolationType::NoDecision,
                         reason: "No kernel decision provided".to_string(),
-                        timestamp: chrono::Utc::now().to_rfc3339(),
+                        timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
                         tool_call: Some(tool_call.clone()),
                     };
                     self.record_violation(violation).await;
@@ -157,7 +162,7 @@ impl EnforcementEngine {
                             session_id: tool_call.session_id.clone(),
                             violation_type: ViolationType::InvalidDecision,
                             reason: "Invalid kernel decision".to_string(),
-                            timestamp: chrono::Utc::now().to_rfc3339(),
+                            timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
                             tool_call: Some(tool_call.clone()),
                         };
                         self.record_violation(violation).await;
@@ -178,7 +183,7 @@ impl EnforcementEngine {
                     violation_type: ViolationType::RiskThresholdExceeded,
                     reason: format!("Risk score {} exceeds threshold {}", 
                                   tool_call.risk_score, self.config.risk_threshold),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
                     tool_call: Some(tool_call.clone()),
                 };
                 self.record_violation(violation).await;
@@ -193,7 +198,7 @@ impl EnforcementEngine {
                 session_id: tool_call.session_id.clone(),
                 violation_type: ViolationType::UnauthorizedTool,
                 reason: format!("Tool {} not authorized", tool_call.tool_name),
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
                 tool_call: Some(tool_call.clone()),
             };
             self.record_violation(violation).await;
@@ -207,7 +212,7 @@ impl EnforcementEngine {
                 session_id: tool_call.session_id.clone(),
                 violation_type: ViolationType::CrossTenantAccess,
                 reason: "Cross-tenant access detected".to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
                 tool_call: Some(tool_call.clone()),
             };
             self.record_violation(violation).await;
@@ -221,7 +226,7 @@ impl EnforcementEngine {
                 session_id: tool_call.session_id.clone(),
                 violation_type: ViolationType::PrivacyViolation,
                 reason: "Privacy violation detected".to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
                 tool_call: Some(tool_call.clone()),
             };
             self.record_violation(violation).await;
@@ -239,13 +244,13 @@ impl EnforcementEngine {
     /// Validate a kernel decision
     async fn validate_kernel_decision(&self, decision: &KernelDecision) -> Result<bool> {
         // Check if decision is recent (within last 5 minutes)
-        let decision_time = chrono::DateTime::parse_from_rfc3339(&decision.timestamp)
+        let decision_time = time::OffsetDateTime::parse(&decision.timestamp, &time::format_description::well_known::Rfc3339)
             .context("Invalid decision timestamp")?;
-        let now = chrono::Utc::now();
-        let age = now.signed_duration_since(decision_time);
+        let now = time::OffsetDateTime::now_utc();
+        let age = now - decision_time;
         
-        if age.num_minutes() > 5 {
-            warn!("Kernel decision too old: {} minutes", age.num_minutes());
+        if age.is_negative() || age > time::Duration::minutes(5) {
+            warn!("Kernel decision outside allowed window: {} seconds", age.whole_seconds());
             return Ok(false);
         }
 
@@ -352,7 +357,7 @@ impl EnforcementEngine {
     /// Create an approval request for high-risk operations
     async fn create_approval_request(&self, tool_call: ToolCall) -> Result<ValidationResult> {
         let request_id = Uuid::new_v4().to_string();
-        let expires_at = chrono::Utc::now() + chrono::Duration::minutes(self.config.approval_timeout_minutes as i64);
+        let expires_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(self.config.approval_timeout_minutes as i64);
 
         let approval_request = ApprovalRequest {
             request_id: request_id.clone(),
@@ -361,8 +366,8 @@ impl EnforcementEngine {
             risk_score: tool_call.risk_score,
             reason: format!("Risk score {} exceeds threshold {}", 
                           tool_call.risk_score, self.config.risk_threshold),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            expires_at: expires_at.to_rfc3339(),
+            created_at: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
+            expires_at: expires_at.format(&time::format_description::well_known::Rfc3339)?,
             status: ApprovalStatus::Pending,
         };
 
@@ -411,10 +416,8 @@ impl EnforcementEngine {
         let approvals = self.pending_approvals.read().await;
         if let Some(request) = approvals.get(request_id) {
             // Check if expired
-            if let Ok(expires_at) = chrono::DateTime::parse_from_rfc3339(&request.expires_at) {
-                if chrono::Utc::now() > expires_at {
-                    return Ok(Some(ApprovalStatus::Expired));
-                }
+            if approval_expired(&request.expires_at, time::OffsetDateTime::now_utc()) {
+                return Ok(Some(ApprovalStatus::Expired));
             }
             Ok(Some(request.status.clone()))
         } else {
@@ -462,7 +465,7 @@ mod tests {
             parameters: HashMap::new(),
             risk_score: 0.1,
             kernel_decision: None,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
         };
 
         let result = engine.validate_tool_call(tool_call).await.unwrap();
@@ -485,7 +488,7 @@ mod tests {
             parameters: HashMap::new(),
             risk_score: 0.8,
             kernel_decision: None,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
         };
 
         let result = engine.validate_tool_call(tool_call).await.unwrap();

@@ -7,10 +7,10 @@ authors = ["Provability Fabric Team"]
 description = "Egress firewall with PII detection using Hyperscan"
 
 [dependencies]
-# Retain the default transport features, selecting Actix's cookie 0.18 API.
+# The plain HttpServer::bind listener uses HTTP/1. Avoid linking legacy h2.
 actix-web = { version = "4.24.2", default-features = false, features = [
     "macros", "compress-brotli", "compress-gzip", "compress-zstd",
-    "cookies-0_18", "http2", "unicode", "compat", "ws",
+    "cookies-0_18", "unicode", "compat", "ws",
 ] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }

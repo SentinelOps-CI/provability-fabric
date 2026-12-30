@@ -23,7 +23,8 @@ pub struct MomentsAccountant {
 pub struct Query {
     pub epsilon: f64,
     pub delta: f64,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub timestamp: time::OffsetDateTime,
 }
 
 impl MomentsAccountant {
@@ -41,7 +42,7 @@ impl MomentsAccountant {
         let query = Query {
             epsilon,
             delta,
-            timestamp: chrono::Utc::now(),
+            timestamp: time::OffsetDateTime::now_utc(),
         };
         self.queries.push(query);
 

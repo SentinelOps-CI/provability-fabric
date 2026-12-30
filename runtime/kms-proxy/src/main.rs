@@ -3,11 +3,9 @@
 
 use anyhow::Result;
 use base64::Engine;
-use chrono::{DateTime, Utc};
-use hyper::{
-    service::{make_service_fn, service_fn},
-    Body, Request, Response, Server,
-};
+use time::OffsetDateTime;
+use axum::{body::Body, http::{Request, Response}, Router};
+use axum::{body::Bytes, extract::{FromRequest, rejection::BytesRejection}};
 use metrics::{counter, histogram};
 use redis::AsyncCommands;
 use reqwest::Client;
@@ -23,7 +21,8 @@ struct AttestationToken {
     token: String,
     pod_identity: String,
     policy_hash: String,
-    timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    timestamp: OffsetDateTime,
     signature: String,
 }
 
@@ -41,7 +40,8 @@ struct KmsResponse {
     result: Option<String>,
     error: Option<String>,
     operation_id: String,
-    timestamp: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    timestamp: OffsetDateTime,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -166,8 +166,8 @@ impl KmsProxy {
 
     async fn validate_attestation(&self, token: &AttestationToken) -> AttestationValidation {
         let start_time = std::time::Instant::now();
-        let now = Utc::now();
-        let token_age = now.signed_duration_since(token.timestamp).num_seconds() as u64;
+        let now = OffsetDateTime::now_utc();
+        let token_age = now - token.timestamp;
 
         // Check Redis cache first
         if let Some(ref redis_client) = self.redis_client {
@@ -193,10 +193,8 @@ impl KmsProxy {
         let cache_key = format!("{}:{}", token.policy_hash, token.pod_identity);
         let attestation_cache = self.attestation_cache.read().await;
         if let Some(cached_token) = attestation_cache.get(&cache_key) {
-            let token_age_cached = now
-                .signed_duration_since(cached_token.timestamp)
-                .num_seconds() as u64;
-            if token_age_cached <= self.cache_ttl_seconds {
+            let token_age_cached = now - cached_token.timestamp;
+            if !token_age_cached.is_negative() && token_age_cached <= std::time::Duration::from_secs(self.cache_ttl_seconds) {
                 counter!("kms_cache_hit", 1);
                 let latency = start_time.elapsed();
                 histogram!(
@@ -215,7 +213,7 @@ impl KmsProxy {
         drop(attestation_cache);
 
         // Perform validation
-        let token_fresh = token_age <= self.cache_ttl_seconds;
+        let token_fresh = !token_age.is_negative() && token_age <= std::time::Duration::from_secs(self.cache_ttl_seconds);
         let policy_hash_match = self.allowed_policy_hashes.contains(&token.policy_hash);
         let pod_identity_valid = self.allowed_pod_identities.contains(&token.pod_identity);
         let signature_valid = self.verify_signature(token);
@@ -282,7 +280,7 @@ impl KmsProxy {
 
     async fn process_kms_request(&self, request: KmsRequest) -> KmsResponse {
         let operation_id = Uuid::new_v4().to_string();
-        let timestamp = Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         // Check if attestation token is required and provided
         if let Some(token) = &request.attestation_token {
@@ -541,7 +539,7 @@ impl KmsProxy {
 async fn handle_request(
     req: Request<Body>,
     proxy: Arc<KmsProxy>,
-) -> Result<Response<Body>, hyper::Error> {
+) -> Result<Response<Body>, BytesRejection> {
     let path = req.uri().path();
     let method = req.method();
 
@@ -550,7 +548,7 @@ async fn handle_request(
         | ("POST", "/kms/decrypt")
         | ("POST", "/kms/sign")
         | ("POST", "/kms/verify") => {
-            let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+            let body_bytes = Bytes::from_request(req, &()).await?;
             let kms_request: KmsRequest =
                 serde_json::from_slice(&body_bytes).unwrap_or_else(|_| KmsRequest {
                     operation: "unknown".to_string(),
@@ -601,23 +599,9 @@ async fn main() -> Result<()> {
     let proxy = Arc::new(KmsProxy::new());
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8082));
 
-    let make_svc = make_service_fn(move |_conn| {
-        let proxy = proxy.clone();
-        async move {
-            Ok::<_, hyper::Error>(service_fn(move |req| {
-                let proxy = proxy.clone();
-                handle_request(req, proxy)
-            }))
-        }
-    });
-
-    let server = Server::bind(&addr).serve(make_svc);
-
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let app = Router::new().fallback(move |req| handle_request(req, proxy.clone()));
     info!("KMS Proxy listening on {}", addr);
-
-    if let Err(e) = server.await {
-        error!("Server error: {}", e);
-    }
-
+    axum::serve(listener, app).await?;
     Ok(())
 }

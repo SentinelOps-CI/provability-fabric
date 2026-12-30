@@ -4,10 +4,7 @@
 #![allow(dead_code)]
 
 use anyhow::Result;
-use hyper::{
-    service::{make_service_fn, service_fn},
-    Body, Request, Response, Server,
-};
+use axum::{body::Body, http::{Request, Response}, Router};
 use prometheus_client::{
     encoding::text::encode,
     metrics::{counter::Counter, gauge::Gauge, histogram::Histogram},
@@ -446,7 +443,7 @@ impl Watcher {
         let trip = GuardTrip {
             event: "guard_trip".to_string(),
             reason: reason.to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: time_util::now_rfc3339(),
         };
 
         warn!("Guard trip: {}", reason);
@@ -478,7 +475,7 @@ impl Watcher {
             "event": "ni_monitor_status",
             "prefix_id": prefix_id,
             "status": status_str,
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": time_util::now_rfc3339(),
             "theorem_reference": "ni-bridge",
             "global_ni_claim": "global_non_interference"
         });
@@ -599,7 +596,7 @@ impl Watcher {
                 "token": std::env::var("ATTESTATION_TOKEN").unwrap_or_else(|_| "test-attestation-token".to_string()),
                 "pod_identity": self.tenant_id,
                 "policy_hash": self.spec_sig,
-                "timestamp": chrono::Utc::now(),
+                "timestamp": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339)?,
                 "signature": std::env::var("ATTESTATION_SIG").unwrap_or_else(|_| "test-attestation-sig".to_string())
             }
         });
@@ -639,7 +636,7 @@ impl Watcher {
             tenant_id: self.tenant_id.clone(),
             cpu_ms: 100,     // Mock CPU usage
             net_bytes: 1024, // Mock network usage
-            ts: chrono::Utc::now().to_rfc3339(),
+            ts: time_util::now_rfc3339(),
         };
 
         let resp = self
@@ -700,7 +697,7 @@ impl Watcher {
 async fn metrics_handler(
     _req: Request<Body>,
     registry: Arc<Registry>,
-) -> Result<Response<Body>, hyper::Error> {
+) -> Result<Response<Body>, std::convert::Infallible> {
     let mut buffer = String::new();
     if encode(&mut buffer, &registry).is_err() {
         return Ok(Response::builder()
@@ -732,15 +729,9 @@ async fn main() -> Result<()> {
     // Start Prometheus /metrics server using the registry from Watcher
     let registry = watcher.registry.clone();
     let metrics_addr = SocketAddr::from(([0, 0, 0, 0], 9090));
-    let make_svc = make_service_fn(move |_conn| {
-        let registry = registry.clone();
-        async move {
-            Ok::<_, hyper::Error>(service_fn(move |req| {
-                metrics_handler(req, registry.clone())
-            }))
-        }
-    });
-    let metrics_server = Server::bind(&metrics_addr).serve(make_svc);
+    let listener = tokio::net::TcpListener::bind(metrics_addr).await?;
+    let app = Router::new().fallback(move |req| metrics_handler(req, registry.clone()));
+    let metrics_server = axum::serve(listener, app);
     info!("Metrics server listening on {}", metrics_addr);
 
     // Start HTTP health server on PORT (default 8006)
@@ -811,7 +802,7 @@ async fn main() -> Result<()> {
             loop {
                 let body = serde_json::json!({
                     "capsule_hash": capsule_hash,
-                    "timestamp": chrono::Utc::now().timestamp(),
+                    "timestamp": time::OffsetDateTime::now_utc().unix_timestamp(),
                     "metrics": {
                         "total_actions": 0u64,
                         "violations": 0u64,
@@ -838,7 +829,7 @@ async fn main() -> Result<()> {
 
     // Wait for server or tasks to complete
     tokio::select! {
-        _ = metrics_server => info!("Metrics server stopped"),
+        result = metrics_server => result?,
         _ = usage_task => info!("Usage task stopped"),
         _ = log_watch_task => info!("Log watch task stopped"),
         _ = async {
