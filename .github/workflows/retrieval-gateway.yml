@@ -28,8 +28,38 @@ on:
       - "docs/security/retrieval-result-commitment-v2.md"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".github/workflows/retrieval-gateway.yml"
 
 jobs:
+  storage-go:
+    name: Verify retrieval storage module
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: runtime/retrieval-gateway
+    env:
+      GOWORK: "off"
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: runtime/retrieval-gateway/go.sum
+      - name: Check module resolution and storage behavior
+        run: |
+          set -euo pipefail
+          go mod tidy -diff
+          go mod verify
+          go vet -mod=readonly ./...
+          go test -mod=readonly -race -count=1 ./...
+          git diff --exit-code -- go.mod go.sum
+
   build-test:
     name: Build and test retrieval-gateway
     runs-on: ubuntu-latest

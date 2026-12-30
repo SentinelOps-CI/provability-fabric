@@ -127,9 +127,6 @@ func (r *Retainer) GetResult(ctx context.Context, resultID string) (string, stri
 
 // CleanupExpired manually cleans up any expired content (safety measure)
 func (r *Retainer) CleanupExpired(ctx context.Context) error {
-	// Find all raw keys that should have expired
-	now := time.Now()
-
 	// Scan for raw query keys
 	queryKeys, err := r.redis.Keys(ctx, "query:raw:*").Result()
 	if err != nil {
