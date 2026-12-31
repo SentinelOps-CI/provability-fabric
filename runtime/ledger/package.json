@@ -19,7 +19,7 @@
     "prisma:studio": "prisma studio"
   },
   "dependencies": {
-    "@apollo/server": "^4.9.0",
+    "@apollo/server": "^6.0.1",
     "@modelcontextprotocol/sdk": "1.32.3",
     "@prisma/client": "^5.0.0",
     "axios": "^1.23.0",
