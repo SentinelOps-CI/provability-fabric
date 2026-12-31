@@ -47,6 +47,7 @@ jobs:
               - 'adapters/**'
               - 'bench/**'
               - 'scripts/count_sidecar_unwraps.py'
+              - 'scripts/check-sidecar-contracts.sh'
               - 'scripts/count_ledger_any.py'
               - '.github/workflows/reusable-ci-rust.yml'
               - '.github/workflows/ci.yml'

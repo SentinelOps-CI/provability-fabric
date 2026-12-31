@@ -150,15 +150,7 @@ jobs:
           toolchain: stable
 
       - name: Run Events & Plan-DSL Tests
-        run: |
-          cd runtime/sidecar-watcher
-          cargo test test_event_mediation_success -- --nocapture
-          cargo test test_event_mediation_missing_field_commitments -- --nocapture
-          cargo test test_event_mediation_hash_mismatches -- --nocapture
-          cargo test test_event_mediation_no_matching_plan_node -- --nocapture
-          cargo test test_event_mediation_security_label_escalation -- --nocapture
-          cargo test test_event_mediation_field_commitment_validation -- --nocapture
-          cargo test test_event_mediation_args_hash_validation -- --nocapture
+        run: bash scripts/check-sidecar-contracts.sh events
 
   # Prompt 76: Declassification Engine
   declassify-engine:
@@ -175,16 +167,7 @@ jobs:
           toolchain: stable
 
       - name: Run Declassification Engine Tests
-        run: |
-          cd runtime/sidecar-watcher
-          cargo test test_declassify_engine_basic_operations -- --nocapture
-          cargo test test_declassify_engine_cycle_detection -- --nocapture
-          cargo test test_declassify_engine_silent_label_widening -- --nocapture
-          cargo test test_declassify_engine_well_formed_delta_structures -- --nocapture
-          cargo test test_declassify_engine_denial_without_matching_rules -- --nocapture
-          cargo test test_declassify_engine_expiry_handling -- --nocapture
-          cargo test test_declassify_engine_approval_workflow -- --nocapture
-          cargo test test_declassify_engine_justification_validation -- --nocapture
+        run: bash scripts/check-sidecar-contracts.sh declassification
 
   # Prompt 77: Rate Limits (full suite only — includes p99 perf gate)
   rate-limits:
@@ -258,20 +241,8 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Run NI Monitor & Egress Certificate Tests
-        run: |
-          cd runtime/sidecar-watcher
-          cargo test test_ni_monitor_verdict_consistency -- --nocapture
-          cargo test test_egress_certificate_validation -- --nocapture
-          cargo test test_egress_certificate_schema_validation -- --nocapture
-          cargo test test_egress_certificate_dsse_signature -- --nocapture
-          cargo test test_egress_certificate_export_import -- --nocapture
-          cargo test test_egress_certificate_expiry_handling -- --nocapture
-
-      - name: Verify 10k Prefixes Processed
-        run: |
-          cd runtime/sidecar-watcher
-          cargo test --lib test_ni_monitor_verdict_consistency -- --nocapture 2>&1 | grep -q "Processed 10000 prefixes" || exit 1
+      - name: Require 10,000 distinct prefixes and egress v2 verification
+        run: bash scripts/check-sidecar-contracts.sh monitor
 
   # Prompt 80: Cryptographic Envelope + Rekor/TUF + M-of-N Break-Glass
   crypto-envelope-break-glass:

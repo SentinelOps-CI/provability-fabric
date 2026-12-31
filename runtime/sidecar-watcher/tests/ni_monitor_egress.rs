@@ -5,7 +5,7 @@
 
 use sidecar_watcher::egress_cert::{EgressCertificate, WitnessVerification};
 use sidecar_watcher::ni_monitor::{
-    NIEvent, NIMonitor, NIMonitorConfig, SecurityLabel,
+    NIEvent, NIMonitor, NIMonitorConfig, NIMonitorStatus, SecurityLabel,
 };
 use std::collections::HashMap;
 
@@ -60,4 +60,42 @@ fn test_egress_certificate_schema_fields() {
     );
     assert_eq!(cert.content.metadata.version, "v2.0");
     assert!(!cert.content.metadata.session_id.is_empty());
+}
+
+#[test]
+fn ten_thousand_distinct_prefixes_at_capacity() {
+    const COUNT: usize = 10_000;
+    let config = NIMonitorConfig::default();
+    assert_eq!(config.max_prefixes, COUNT);
+    let mut monitor = NIMonitor::new(config);
+
+    // Event IDs alone do not distinguish prefixes. Give each event its own
+    // session and use an ordered label pair for the positive case.
+    for i in 0..COUNT {
+        let mut event = sample_ni_event();
+        event.session_id = format!("capacity-{i}");
+        event.event_id = format!("event-{i}");
+        event.output_labels = vec![SecurityLabel::Internal];
+        assert_eq!(monitor.monitor_event(event), Ok(true));
+    }
+
+    let stats = monitor.get_stats();
+    assert_eq!(stats.total_prefixes, COUNT);
+    assert_eq!(stats.active_sessions, COUNT);
+    assert_eq!(stats.violation_count, 0);
+    let verdicts = monitor.get_monni_status();
+    assert_eq!(verdicts.len(), COUNT);
+    assert!(verdicts.values().all(|v| *v == NIMonitorStatus::Accept));
+    for (id, prefix) in monitor.get_prefixes() {
+        assert_eq!(prefix.events.len(), 1);
+        assert!(verdicts.contains_key(id));
+    }
+
+    // One more distinct session must fail without evicting accepted prefixes.
+    let mut extra = sample_ni_event();
+    extra.session_id = "overflow".into();
+    extra.output_labels = vec![SecurityLabel::Internal];
+    assert!(monitor.monitor_event(extra).is_err());
+    assert_eq!(monitor.get_stats().active_sessions, COUNT);
+    assert_eq!(monitor.get_monni_status(), verdicts);
 }
