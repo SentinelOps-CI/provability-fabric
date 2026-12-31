@@ -39,7 +39,7 @@ func (ps *PartitionedStorage) CreatePartition(tenantID string, labels []string) 
 	shardID := ps.generateShardID(tenantID, labels)
 
 	// Generate signing key for this partition
-	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	_, privKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate signing key: %w", err)
 	}
