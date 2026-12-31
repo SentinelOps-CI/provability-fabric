@@ -439,13 +439,17 @@ jobs:
           toolchain: stable
 
       - name: Run Performance Benchmarks
-        run: cargo bench -p provability-fabric-bench -- --quick --output-format=json | tee performance_report.json
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p test_paper_benchmarks.py -v
+          python3 scripts/paper_benchmarks.py
 
       - name: Upload Performance Report
         uses: actions/upload-artifact@v4
         with:
           name: performance-report
           path: performance_report.json
+          if-no-files-found: error
 
   # Security Audit (full suite only)
   security-audit:
