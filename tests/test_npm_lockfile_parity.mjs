@@ -103,3 +103,39 @@ test("nested precedence", () => {
   const errors = checkWorkspace(f.ws, f.m, f.root, f.local);
   assert.equal(errors.length, 0, errors.join("\n"));
 });
+
+function parserFixture() {
+  const f = fixture();
+  for (const [packages, prefix] of [[f.root.packages, f.ws + "/"], [f.local.packages, ""]]) {
+    const lib = packages[prefix + "node_modules/@scope/lib"];
+    lib.dependencies = { parser: "^1" };
+    packages[prefix + "node_modules/parser"] = {
+      version: "1.0.0", dependencies: { "js-yaml": "^4", "@scope/lib": "^1" },
+    };
+    packages[prefix + "node_modules/js-yaml"] = { version: "4.3.3", integrity: "sha512-good" };
+  }
+  return f;
+}
+
+test("parser parity follows scoped consumers, cycles and hoisted copies", () => {
+  const { ws, m, root, local } = parserFixture();
+  root.packages["node_modules/js-yaml"] = root.packages[ws + "/node_modules/js-yaml"];
+  delete root.packages[ws + "/node_modules/js-yaml"];
+  root.packages["other/node_modules/js-yaml"] = { version: "4.1.0" };
+  assert.deepEqual(checkWorkspace(ws, m, root, local), []);
+});
+
+test("a stale nested parser wins over an up-to-date hoisted copy", () => {
+  const { ws, m, root, local } = parserFixture();
+  root.packages[ws + "/node_modules/parser/node_modules/js-yaml"] =
+    { version: "4.3.2", integrity: "sha512-old" };
+  assert.match(checkWorkspace(ws, m, root, local).join("\n"), /workspace only: parser@1.0.0 -> js-yaml@4.3.2/);
+});
+
+test("a missing or altered standalone parser fails parity", () => {
+  const { ws, m, root, local } = parserFixture();
+  local.packages["node_modules/js-yaml"].integrity = "sha512-other";
+  assert.match(checkWorkspace(ws, m, root, local).join("\n"), /standalone only: .*sha512-other/);
+  delete local.packages["node_modules/js-yaml"];
+  assert.match(checkWorkspace(ws, m, root, local).join("\n"), /unresolved js-yaml/);
+});

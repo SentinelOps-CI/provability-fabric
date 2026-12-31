@@ -20,6 +20,49 @@ export function checkLockMetadata(label, lock) {
   return errors;
 }
 
+// Look up a dependency as Node would, trying the closest installed copy first.
+// Lockfile package paths use '/' on all platforms, including for scoped names.
+function resolvePackage(packages, from, name) {
+  let parent = from;
+  while (true) {
+    const path = (parent ? parent + "/" : "") + "node_modules/" + name;
+    if (Object.hasOwn(packages, path)) return path;
+    if (!parent) return null;
+    const split = parent.lastIndexOf("/node_modules/");
+    parent = split < 0 ? "" : parent.slice(0, split);
+  }
+}
+
+// Compare parser resolutions by consumer, independent of npm hoisting. Start
+// from this workspace's direct dependencies so another workspace cannot mask
+// an outdated copy. This covers regular dependency edges, not peer resolution.
+function parserEdges(packages, workspace, manifest, errors) {
+  const edges = new Set();
+  const seen = new Set();
+  const pending = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies })
+    .map(name => resolvePackage(packages, workspace, name));
+  while (pending.length) {
+    const path = pending.pop();
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    const parent = packages[path];
+    for (const name of Object.keys(parent.dependencies ?? {})) {
+      const childPath = resolvePackage(packages, path, name);
+      if (name === "js-yaml") {
+        const child = packages[childPath];
+        if (!childPath || !child?.version || !child.integrity) {
+          errors.push(`${path}: unresolved js-yaml version or integrity`);
+          continue;
+        }
+        const consumer = path.split("node_modules/").at(-1);
+        edges.add(`${consumer}@${parent.version} -> js-yaml@${child.version} (${child.integrity})`);
+      }
+      if (childPath) pending.push(childPath);
+    }
+  }
+  return edges;
+}
+
 export function checkWorkspace(workspace, manifest, rootLock, standaloneLock) {
   const errors = [];
   if (rootLock?.lockfileVersion !== 3 || standaloneLock?.lockfileVersion !== 3) return [`${workspace}: expected lockfileVersion 3`];
@@ -42,6 +85,14 @@ export function checkWorkspace(workspace, manifest, rootLock, standaloneLock) {
     else if (root.version !== local.version) errors.push(`${workspace}: ${name}: root ${root.version}, standalone ${local.version}`);
     else if (root.integrity && local.integrity && root.integrity !== local.integrity) errors.push(`${workspace}: ${name}: conflicting integrity hashes for ${root.version}`);
   }
+  const rootEdges = parserEdges(rp, workspace, manifest, errors);
+  const localEdges = parserEdges(lp, "", manifest, errors);
+  for (const edge of rootEdges) {
+    if (!localEdges.has(edge)) errors.push(`${workspace}: workspace only: ${edge}`);
+  }
+  for (const edge of localEdges) {
+    if (!rootEdges.has(edge)) errors.push(`${workspace}: standalone only: ${edge}`);
+  }
   return errors;
 }
 
@@ -60,7 +111,7 @@ function main() {
     console.error("Synchronize both npm lockfiles and rerun the check.");
     process.exitCode = 1;
   } else {
-    console.log("Lockfile metadata and direct dependency parity verified for Ledger and TypeScript SDK.");
+    console.log("Lockfile metadata, direct dependencies and js-yaml parity verified for Ledger and TypeScript SDK.");
   }
 }
 
