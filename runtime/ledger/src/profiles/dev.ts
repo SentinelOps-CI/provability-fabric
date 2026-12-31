@@ -4,7 +4,7 @@
 import { PrismaClient } from '@prisma/client'
 import express from 'express'
 import { ApolloServer } from '@apollo/server'
-import { expressMiddleware } from '@apollo/server/express4'
+import { expressMiddleware } from '@as-integrations/express4'
 import bodyParser from 'body-parser'
 import cors from 'cors'
 import { authMiddleware, tenantMiddleware } from '../auth-simple.js'
