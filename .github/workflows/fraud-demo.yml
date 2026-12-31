@@ -36,24 +36,21 @@ jobs:
             core/sdk/typescript/package-lock.json
             demos/verifiable-mcp-fraud/package-lock.json
 
-      - name: Verify SDK and demo dependency installations and TypeScript builds
+      - name: Install SDK and demo dependencies
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
           npm ci --prefix core/sdk/typescript --no-audit --no-fund
-          npm run --prefix core/sdk/typescript build
           npm ci --prefix demos/verifiable-mcp-fraud --no-audit --no-fund
-          npm run --prefix demos/verifiable-mcp-fraud build
+
+      - name: Build and verify MCP stdio calls and tenant controls
+        run: |
+          set -euo pipefail
+          timeout 180s npm test --prefix demos/verifiable-mcp-fraud
           test -s demos/verifiable-mcp-fraud/dist/src/fraud-mcp-server.js
 
       - name: Exercise demo source lint
         run: npm run --prefix demos/verifiable-mcp-fraud lint
-
-      - name: Verify actual MCP stdio tool calls and tenant controls
-        run: |
-          set -euo pipefail
-          cd demos/verifiable-mcp-fraud
-          timeout 90s node --test tests/mcp-stdio.test.mjs
 
       - name: Build the production demo container
         run: |

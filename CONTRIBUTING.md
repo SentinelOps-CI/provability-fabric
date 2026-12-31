@@ -166,10 +166,12 @@ cargo test -p sidecar-watcher --tests
 
 ### Local tests and legacy simulations
 
-From the repository root with Python 3, Go, the pinned Rust toolchain, Node.js, and the demo dependencies installed:
+From the repository root with Python 3, Go, the pinned Rust toolchain, Node.js 20 and npm installed, run the following commands. The demo builds its local SDK before testing.
 
 ```bash
-make test                   # Executable Python, Go PCS, Rust workspace, and demo Jest checks
+npm ci --prefix core/sdk/typescript
+npm ci --prefix demos/verifiable-mcp-fraud
+make test                   # Python, Go PCS, Rust workspace and MCP stdio checks
 make test-legacy-simulation # Historical synthetic scenarios only
 ```
 

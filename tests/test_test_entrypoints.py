@@ -36,7 +36,11 @@ class TestEntrypointTests(unittest.TestCase):
         self.assertIn("test_trust_fire_orchestrator_report.py", output)
         self.assertIn("go test ./... -count=1", output)
         self.assertIn("cargo test --locked --workspace", output)
-        self.assertIn("npm test -- --runInBand", output)
+        self.assertIn("cd demos/verifiable-mcp-fraud && npm test\n", output)
+        demo = ROOT / "demos" / "verifiable-mcp-fraud"
+        scripts = json.loads((demo / "package.json").read_text(encoding="utf-8"))["scripts"]
+        self.assertEqual(scripts["test"], "node --test tests/mcp-stdio.test.mjs")
+        self.assertTrue((demo / "tests" / "mcp-stdio.test.mjs").is_file())
         self.assertNotIn("python3 tests/trust_fire_orchestrator.py", output)
         self.assertNotIn("python3 tests/integration/test_platform_integration.py", output)
 
