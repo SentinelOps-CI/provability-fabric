@@ -1,6 +1,6 @@
 module policykernel
 
-go 1.21
+go 1.25.0
 
 require (
 	github.com/alicebob/miniredis/v2 v2.33.0
@@ -16,7 +16,7 @@ require (
 	github.com/onsi/gomega v1.29.0 // indirect
 	github.com/yuin/gopher-lua v1.1.1 // indirect
 	golang.org/x/sys v0.15.0 // indirect
-	golang.org/x/text v0.14.0 // indirect
+	golang.org/x/text v0.39.0 // indirect
 )
 
 replace github.com/provability-fabric/core/crypto/dsse => ../crypto/dsse
