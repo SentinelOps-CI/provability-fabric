@@ -179,6 +179,9 @@ jobs:
       - name: Read privacy budgets from an isolated Kubernetes 1.28 API server
         run: bash scripts/test-privacy-configmap.sh
 
+      - name: Verify monitor, event and declassification test selection
+        run: bash scripts/check-sidecar-contracts.sh
+
       - name: Check queue, replay and policy behavior
         run: |
           set -euo pipefail
