@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025 Provability-Fabric Contributors
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::{body::Body, http::{Request, Response}, Router};
-use axum::{body::Bytes, extract::{FromRequest, rejection::BytesRejection}};
+use std::convert::Infallible;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,7 +13,6 @@ use tokio::time::interval;
 use tracing::{error, info};
 use uuid::Uuid;
 use reqwest::Client;
-use base64::{Engine as _, engine::general_purpose};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct JwksKey {
@@ -284,45 +283,6 @@ impl JwksManager {
         JwksSet { keys: active_keys }
     }
 
-    async fn validate_token_with_pinning(&self, token: &str) -> Result<bool> {
-        // Decode token header to get kid
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 3 {
-            return Err(anyhow::anyhow!("Invalid JWT format"));
-        }
-
-        let header_bytes = general_purpose::STANDARD
-            .decode(parts[0])
-            .context("Failed to decode JWT header")?;
-        
-        let header: serde_json::Value = serde_json::from_slice(&header_bytes)
-            .context("Failed to parse JWT header")?;
-
-        let kid = header.get("kid")
-            .and_then(|k| k.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Missing kid in JWT header"))?;
-
-        // Check certificate pinning
-        let pins = self.certificate_pins.read().await;
-        if let Some(_pin) = pins.get(kid) {
-            // In production, this would verify the actual certificate fingerprint
-            // For now, we'll just check that the pin exists
-            info!("Certificate pin validated for kid: {}", kid);
-        } else {
-            return Err(anyhow::anyhow!("Certificate pin not found for kid: {}", kid));
-        }
-
-        // Validate token with JWKS
-        let jwks = self.get_jwks().await;
-        if let Some(_key) = jwks.keys.iter().find(|k| k.kid == kid) {
-            // In production, this would perform actual JWT validation
-            info!("Token validated with JWKS for kid: {}", kid);
-            Ok(true)
-        } else {
-            Err(anyhow::anyhow!("Key not found in JWKS for kid: {}", kid))
-        }
-    }
-
     async fn start_rotation_scheduler(&self) {
         if !self.rotation_config.auto_rotation_enabled {
             info!("Auto rotation disabled");
@@ -373,7 +333,7 @@ impl Clone for JwksManager {
 async fn handle_request(
     req: Request<Body>,
     manager: Arc<JwksManager>,
-) -> Result<Response<Body>, BytesRejection> {
+) -> Result<Response<Body>, Infallible> {
     let path = req.uri().path();
     let method = req.method();
 
@@ -415,49 +375,14 @@ async fn handle_request(
                 }
             }
         }
-        ("POST", "/validate-token") => {
-            let body_bytes = Bytes::from_request(req, &()).await?;
-            let request: serde_json::Value = serde_json::from_slice(&body_bytes)
-                .unwrap_or(serde_json::Value::Null);
-
-            if let Some(token) = request.get("token").and_then(|t| t.as_str()) {
-                match manager.validate_token_with_pinning(token).await {
-                    Ok(_) => {
-                        let response = serde_json::json!({
-                            "valid": true,
-                            "message": "Token validated successfully"
-                        });
-                        
-                        Ok(Response::builder()
-                            .header("Content-Type", "application/json")
-                            .body(Body::from(response.to_string()))
-                            .unwrap())
-                    }
-                    Err(e) => {
-                        let response = serde_json::json!({
-                            "valid": false,
-                            "error": e.to_string()
-                        });
-                        
-                        Ok(Response::builder()
-                            .status(400)
-                            .header("Content-Type", "application/json")
-                            .body(Body::from(response.to_string()))
-                            .unwrap())
-                    }
-                }
-            } else {
-                let response = serde_json::json!({
-                    "error": "Missing token in request body"
-                });
-                
-                Ok(Response::builder()
-                    .status(400)
-                    .header("Content-Type", "application/json")
-                    .body(Body::from(response.to_string()))
-                    .unwrap())
-            }
-        }
+        // The rotation simulator has no trusted signing keys or verifier.
+        // Never treat a key ID lookup as proof of authenticity.
+        ("POST", "/validate-token") => Ok(Response::builder()
+            .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+            .header("Content-Type", "application/json")
+            .header("Cache-Control", "no-store")
+            .body(Body::from(r#"{"valid":false,"error":"token_verification_unavailable"}"#))
+            .unwrap()),
         _ => {
             let response = serde_json::json!({
                 "error": "Not found",
@@ -495,4 +420,40 @@ async fn main() -> Result<()> {
     info!("JWKS Manager listening on {}", addr);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
+
+    #[tokio::test]
+    async fn validation_is_unavailable_for_every_request_body() {
+        let manager = Arc::new(JwksManager::new());
+        for body in ["", "invalid", r#"{"token":"unverified"}"#] {
+            let request = Request::post("/validate-token")
+                .body(Body::from(body))
+                .unwrap();
+            let response = handle_request(request, manager.clone()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({"valid":false,"error":"token_verification_unavailable"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn key_discovery_remains_separate_from_validation() {
+        let request = Request::get("/.well-known/jwks.json")
+            .body(Body::empty())
+            .unwrap();
+        let response = handle_request(request, Arc::new(JwksManager::new())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(serde_json::from_slice::<JwksSet>(&bytes).unwrap().keys.is_empty());
+    }
 }
