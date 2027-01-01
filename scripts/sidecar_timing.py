@@ -22,6 +22,7 @@ TIMING = (
 )
 BEHAVIOR = tuple("concurrency::tests::" + name for name in (
     "fifo_matches_reference_for_short_histories",
+    "fifo_concurrent_histories_match_lean",
     "fifo_transfers_ownership_without_retaining_a_copy",
     "test_concurrent_ring_buffer",
 ))
@@ -87,6 +88,17 @@ def assess(output, exit_code, tests, require_fifo):
     return ok, None
 
 
+def contention_sample(output):
+    """The elapsed interval includes thread creation, transfer and joins."""
+    rows = [line for line in output.splitlines() if line.startswith("fifo_mpmc ")]
+    if len(rows) != 1:
+        return None
+    match = re.fullmatch(r"fifo_mpmc producers=4 consumers=2 items=4000 wall_ns=([1-9][0-9]{0,19})", rows[0])
+    if not match:
+        return None
+    return {"producers": 4, "consumers": 2, "items": 4000, "wall_ns": int(match[1])}
+
+
 def trial(binary, tests, report, label):
     command = [str(binary.resolve()), "--test-threads=1", "--exact", "--nocapture", *tests]
     before = snapshot()
@@ -107,6 +119,10 @@ def trial(binary, tests, report, label):
     ok, values = assess(output, code, tests, tests == TIMING and sys.platform == "linux")
     row = {"label": label, "exit": code, "pass": ok, "fifo_ns": values,
            "process_wall_ns": elapsed, "before": before, "after": after}
+    if tests == BEHAVIOR:
+        row["fifo_mpmc"] = contention_sample(output)
+        ok = ok and row["fifo_mpmc"] is not None
+        row["pass"] = ok
     with (report / "results.jsonl").open("a") as out:
         print(json.dumps(row), file=out)
     print(f"{label} exit={code} pass={ok}", flush=True)

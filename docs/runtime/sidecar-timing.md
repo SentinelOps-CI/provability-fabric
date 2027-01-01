@@ -18,9 +18,26 @@ digest and executable digests before running them.
 Each job runs three trials of each profile, with one test thread per invocation.
 Odd lanes run test first in rounds one and three. Even lanes use the reverse
 order. A failed trial does not cancel later trials or other lanes. Each profile
-also runs the bounded reference histories, ownership test and concurrent test
-(four producers, two consumers, 4,000 distinct deliveries). These check behavior
-under contention. The time limit applies to the single-thread loops only.
+also runs the bounded reference histories, ownership test, short concurrent
+histories and a transfer test with four producers and two consumers. The
+one-millisecond limit applies to the single-thread loops only.
+
+## Concurrent FIFO observations
+
+The offline Lean check regenerates 168 rows from `Runtime.BoundedFIFO.step`.
+For zero, one and three usable slots, each possible initial occupancy has
+24 total orders of two distinct pushes and two pops. The Rust test samples
+16 schedules per occupancy. A witness must respect every completion before
+a later invocation, reproduce all four replies and leave exactly the observed
+drain sequence. Overlapping calls permit either order. The clock reads bracket
+each call and perturb scheduling. This checks the recorded histories only.
+It does not prove linearizability for all executions or verify memory ordering.
+
+The separate `fifo_mpmc` sample records 4,000 transfers through 31 usable
+slots. Wall time includes thread startup, retries, collection and joins.
+Sorting and the delivery check occur after the timer. A missing or malformed
+sample fails evidence collection. The elapsed value is descriptive. Keep
+these observations distinct from production workload measurements.
 
 Every lane retains host.json, results.jsonl and the raw logs. The FIFO values
 are nanoseconds. The Linux thread CPU clock surrounds each wall measurement

@@ -36,6 +36,24 @@ class EvidenceTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertEqual(values["push"], 999999)
 
+    def test_contention_observation_is_separate_from_single_thread_gate(self):
+        sample = "fifo_mpmc producers=4 consumers=2 items=4000 wall_ns=2300000"
+        self.assertEqual(timing.contention_sample(sample)["wall_ns"], 2300000)
+        for bad in ("", sample + "\n" + sample, sample.replace("4000", "3999"),
+                    sample.replace("2300000", "0"), sample.replace("producers=4", "producers=1")):
+            self.assertIsNone(timing.contention_sample(bad))
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp)
+            for i, line in enumerate([sample, ""]):
+                output = (transcript(timing.BEHAVIOR) + "\n" + line).encode()
+                process = subprocess.CompletedProcess([], 0, stdout=output)
+                with patch.object(timing.subprocess, "run", return_value=process):
+                    passed = timing.trial(report / "test", timing.BEHAVIOR, report, str(i))
+                self.assertEqual(passed, i == 0)
+            rows = [json.loads(row) for row in (report / "results.jsonl").read_text().splitlines()]
+            self.assertEqual(rows[0]["fifo_mpmc"]["items"], 4000)
+            self.assertFalse(rows[1]["pass"])
+
     def test_timeout_keeps_partial_log(self):
         with tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp)

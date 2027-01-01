@@ -469,6 +469,121 @@ mod tests {
         );
     }
 
+    // ID 0/1 pushes 1/2, ID 2/3 pops. Zero denotes rejection or an empty pop.
+    // These calls are bracketed by a single sequentially consistent clock.
+    #[derive(Debug, Clone, Copy)]
+    struct ObservedCall {
+        start: usize,
+        end: usize,
+        reply: usize,
+    }
+
+    fn fifo_witness(
+        cases: &[Vec<usize>],
+        limit: usize,
+        initial: usize,
+        calls: &[ObservedCall; 4],
+        pending: &[usize],
+    ) -> bool {
+        cases.iter().any(|row| {
+            if row[..2] != [limit, initial]
+                || &row[10..] != pending
+                || row[6..10] != calls.map(|c| c.reply)
+            {
+                return false;
+            }
+            // An earlier entry in this proposed order cannot have started
+            // after a later entry finished. Overlapping calls allow either order.
+            let order = &row[2..6];
+            order.iter().enumerate().all(|(i, &id)| {
+                order[i + 1..]
+                    .iter()
+                    .all(|&later| calls[id].start < calls[later].end)
+            })
+        })
+    }
+
+    #[test]
+    fn fifo_concurrent_histories_match_lean() {
+        use std::collections::BTreeSet;
+        use std::sync::Barrier;
+
+        let mut keys = BTreeSet::new();
+        let cases: Vec<Vec<usize>> = include_str!("../fifo-concurrent.csv")
+            .lines()
+            .map(|line| {
+                let row: Vec<usize> = line.split(',').map(|x| x.parse().unwrap()).collect();
+                assert!(row.len() >= 10);
+                assert!([0, 1, 3].contains(&row[0]) && row[1] <= row[0]);
+                let mut ids = row[2..6].to_vec();
+                ids.sort_unstable();
+                assert_eq!(ids, [0, 1, 2, 3]);
+                assert!(keys.insert(row[..6].to_vec()));
+                row
+            })
+            .collect();
+        assert_eq!(cases.len(), 7 * 24);
+
+        // A reversed delivery could match if both pushes overlapped. These
+        // intervals force the first push to precede the second.
+        let mut calls = std::array::from_fn(|i| ObservedCall {
+            start: 4 * i,
+            end: 4 * i + 1,
+            reply: [1, 1, 1, 2][i],
+        });
+        assert!(fifo_witness(&cases, 3, 0, &calls, &[]));
+        assert!(!fifo_witness(&cases, 3, 0, &calls, &[1]));
+        calls[2].reply = 2;
+        calls[3].reply = 1;
+        assert!(!fifo_witness(&cases, 3, 0, &calls, &[]));
+        calls[0].end = 6;
+        assert!(fifo_witness(&cases, 3, 0, &calls, &[]));
+
+        for limit in [0, 1, 3] {
+            for initial in 0..=limit {
+                for _ in 0..16 {
+                    let queue = LockFreeRingBuffer::new(limit + 1);
+                    for i in 0..initial {
+                        queue.push(10 + i).unwrap();
+                    }
+                    let ready = Barrier::new(4);
+                    let clock = AtomicUsize::new(0);
+                    let observe = |id: usize| {
+                        ready.wait();
+                        let start = clock.fetch_add(1, Ordering::SeqCst);
+                        let reply = if id < 2 {
+                            match queue.push(id + 1) {
+                                Ok(()) => 1,
+                                Err(item) => {
+                                    assert_eq!(item, id + 1);
+                                    0
+                                }
+                            }
+                        } else {
+                            queue.pop().unwrap_or(0)
+                        };
+                        let end = clock.fetch_add(1, Ordering::SeqCst);
+                        ObservedCall { start, end, reply }
+                    };
+                    let calls = thread::scope(|scope| {
+                        let observe = &observe;
+                        [0, 1, 2, 3]
+                            .map(|id| scope.spawn(move || observe(id)))
+                            .map(|handle| handle.join().unwrap())
+                    });
+                    let len = queue.len();
+                    assert!(len <= limit);
+                    let pending: Vec<_> = (0..len).map(|_| queue.pop().unwrap()).collect();
+                    assert_eq!(queue.pop(), None);
+                    assert!(
+                        fifo_witness(&cases, limit, initial, &calls, &pending),
+                        "limit={limit} initial={initial} calls={calls:?} pending={pending:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn fifo_transfers_ownership_without_retaining_a_copy() {
         let queue = LockFreeRingBuffer::new(2);
@@ -487,7 +602,8 @@ mod tests {
     fn test_concurrent_ring_buffer() {
         // Count alone misses a duplicate paired with a loss. Check every ID.
         let queue = LockFreeRingBuffer::new(32);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
         thread::scope(|scope| {
             for producer in 0..4 {
                 let queue = &queue;
@@ -520,8 +636,15 @@ mod tests {
                 .into_iter()
                 .flat_map(|h| h.join().unwrap())
                 .collect();
+            // Includes worker creation and joins. Check the deliveries before
+            // emitting a descriptive measurement. No throughput threshold.
+            let elapsed = start.elapsed();
             ids.sort_unstable();
             assert!(ids.into_iter().eq(0..4000));
+            println!(
+                "\nfifo_mpmc producers=4 consumers=2 items=4000 wall_ns={}",
+                elapsed.as_nanos()
+            );
         });
         assert!(queue.is_empty());
     }

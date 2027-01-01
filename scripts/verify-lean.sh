@@ -80,11 +80,14 @@ lean -DwarningAsError=true --run tests/lean/FIFOTraces.lean > "$out/fifo.csv"
 test "$(wc -l < "$out/fifo.csv")" -eq 6144
 sha256sum "$out/fifo.csv" | cut -d' ' -f1 > "$out/fifo.sha256"
 diff -u runtime/sidecar-watcher/fifo-traces.sha256 "$out/fifo.sha256"
+lean -DwarningAsError=true --run tests/lean/FIFOConcurrent.lean > "$out/fifo-concurrent.csv"
+test "$(wc -l < "$out/fifo-concurrent.csv")" -eq 168
+diff -u runtime/sidecar-watcher/fifo-concurrent.csv "$out/fifo-concurrent.csv"
 lean -DwarningAsError=true --run tests/lean/GrantCases.lean > "$out/grant-cases.txt"
 diff -u runtime/kms-proxy/grant-cases.txt "$out/grant-cases.txt"
 lean -DwarningAsError=true --run tests/lean/ReleaseCases.lean > "$out/release-cases.csv"
 diff -u tests/lean/release-cases.csv "$out/release-cases.csv"
-printf '%s\n' tests/lean/{FIFOTraces,GrantCases,ReleaseCases}.lean >> "$out/checked"
+printf '%s\n' tests/lean/{FIFOTraces,FIFOConcurrent,GrantCases,ReleaseCases}.lean >> "$out/checked"
 # Regenerate the full finite reference used by cargo test -p wasm-sandbox.
 lean -DwarningAsError=true --run tests/lean/WasiImportTables.lean > "$out/import-tables.jsonl"
 diff -u runtime/wasm-sandbox/import-tables.jsonl "$out/import-tables.jsonl"
