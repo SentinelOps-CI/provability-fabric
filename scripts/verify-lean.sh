@@ -74,6 +74,8 @@ done
 audit "${modules[@]}"
 # Require the measured verdict and compare every generated fixture to the
 # version consumed by the native tests. A partial generator run must fail.
+compile tests/lean FIFOSlot
+audit FIFOSlot
 compile tests/lean TimingEvidence
 audit TimingEvidence
 lean -DwarningAsError=true --run tests/lean/FIFOTraces.lean > "$out/fifo.csv"

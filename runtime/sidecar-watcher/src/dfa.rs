@@ -456,7 +456,10 @@ impl OptimizedDFA {
     /// interpreter reports missing transitions as errors.
     #[inline(always)]
     pub fn step(&self, state: StateId, event: &Event) -> StateId {
-        self.row(state).map_or(state, |row| row.step(event))
+        match self.row(state) {
+            Some(row) => row.step(event),
+            None => state,
+        }
     }
 
     /// Process event with rate limiting
