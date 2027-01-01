@@ -104,7 +104,7 @@ impl<T> LockFreeRingBuffer<T> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pop(&self) -> Option<T> {
         let mask = self.slots.len() - 1;
         let backoff = Backoff::new();
