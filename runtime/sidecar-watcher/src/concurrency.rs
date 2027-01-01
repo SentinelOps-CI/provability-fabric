@@ -51,6 +51,26 @@ impl<T> LockFreeRingBuffer<T> {
         self.slots.len()
     }
 
+    // The tail guard protects publication but does not synchronize with a
+    // pop from another slot. A stale head can therefore suggest false full.
+    // Reacquire the observed front slot before rejecting the caller's item.
+    // Never wait while holding two guards. On contention release and retry.
+    #[cold]
+    fn confirm_full(&self, tail: usize, front: usize) -> bool {
+        let mask = self.slots.len() - 1;
+        if mask == 0 {
+            return true;
+        }
+        let oldest = front & mask;
+        if oldest == (tail & mask) {
+            return false;
+        }
+        let Some(_guard) = self.slots[oldest].try_lock() else {
+            return false;
+        };
+        self.head.load(Ordering::Acquire) == front
+    }
+
     // Only the owner of the slot for cursor c can advance that cursor from
     // c to c+1. Recheck under the guard: another caller may have advanced
     // while we were acquiring it. Unlock publishes the cursor update to the
@@ -64,8 +84,14 @@ impl<T> LockFreeRingBuffer<T> {
             let tail = self.tail.load(Ordering::Acquire);
             if let Some(mut slot) = self.slots[tail & mask].try_lock() {
                 if self.tail.load(Ordering::Acquire) == tail {
-                    if tail.wrapping_sub(self.head.load(Ordering::Acquire)) >= mask {
-                        return Err(item);
+                    let front = self.head.load(Ordering::Acquire);
+                    if tail.wrapping_sub(front) >= mask {
+                        if self.confirm_full(tail, front) {
+                            return Err(item);
+                        }
+                        drop(slot);
+                        backoff.snooze();
+                        continue;
                     }
                     // No user callbacks or drops inside the critical section.
                     debug_assert!(slot.is_none());
@@ -515,6 +541,21 @@ mod tests {
 
         assert!(buffer.is_empty());
         assert_eq!(buffer.pop(), None);
+    }
+
+    #[test]
+    fn fifo_full_recheck_rejects_stale_or_busy_front() {
+        let queue = LockFreeRingBuffer::new(2);
+        queue.push(7).unwrap();
+        assert!(queue.confirm_full(1, 0));
+        {
+            let _reader = queue.slots[0].try_lock().unwrap();
+            assert!(!queue.confirm_full(1, 0));
+        }
+        assert_eq!(queue.pop(), Some(7));
+        assert!(!queue.confirm_full(1, 0));
+        queue.push(8).unwrap();
+        assert_eq!(queue.pop(), Some(8));
     }
 
     #[test]

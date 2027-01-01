@@ -43,6 +43,9 @@ private def required (name : Name) : List Name :=
       `PF.Runtime.Signing.excluded, `PF.Runtime.Signing.history_unique, `PF.Runtime.Signing.cutover]
   | `Runtime.Release => [`PF.Runtime.Release.metrics_iff, `PF.Runtime.Release.eligible_iff,
       `PF.Runtime.Release.one_miss_blocks]
+  | `FIFOSlot => [`PF.FIFOSlot.conservation, `PF.FIFOSlot.balanced_unlocked,
+      `PF.FIFOSlot.stalled_owner, `PF.FIFOSlot.next_wins_after_release,
+      `PF.FIFOSlot.recheck_current]
   | `TimingEvidence => [`PF.TimingEvidence.recorded_population, `PF.TimingEvidence.recorded_block,
       `PF.TimingEvidence.boundary]
   | `Runtime.Schedule => [`PF.Runtime.linearize_mem, `PF.Runtime.sgeq_linearization_preserves_order,
