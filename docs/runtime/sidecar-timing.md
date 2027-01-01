@@ -39,6 +39,23 @@ Sorting and the delivery check occur after the timer. A missing or malformed
 sample fails evidence collection. The elapsed value is descriptive. Keep
 these observations distinct from production workload measurements.
 
+Linux lanes also retain one `fifo_ingress_ns` sample per profile after the
+timed trials. Four workers start with a 131,072-slot queue. During a requested
+150 ms idle interval, `idle_wall` measures elapsed time and `idle_cpu` measures
+process CPU time across threads, including any remaining worker startup.
+The producer then submits 100,000 integers. The `submit` and `total` intervals
+start together. The former ends after enqueueing, the latter after draining
+and joining. These observations measure worker scheduling and queue overhead.
+Workers drop the integers without running application handlers. Their times
+do not decide the one-millisecond gate. Missing or inconsistent samples fail
+evidence collection.
+
+An ingress without live workers rejects new events and returns ownership.
+The live count is a snapshot. Failure after admission remains possible.
+Shutdown reports a panicked worker in builds that unwind. The workspace
+release binary uses panic abort, so this recovery path applies only to
+unwinding builds such as the Rust test harness.
+
 Every lane retains host.json, results.jsonl and the raw logs. The FIFO values
 are nanoseconds. The Linux thread CPU clock surrounds each wall measurement
 and includes the wall-clock reads. Elapsed time in excess of thread time is

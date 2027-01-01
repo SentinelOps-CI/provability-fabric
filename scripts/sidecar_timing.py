@@ -26,6 +26,8 @@ BEHAVIOR = tuple("concurrency::tests::" + name for name in (
     "fifo_transfers_ownership_without_retaining_a_copy",
     "test_concurrent_ring_buffer",
 ))
+if sys.platform == "linux":
+    BEHAVIOR += ("concurrency::tests::fifo_ingress_observation",)
 FIFO = re.compile(r"^fifo_ns push=(\d+) pop=(\d+) cas=(\d+) push_cpu=(\d+) pop_cpu=(\d+) cas_cpu=(\d+)$", re.M)
 FIELDS = ("push", "pop", "cas", "push_cpu", "pop_cpu", "cas_cpu")
 LIMIT_NS = 1_000_000
@@ -99,6 +101,23 @@ def contention_sample(output):
     return {"producers": 4, "consumers": 2, "items": 4000, "wall_ns": int(match[1])}
 
 
+def ingress_sample(output):
+    """Validate a single Linux observation without imposing a timing budget."""
+    rows = [line for line in output.splitlines() if line.startswith("fifo_ingress_ns ")]
+    if len(rows) != 1:
+        return None
+    match = re.fullmatch(
+        r"fifo_ingress_ns workers=4 items=100000 idle_wall=([0-9]{1,20}) idle_cpu=([0-9]{1,20}) "
+        r"submit=([0-9]{1,20}) total=([0-9]{1,20})", rows[0])
+    if not match:
+        return None
+    wall, cpu, submit, total = map(int, match.groups())
+    if not wall or not 0 < submit <= total:
+        return None
+    return {"workers": 4, "items": 100000, "idle_wall": wall, "idle_cpu": cpu,
+            "submit": submit, "total": total}
+
+
 def trial(binary, tests, report, label):
     command = [str(binary.resolve()), "--test-threads=1", "--exact", "--nocapture", *tests]
     before = snapshot()
@@ -122,6 +141,9 @@ def trial(binary, tests, report, label):
     if tests == BEHAVIOR:
         row["fifo_mpmc"] = contention_sample(output)
         ok = ok and row["fifo_mpmc"] is not None
+        if sys.platform == "linux":
+            row["fifo_ingress_ns"] = ingress_sample(output)
+            ok = ok and row["fifo_ingress_ns"] is not None
         row["pass"] = ok
     with (report / "results.jsonl").open("a") as out:
         print(json.dumps(row), file=out)
