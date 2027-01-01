@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Bounded multi-producer, multi-consumer FIFO. Preserve the historical
 /// reserved slot, including the zero-usable-slot case (ArrayQueue requires
@@ -79,108 +79,150 @@ impl<T> LockFreeRingBuffer<T> {
     }
 }
 
+/// Each bit identifies a worker that is about to park or already parked.
+/// Only producers and the owning worker can clear a registration.
+struct IngressWaiters {
+    idle: Box<[AtomicUsize]>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl IngressWaiters {
+    const WIDTH: usize = usize::BITS as usize;
+
+    // Clear the selected bit before waking its owner so racing producers
+    // can claim different workers. A stale snapshot always gets rechecked.
+    fn claim(&self) -> Option<usize> {
+        for (index, word) in self.idle.iter().enumerate() {
+            let mut mask = word.load(Ordering::SeqCst);
+            while mask != 0 {
+                let offset = mask.trailing_zeros() as usize;
+                let bit = 1 << offset;
+                let previous = word.fetch_and(!bit, Ordering::SeqCst);
+                if previous & bit != 0 {
+                    return Some(index * Self::WIDTH + offset);
+                }
+                mask = previous;
+            }
+        }
+        None
+    }
+
+    fn wait<T>(&self, id: usize, queue: &LockFreeRingBuffer<T>) {
+        let word = &self.idle[id / Self::WIDTH];
+        let bit = 1 << (id % Self::WIDTH);
+        word.fetch_or(bit, Ordering::SeqCst);
+        // Register before rechecking work and shutdown. An earlier unpark
+        // leaves a token. Spurious wakeups are harmless; the loop drains again.
+        if !self.closed.load(Ordering::SeqCst) && queue.is_empty() {
+            thread::park();
+        }
+        word.fetch_and(!bit, Ordering::SeqCst);
+    }
+}
+
 /// Event ingress backed by a bounded FIFO.
 pub struct EventIngress<T> {
     ring_buffer: Arc<LockFreeRingBuffer<T>>,
     worker_handles: Vec<thread::JoinHandle<()>>,
-    shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
+    waiters: Arc<IngressWaiters>,
 }
 
 impl<T: Send + 'static> EventIngress<T> {
-    /// Create new event ingress with worker threads
+    /// With no workers the ingress is unavailable and returns every submission.
     pub fn new(capacity: usize, worker_count: usize) -> Self {
-        let ring_buffer = Arc::new(LockFreeRingBuffer::new(capacity));
-        let mut worker_handles = Vec::new();
-
-        // Create a shared shutdown flag instead of cloning the receiver
-        let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        for worker_id in 0..worker_count {
-            let ring_buffer = Arc::clone(&ring_buffer);
-            let shutdown_flag = Arc::clone(&shutdown_flag);
-
-            let handle = thread::spawn(move || {
-                Self::worker_loop_with_flag(worker_id, ring_buffer, shutdown_flag);
-            });
-
-            worker_handles.push(handle);
+        let mut ingress = Self {
+            ring_buffer: Arc::new(LockFreeRingBuffer::new(capacity)),
+            worker_handles: Vec::with_capacity(worker_count),
+            waiters: Arc::new(IngressWaiters {
+                idle: (0..worker_count.div_ceil(IngressWaiters::WIDTH))
+                    .map(|_| AtomicUsize::new(0))
+                    .collect(),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            }),
+        };
+        for id in 0..worker_count {
+            let queue = Arc::clone(&ingress.ring_buffer);
+            let waiters = Arc::clone(&ingress.waiters);
+            ingress.worker_handles.push(thread::spawn(move || {
+                let mut misses = 0;
+                loop {
+                    // Once closed, ownership excludes further submissions.
+                    // Drain after observing closure, then exit.
+                    let closing = waiters.closed.load(Ordering::Acquire);
+                    let mut batch = 0;
+                    while let Some(event) = queue.pop() {
+                        misses = 0;
+                        drop(event);
+                        batch += 1;
+                        if batch == 100 {
+                            thread::yield_now();
+                            batch = 0;
+                        }
+                    }
+                    if closing {
+                        return;
+                    }
+                    // Avoid repeatedly parking and waking during a burst.
+                    // An idle worker yields a bounded number of times.
+                    if misses < 64 {
+                        misses += 1;
+                        thread::yield_now();
+                    } else {
+                        waiters.wait(id, &queue);
+                        misses = 0;
+                    }
+                }
+            }));
         }
-
-        Self {
-            ring_buffer,
-            worker_handles,
-            shutdown_flag,
-        }
+        ingress
     }
 
-    /// Submit event for processing (hot path)
-    #[inline(always)]
+    /// Enqueue without waiting for space. Rejection preserves ownership.
     pub fn submit_event(&self, event: T) -> Result<(), T> {
-        self.ring_buffer.push(event)
+        if self.worker_handles.is_empty() {
+            return Err(event);
+        }
+        self.ring_buffer.push(event)?;
+        if let Some(id) = self.waiters.claim() {
+            self.worker_handles[id].thread().unpark();
+        }
+        Ok(())
     }
 
-    /// Get current queue size
     pub fn queue_size(&self) -> usize {
         self.ring_buffer.len()
     }
 
-    /// Check if queue is full
     pub fn is_full(&self) -> bool {
-        self.ring_buffer.is_full()
+        self.worker_handles.is_empty() || self.ring_buffer.is_full()
     }
 
-    /// Shutdown event ingress
-    pub fn shutdown(self) -> Result<(), Box<dyn std::error::Error>> {
-        // Set shutdown flag
-        self.shutdown_flag
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-
-        // Wait for all workers to finish
-        for handle in self.worker_handles {
-            let _ = handle.join();
+    /// Drain all accepted events and join every worker, including after a panic.
+    pub fn shutdown(mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.close();
+        let mut failed = false;
+        for handle in self.worker_handles.drain(..) {
+            failed |= handle.join().is_err();
         }
-
+        if failed {
+            return Err("event ingress worker panicked".into());
+        }
         Ok(())
     }
+}
 
-    /// Worker loop for processing events with shutdown flag
-    fn worker_loop_with_flag(
-        worker_id: usize,
-        ring_buffer: Arc<LockFreeRingBuffer<T>>,
-        shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let mut processed_count = 0;
-        let mut last_yield_time = Instant::now();
-
-        loop {
-            // Check for shutdown signal
-            if shutdown_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-
-            // Process events from ring buffer
-            let mut batch_count = 0;
-            while let Some(_event) = ring_buffer.pop() {
-                // Process the event here
-                // For now, just count it
-                batch_count += 1;
-                processed_count += 1;
-
-                // Yield periodically to avoid starving other threads
-                if batch_count >= 100 || last_yield_time.elapsed() >= Duration::from_micros(50) {
-                    thread::yield_now();
-                    last_yield_time = Instant::now();
-                    batch_count = 0;
-                }
-            }
-
-            // If no events, yield to avoid busy waiting
-            if batch_count == 0 {
-                thread::yield_now();
-            }
+impl<T> EventIngress<T> {
+    fn close(&self) {
+        self.waiters.closed.store(true, Ordering::SeqCst);
+        for handle in &self.worker_handles {
+            handle.thread().unpark();
         }
+    }
+}
 
-        println!("Worker {} processed {} events", worker_id, processed_count);
+impl<T> Drop for EventIngress<T> {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -384,7 +426,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn test_lock_free_ring_buffer() {
@@ -725,18 +767,143 @@ mod tests {
     }
 
     #[test]
-    fn test_event_ingress() {
-        let ingress = EventIngress::new(100, 2);
+    fn fifo_ingress_wakes_and_drains_on_shutdown() {
+        struct Delivery(usize, mpsc::Sender<(usize, thread::ThreadId)>);
+        impl Drop for Delivery {
+            fn drop(&mut self) {
+                let _ = self.1.send((self.0, thread::current().id()));
+            }
+        }
+        let (sent, received) = mpsc::channel();
+        let ingress = EventIngress::new(1024, 4);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ingress.waiters.idle[0].load(Ordering::SeqCst) != 0b1111 {
+            assert!(Instant::now() < deadline, "workers did not become idle");
+            thread::yield_now();
+        }
+        assert!(ingress.submit_event(Delivery(0, sent.clone())).is_ok());
+        let (id, worker) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(id, 0);
+        assert_ne!(worker, thread::current().id());
+        for id in 1..=1000 {
+            assert!(ingress.submit_event(Delivery(id, sent.clone())).is_ok());
+        }
+        ingress.shutdown().unwrap();
+        let mut ids: Vec<_> = received
+            .try_iter()
+            .map(|(id, worker)| {
+                assert_ne!(worker, thread::current().id());
+                id
+            })
+            .collect();
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(1..=1000));
+    }
 
-        // Submit events
-        for i in 0..50 {
-            assert!(ingress.submit_event(i).is_ok());
+    #[test]
+    fn fifo_ingress_returns_unserviceable_items_and_releases_idle_workers() {
+        for (capacity, workers) in [(0, 1), (1, 2), (8, 0)] {
+            let ingress = EventIngress::new(capacity, workers);
+            assert!(ingress.is_full());
+            let item = Box::new(7);
+            let address = std::ptr::from_ref(item.as_ref());
+            let returned = ingress.submit_event(item).unwrap_err();
+            assert!(std::ptr::eq(address, returned.as_ref()));
+            assert_eq!(ingress.queue_size(), 0);
+            ingress.shutdown().unwrap();
         }
 
-        // Wait a bit for processing
-        thread::sleep(Duration::from_millis(100));
+        let ingress = EventIngress::<usize>::new(16, 2);
+        let workers = Arc::downgrade(&ingress.waiters);
+        drop(ingress);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while workers.strong_count() > 0 {
+            assert!(Instant::now() < deadline, "detached workers still running");
+            thread::yield_now();
+        }
+    }
 
-        // Shutdown
+    #[test]
+    fn fifo_ingress_reports_worker_failure() {
+        struct Broken;
+        impl Drop for Broken {
+            fn drop(&mut self) {
+                panic!("worker failure fixture");
+            }
+        }
+        let ingress = EventIngress::new(2, 1);
+        assert!(ingress.submit_event(Broken).is_ok());
+        assert!(ingress.shutdown().is_err());
+    }
+
+    #[test]
+    fn fifo_ingress_concurrent_submitters_do_not_lose_wakeups() {
+        struct Item(usize, mpsc::Sender<usize>);
+        impl Drop for Item {
+            fn drop(&mut self) {
+                let _ = self.1.send(self.0);
+            }
+        }
+
+        let ingress = EventIngress::new(8, 2);
+        let (sent, received) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        thread::scope(|scope| {
+            for producer in 0..4 {
+                let ingress = &ingress;
+                let sent = sent.clone();
+                scope.spawn(move || {
+                    for i in 0..1000 {
+                        let mut item = Item(producer * 1000 + i, sent.clone());
+                        while let Err(rejected) = ingress.submit_event(item) {
+                            item = rejected;
+                            assert!(Instant::now() < deadline, "ingress stalled");
+                            thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        // Verify progress before shutdown, which independently wakes all workers.
+        let mut ids: Vec<_> = (0..4000)
+            .map(|_| {
+                received
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(0..4000));
+        ingress.shutdown().unwrap();
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn fifo_ingress_claims_each_waiter_once_across_words() {
+        let waiters = IngressWaiters {
+            idle: vec![AtomicUsize::new(usize::MAX), AtomicUsize::new(1)].into_boxed_slice(),
+            closed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut claimed: Vec<_> = thread::scope(|scope| {
+            let producers = [(); 4].map(|_| {
+                scope.spawn(|| std::iter::from_fn(|| waiters.claim()).collect::<Vec<_>>())
+            });
+            producers
+                .into_iter()
+                .flat_map(|p| p.join().unwrap())
+                .collect()
+        });
+        claimed.sort_unstable();
+        assert!(claimed.into_iter().eq(0..=usize::BITS as usize));
+        assert_eq!(waiters.claim(), None);
+    }
+
+    #[test]
+    fn test_event_ingress() {
+        let ingress = EventIngress::new(100, 2);
+        for id in 0..50 {
+            assert!(ingress.submit_event(id).is_ok());
+        }
         ingress.shutdown().unwrap();
     }
 
