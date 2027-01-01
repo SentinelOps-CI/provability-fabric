@@ -76,7 +76,7 @@ impl<T> LockFreeRingBuffer<T> {
     // while we were acquiring it. Unlock publishes the cursor update to the
     // next owner, including a caller that started with a stale position.
     // Power-of-two indexing preserves the slot mapping across usize wrap.
-    #[inline]
+    #[inline(always)]
     pub fn push(&self, item: T) -> Result<(), T> {
         let mask = self.slots.len() - 1;
         let backoff = Backoff::new();
