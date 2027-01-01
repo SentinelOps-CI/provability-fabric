@@ -5,10 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export PF_CLI_TEST_BINARY="$work/pf"
 export PF_CLI_COVERAGE_DIR="$work/counters"
 mkdir "$PF_CLI_COVERAGE_DIR"
-go build -mod=readonly -cover -covermode=set -coverpkg=./... -o "$PF_CLI_TEST_BINARY" .
 go test -mod=readonly -count=1 -v -covermode=set -coverpkg=./... -coverprofile="$work/tests.out" ./...
 compgen -G "$PF_CLI_COVERAGE_DIR/covcounters.*" >/dev/null || {
   echo "Missing CLI subprocess coverage" >&2

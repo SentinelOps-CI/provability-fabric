@@ -60,10 +60,15 @@ func validateBenchmarkBundleCmd() *cobra.Command {
 				if resolved, err := pcs.ResolveArtifactPath(pcsCore); err == nil {
 					pcsCore = resolved
 				}
+				// An explicit external check must use at least the run schema.
+				path := filepath.Join(pcsCore, "schemas", "BenchmarkRun.v0.schema.json")
+				if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+					return fmt.Errorf("missing PCS core benchmark run schema: %s", path)
+				}
 				if err := pcs.ValidateBenchmarkBundleArtifactsWithPCSCore(repoRoot, pcsCore, dir); err != nil {
 					return err
 				}
-				fmt.Printf("OK: benchmark bundle %s (pcs-core schemas)\n", dir)
+				fmt.Printf("OK: benchmark bundle %s (pcs-core run schema, PF fallback for other missing schemas)\n", dir)
 				return nil
 			}
 			if err := pcs.ValidateBenchmarkBundleArtifacts(repoRoot, dir); err != nil {

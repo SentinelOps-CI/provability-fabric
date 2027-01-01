@@ -5,7 +5,7 @@ package cmd_test
 
 import (
 	"encoding/json"
-	"log"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,24 +15,44 @@ import (
 	pcs "github.com/SentinelOps-CI/provability-fabric/adapters/pcs"
 )
 
+// Build the checked-out CLI once per integration suite. No executable from
+// PATH or a previous run can substitute for this build.
+var cliBinary string
+
 func TestMain(m *testing.M) {
-	// go test -cover sets GOCOVERDIR to its private package directory.
-	// Send child CLI counters to a separate directory retained by coverage.sh.
-	if dir := os.Getenv("PF_CLI_COVERAGE_DIR"); dir != "" {
-		if err := os.Setenv("GOCOVERDIR", dir); err != nil {
-			log.Fatal(err)
-		}
-	}
-	os.Exit(m.Run())
+	os.Exit(runSuite(m))
 }
 
-// The coverage job builds one instrumented executable for every subprocess.
-// Local go test runs without that job still exercise the current source.
-func cliCommand(args ...string) *exec.Cmd {
-	if binary := os.Getenv("PF_CLI_TEST_BINARY"); binary != "" {
-		return exec.Command(binary, args...)
+func runSuite(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "pf-cli-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
-	return exec.Command("go", append([]string{"run", "-mod=readonly", "."}, args...)...)
+	defer os.RemoveAll(dir)
+	cliBinary = filepath.Join(dir, "pf.exe")
+	args := []string{"build", "-mod=readonly", "-o", cliBinary}
+	// go test uses a private GOCOVERDIR for package tests. Keep counters
+	// from the child binaries separate so the two profiles can be merged.
+	if counters := os.Getenv("PF_CLI_COVERAGE_DIR"); counters != "" {
+		if err := os.Setenv("GOCOVERDIR", counters); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		args = append(args, "-cover", "-covermode=set", "-coverpkg=./...")
+	}
+	build := exec.Command("go", append(args, ".")...)
+	build.Dir = ".."
+	build.Stdout, build.Stderr = os.Stdout, os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return m.Run()
+}
+
+func cliCommand(args ...string) *exec.Cmd {
+	return exec.Command(cliBinary, args...)
 }
 
 func repoRoot(t *testing.T) string {

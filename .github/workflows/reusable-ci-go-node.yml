@@ -206,13 +206,13 @@ jobs:
       - name: Set up Node.js console
         uses: ./.github/actions/setup-node-workspace
         with:
-          node-version: "20"
+          node-version: "24"
           working-directory: console
 
       - name: Test console
         working-directory: console
-        run: CI=true npm test -- --watchAll=false --runInBand
+        run: npm test
 
       - name: Verify console production build
         working-directory: console
-        run: DISABLE_ESLINT_PLUGIN=true npm run build
+        run: npm run build

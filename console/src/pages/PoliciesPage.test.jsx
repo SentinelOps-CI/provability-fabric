@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { QueryClient, QueryClientProvider } from 'react-query';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { toast } from 'react-hot-toast';
 import { compilePolicy, runProofs, buildPolicy, deployPolicy } from '../services/api';
 import PoliciesPage, { preparePolicy } from './PoliciesPage';
 
-jest.mock('../services/api', () => ({
-  compilePolicy: jest.fn(),
-  runProofs: jest.fn(),
-  buildPolicy: jest.fn(),
-  deployPolicy: jest.fn(),
+vi.mock('../services/api', () => ({
+  compilePolicy: vi.fn(),
+  runProofs: vi.fn(),
+  buildPolicy: vi.fn(),
+  deployPolicy: vi.fn(),
 }));
-jest.mock('react-hot-toast', () => ({ toast: { success: jest.fn(), error: jest.fn() } }));
+vi.mock('react-hot-toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 const actionDsl = { rules: [] };
 const previous = globalThis.IS_REACT_ACT_ENVIRONMENT;
