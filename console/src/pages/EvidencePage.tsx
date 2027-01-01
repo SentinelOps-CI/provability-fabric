@@ -7,7 +7,7 @@ import {
   FunnelIcon,
   DocumentMagnifyingGlassIcon,
 } from '@heroicons/react/24/outline';
-import { downloadCompliancePacket, startReplay, verifyCertificate, buildCompliancePacket, sendTelemetryEvent, downloadReplayArtifact } from '../services/api';
+import { downloadCompliancePacket, startReplay, getReplayStatus, verifyCertificate, buildCompliancePacket, sendTelemetryEvent, downloadReplayArtifact } from '../services/api';
 import toast from 'react-hot-toast';
 
 interface Certificate {
@@ -187,7 +187,7 @@ export default function EvidencePage() {
       setReplayJobById(prev => ({ ...prev, [cert.session_id]: { jobId: resp.job_id, status: resp.status } }));
       // poll
       const poll = async () => {
-        const res = await import('../services/api').then(m => m.getReplayStatus((resp.job_id)));
+        const res = await getReplayStatus(resp.job_id);
         const lv: number | undefined = res.low_view_match_pct;
         const mismatchIndex: number | undefined = (res.mismatch_index ?? undefined);
         setReplayJobById(prev => ({ ...prev, [cert.session_id]: { jobId: resp.job_id, status: res.status, lowView: lv, mismatchIndex } }));
