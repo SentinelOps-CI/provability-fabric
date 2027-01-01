@@ -16,7 +16,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Subtract `duration` from `instant`, saturating at the earliest representable instant.
@@ -37,12 +36,12 @@ pub struct RateLimitConfig {
     pub epsilon_ms: u64, // Clock tolerance
 }
 
-/// Optimized ring buffer for O(1) window checks
+/// Timestamp history with one reserved slot. Mutation needs exclusive access.
 #[derive(Debug)]
 pub struct RingBuffer {
     buffer: Vec<u32>, // Timestamps in milliseconds
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    head: usize,
+    tail: usize,
     size: usize,
     mask: usize, // For efficient modulo operations (size must be power of 2)
 }
@@ -53,8 +52,8 @@ impl RingBuffer {
         let actual_size = size.next_power_of_two();
         Self {
             buffer: vec![0; actual_size],
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            head: 0,
+            tail: 0,
             size: actual_size,
             mask: actual_size - 1,
         }
@@ -63,17 +62,17 @@ impl RingBuffer {
     /// Push timestamp to ring buffer (O(1))
     #[inline(always)]
     pub fn push(&mut self, timestamp: u32) {
-        let tail = self.tail.load(Ordering::Relaxed);
+        let tail = self.tail;
         let next_tail = (tail + 1) & self.mask;
 
         // Check if buffer is full
-        if next_tail == self.head.load(Ordering::Acquire) {
+        if next_tail == self.head {
             // Buffer is full, advance head
-            self.head.store(next_tail, Ordering::Release);
+            self.head = (self.head + 1) & self.mask;
         }
 
         self.buffer[tail] = timestamp;
-        self.tail.store(next_tail, Ordering::Release);
+        self.tail = next_tail;
     }
 
     /// Configured buffer capacity (slots).
@@ -81,12 +80,12 @@ impl RingBuffer {
         self.size
     }
 
-    /// Count events in window (O(1) amortized)
+    /// Scan retained history, including out-of-order timestamps.
     #[inline(always)]
     pub fn count_in_window(&self, current_time: u32, window_ms: u32) -> usize {
         let window_start = current_time.saturating_sub(window_ms);
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head;
+        let tail = self.tail;
 
         if head == tail {
             return 0; // Empty buffer
@@ -108,8 +107,8 @@ impl RingBuffer {
     /// Get current size
     #[inline(always)]
     pub fn len(&self) -> usize {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head;
+        let tail = self.tail;
         (tail.wrapping_sub(head)) & self.mask
     }
 
@@ -123,47 +122,76 @@ impl RingBuffer {
 pub struct OptimizedRateLimiter {
     config: RateLimitConfig,
     ring_buffer: RingBuffer,
-    last_cleanup: AtomicU32,
+    // First live timestamp at the most recent insertion. A backwards
+    // insertion invalidates the sorted suffix until reconfiguration.
+    active_head: Option<usize>,
 }
 
 impl OptimizedRateLimiter {
     /// Create new optimized rate limiter
     pub fn new(config: RateLimitConfig) -> Self {
-        let buffer_size = (config.max_events * 2).next_power_of_two() as usize;
+        let buffer_size = (config.max_events as usize)
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .expect("rate limit capacity overflow");
         Self {
             config,
             ring_buffer: RingBuffer::new(buffer_size),
-            last_cleanup: AtomicU32::new(0),
+            active_head: Some(0),
         }
     }
 
-    /// Check if event is allowed (hot path)
-    #[inline(always)]
-    pub fn check(&self, current_time_ms: u32) -> bool {
-        let count = self
-            .ring_buffer
-            .count_in_window(current_time_ms, self.config.window_ms as u32);
-        count < self.config.max_events as usize
+    /// Advance over expired entries only for a nondecreasing clock.
+    /// Keep the history intact for reads at earlier times.
+    #[inline]
+    fn live_head(&self, now: u32) -> Option<usize> {
+        let ring = &self.ring_buffer;
+        let mut pos = self.active_head?;
+        if !ring.is_empty() && now < ring.buffer[ring.tail.wrapping_sub(1) & ring.mask] {
+            return None;
+        }
+        let start = now.saturating_sub(self.window_ms());
+        while pos != ring.tail && ring.buffer[pos] < start {
+            pos = (pos + 1) & ring.mask;
+        }
+        Some(pos)
     }
 
-    /// Record an event (hot path)
-    #[inline(always)]
+    fn window_ms(&self) -> u32 {
+        u32::try_from(self.config.window_ms).unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    fn count_from(&self, head: Option<usize>, now: u32) -> usize {
+        let ring = &self.ring_buffer;
+        match head {
+            Some(pos) => ring.tail.wrapping_sub(pos) & ring.mask,
+            None => ring.count_in_window(now, self.window_ms()),
+        }
+    }
+
+    /// Check without consuming a slot or moving the cursor.
+    pub fn check(&self, current_time_ms: u32) -> bool {
+        self.current_count(current_time_ms) < self.config.max_events as usize
+    }
+
+    /// Amortized constant time for increasing timestamps. Each expired
+    /// timestamp is skipped once across successful insertions.
+    #[inline]
     pub fn record(&mut self, current_time_ms: u32) -> bool {
-        if !self.check(current_time_ms) {
+        let head = self.live_head(current_time_ms);
+        if self.count_from(head, current_time_ms) >= self.config.max_events as usize {
             return false;
         }
-        self.last_cleanup
-            .store(current_time_ms, Ordering::Relaxed);
-
+        // At admission the live suffix is shorter than max_events, so
+        // overwriting the oldest slot cannot discard a live entry.
+        self.active_head = head;
         self.ring_buffer.push(current_time_ms);
         true
     }
 
-    /// Get current count
-    #[inline(always)]
     pub fn current_count(&self, current_time_ms: u32) -> usize {
-        self.ring_buffer
-            .count_in_window(current_time_ms, self.config.window_ms as u32)
+        self.count_from(self.live_head(current_time_ms), current_time_ms)
     }
 
     /// Get remaining capacity
@@ -175,10 +203,7 @@ impl OptimizedRateLimiter {
 
     /// Update configuration
     pub fn update_config(&mut self, new_config: RateLimitConfig) {
-        let buffer_size = (new_config.max_events * 2).next_power_of_two() as usize;
-        self.config = new_config;
-        // Recreate ring buffer with new size
-        self.ring_buffer = RingBuffer::new(buffer_size);
+        *self = Self::new(new_config);
     }
 
     /// Get configuration
@@ -777,6 +802,49 @@ mod tests {
     }
 
     #[test]
+    fn admission_matches_retained_history() {
+        for max_events in [0, 1, 2, 3, 5, 16] {
+            for window_ms in [0, 3, 10, u64::MAX] {
+                let config = RateLimitConfig {
+                    window_ms,
+                    max_events,
+                    epsilon_ms: 0,
+                };
+                let mut limiter = OptimizedRateLimiter::new(config.clone());
+                let capacity = limiter.ring_buffer.capacity() - 1;
+                let mut history = VecDeque::<u32>::new();
+                for now in (0..400)
+                    .map(|t| t / 2)
+                    .chain([500, 300, 301, 500, u32::MAX, 0, 1])
+                    .chain((0..100).map(|n| n * 37 % 31))
+                {
+                    let count = |at: u32| {
+                        history
+                            .iter()
+                            .filter(|&&ts| u64::from(ts) >= u64::from(at).saturating_sub(window_ms))
+                            .count()
+                    };
+                    for at in [now, now.saturating_sub(20), now.saturating_add(5)] {
+                        assert_eq!(limiter.current_count(at), count(at));
+                    }
+                    let allowed = count(now) < max_events as usize;
+                    assert_eq!(limiter.check(now), allowed);
+                    assert_eq!(limiter.record(now), allowed);
+                    if allowed {
+                        history.push_back(now);
+                        if history.len() > capacity {
+                            history.pop_front();
+                        }
+                    }
+                }
+                limiter.update_config(config);
+                assert_eq!(limiter.current_count(0), 0);
+                assert_eq!(limiter.record(0), max_events > 0);
+            }
+        }
+    }
+
+    #[test]
     fn test_optimized_rate_limiter() {
         let config = RateLimitConfig {
             window_ms: 1000,
@@ -896,7 +964,8 @@ mod tests {
 
         // Should only have recent events
         let count = buffer.count_in_window(current_time + 10, 100);
-        assert!(count <= 4); // Buffer size
+        assert_eq!(count, 3); // One reserved slot
+        assert_eq!(buffer.count_in_window(current_time + 10, 2), 2);
     }
 
     #[test]
