@@ -45,7 +45,7 @@ jobs:
       GOWORK: 'off'
       GOTOOLCHAIN: local
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
@@ -58,7 +58,7 @@ jobs:
           bash -n scripts/test-new-user.sh
       - name: Execute installer contract regression controls
         run: python3 scripts/test_installer_contract.py -v
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: core/cli/pf/go.mod
           cache: false
