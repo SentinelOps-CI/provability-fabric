@@ -5,6 +5,7 @@ package cmd_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,46 @@ import (
 
 	pcs "github.com/SentinelOps-CI/provability-fabric/adapters/pcs"
 )
+
+// Build the checked-out CLI once per integration suite. No executable from
+// PATH or a previous run can substitute for this build.
+var cliBinary string
+
+func TestMain(m *testing.M) {
+	os.Exit(runSuite(m))
+}
+
+func runSuite(m *testing.M) int {
+	dir, err := os.MkdirTemp("", "pf-cli-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer os.RemoveAll(dir)
+	cliBinary = filepath.Join(dir, "pf.exe")
+	args := []string{"build", "-mod=readonly", "-o", cliBinary}
+	// go test uses a private GOCOVERDIR for package tests. Keep counters
+	// from the child binaries separate so the two profiles can be merged.
+	if counters := os.Getenv("PF_CLI_COVERAGE_DIR"); counters != "" {
+		if err := os.Setenv("GOCOVERDIR", counters); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		args = append(args, "-cover", "-covermode=set", "-coverpkg=./...")
+	}
+	build := exec.Command("go", append(args, ".")...)
+	build.Dir = ".."
+	build.Stdout, build.Stderr = os.Stdout, os.Stderr
+	if err := build.Run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return m.Run()
+}
+
+func cliCommand(args ...string) *exec.Cmd {
+	return exec.Command(cliBinary, args...)
+}
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -98,7 +139,7 @@ func refreshReleaseManifestPins(t *testing.T, root, artifactDir string) {
 
 func TestVerifyValidLabtrustBundlePassesCLI(t *testing.T) {
 	bundle := filepath.Join(repoRoot(t), "tests", "pcs", "fixtures", "labtrust", "science_claim_bundle.certified.json")
-	cmd := exec.Command("go", "run", ".", "verify", "science-claim", bundle, "--json")
+	cmd := cliCommand("verify", "science-claim", bundle, "--json")
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfCLIEnv()
 	out, err := cmd.CombinedOutput()
@@ -115,7 +156,7 @@ func TestVerifyValidLabtrustBundlePassesCLI(t *testing.T) {
 
 func TestSignFailedBundleRefusesCLI(t *testing.T) {
 	bundle := filepath.Join(repoRoot(t), "tests", "pcs", "invalid_missing_certificate.json")
-	cmd := exec.Command("go", "run", ".", "sign", "science-claim", bundle, "--out", filepath.Join(t.TempDir(), "signed.json"))
+	cmd := cliCommand("sign", "science-claim", bundle, "--out", filepath.Join(t.TempDir(), "signed.json"))
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfCLIEnv()
 	out, err := cmd.CombinedOutput()
@@ -129,7 +170,7 @@ func TestSignFailedBundleRefusesCLI(t *testing.T) {
 
 func TestVerifyLegacySingularRuntimeReceiptFailsCLI(t *testing.T) {
 	bundle := filepath.Join(repoRoot(t), "tests", "pcs", "invalid_legacy_singular_runtime_receipt.json")
-	cmd := exec.Command("go", "run", ".", "verify", "science-claim", bundle)
+	cmd := cliCommand("verify", "science-claim", bundle)
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfCLIEnv()
 	out, err := cmd.CombinedOutput()
@@ -144,13 +185,13 @@ func TestVerifyLegacySingularRuntimeReceiptFailsCLI(t *testing.T) {
 func TestMigrateLegacyBundleCLI(t *testing.T) {
 	legacy := filepath.Join(repoRoot(t), "tests", "pcs", "invalid_legacy_singular_runtime_receipt.json")
 	out := filepath.Join(t.TempDir(), "migrated.json")
-	cmd := exec.Command("go", "run", ".", "migrate", "science-claim", legacy, "--out", out)
+	cmd := cliCommand("migrate", "science-claim", legacy, "--out", out)
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfCLIEnv()
 	if outBytes, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("migrate failed: %v\n%s", err, outBytes)
 	}
-	verify := exec.Command("go", "run", ".", "verify", "science-claim", out, "--json")
+	verify := cliCommand("verify", "science-claim", out, "--json")
 	verify.Dir = pfDir(t)
 	verify.Env = pfCLIEnv()
 	verifyOut, err := verify.CombinedOutput()
@@ -167,7 +208,7 @@ func TestInspectReverifyFailureExitsNonZeroCLI(t *testing.T) {
 	bundle := filepath.Join(root, "tests", "pcs", "fixtures", "labtrust", "science_claim_bundle.certified.json")
 	signed := filepath.Join(t.TempDir(), "signed_corrupt.json")
 
-	sign := exec.Command("go", "run", ".", "sign", "science-claim", bundle, "--out", signed)
+	sign := cliCommand("sign", "science-claim", bundle, "--out", signed)
 	sign.Dir = pfDir(t)
 	sign.Env = pfCLIEnv()
 	if out, err := sign.CombinedOutput(); err != nil {
@@ -186,7 +227,7 @@ func TestInspectReverifyFailureExitsNonZeroCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inspect := exec.Command("go", "run", ".", "inspect", "science-claim", signed, "--reverify")
+	inspect := cliCommand("inspect", "science-claim", signed, "--reverify")
 	inspect.Dir = pfDir(t)
 	inspect.Env = pfCLIEnv()
 	out, err := inspect.CombinedOutput()
@@ -201,7 +242,7 @@ func TestInspectReverifyFailureExitsNonZeroCLI(t *testing.T) {
 func TestPFReleaseModeRejectsPlaceholderCommitCLI(t *testing.T) {
 	root := repoRoot(t)
 	bundle := filepath.Join(root, "tests", "pcs", "fixtures", "labtrust-release", "science_claim_bundle.certified.json")
-	cmd := exec.Command("go", "run", ".", "verify", "science-claim", bundle, "--release-mode")
+	cmd := cliCommand("verify", "science-claim", bundle, "--release-mode")
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfCLIEnv("PF_SOURCE_COMMIT=cccccccccccccccccccccccccccccccccccccccc")
 	out, err := cmd.CombinedOutput()
@@ -224,7 +265,7 @@ func TestValidateLabtrustReleaseArtifactsCLI(t *testing.T) {
 		{"validate", "artifact-registry", filepath.Join(release, "artifact_registry.json")},
 		{"validate", "release-chain-result", filepath.Join(release, "release_chain_validation_result.json")},
 	} {
-		cmd := exec.Command("go", append([]string{"run", "."}, args...)...)
+		cmd := cliCommand(args...)
 		cmd.Dir = pfDir(t)
 		cmd.Env = pfCLIEnv()
 		out, err := cmd.CombinedOutput()
@@ -239,7 +280,7 @@ func TestValidateLabtrustReleaseArtifactsCLI(t *testing.T) {
 
 func TestInspectLabtrustReleaseSignedBundleCLI(t *testing.T) {
 	signed := filepath.Join(repoRoot(t), "tests", "pcs", "fixtures", "labtrust-release", "signed_science_claim_bundle.json")
-	cmd := exec.Command("go", "run", ".", "inspect", "science-claim", signed, "--strict")
+	cmd := cliCommand("inspect", "science-claim", signed, "--strict")
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfCLIEnv()
 	out, err := cmd.CombinedOutput()
@@ -272,7 +313,7 @@ func TestInspectRejectsTamperedReleaseSignedBundleCLI(t *testing.T) {
 	if err := os.WriteFile(tampered, []byte(corrupt), 0644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("go", "run", ".", "inspect", "science-claim", tampered, "--strict")
+	cmd := cliCommand("inspect", "science-claim", tampered, "--strict")
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfCLIEnv()
 	out, err := cmd.CombinedOutput()
@@ -286,7 +327,7 @@ func TestInspectRejectsTamperedReleaseSignedBundleCLI(t *testing.T) {
 
 func TestInspectLabtrustSignedBundleCLI(t *testing.T) {
 	signed := filepath.Join(repoRoot(t), "tests", "pcs", "fixtures", "labtrust", "signed_science_claim_bundle.labtrust-export.json")
-	cmd := exec.Command("go", "run", ".", "inspect", "science-claim", signed, "--reverify")
+	cmd := cliCommand("inspect", "science-claim", signed, "--reverify")
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfCLIEnv()
 	out, err := cmd.CombinedOutput()
@@ -316,10 +357,10 @@ func TestVerifyScienceClaimWithHandoffManifestCLI(t *testing.T) {
 		t.Fatal("fixture manifest missing pf_source_commit")
 	}
 	registry := filepath.Join(release, "artifact_registry.json")
-	args := append([]string{"go", "run", ".", "verify", "science-claim", bundle,
+	args := append([]string{"verify", "science-claim", bundle,
 		"--handoff", handoff, "--registry", registry, "--admission-profile", "labtrust_qc_release", "--release-mode"},
 		formalReleaseArgs(t, root)...)
-	cmd := exec.Command(args[0], args[1:]...)
+	cmd := cliCommand(args...)
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfReleaseEnv("PF_SOURCE_COMMIT=0f659b90c80c46a6bbfd51b0d37ea723b032fb9d", "PCS_CORE_PATH="+filepath.Join(root, "..", "pcs-core"))
 	out, err := cmd.CombinedOutput()
@@ -337,13 +378,13 @@ func TestVerifyScienceClaimWithHandoffAndRegistryCLI(t *testing.T) {
 	if _, err := os.Stat(registry); err != nil {
 		t.Skip("artifact registry fixture not present")
 	}
-	args := append([]string{"go", "run", ".", "verify", "science-claim", bundle,
+	args := append([]string{"verify", "science-claim", bundle,
 		"--handoff", handoff,
 		"--registry", registry,
 		"--admission-profile", "labtrust_qc_release",
 		"--release-mode"},
 		formalReleaseArgs(t, root)...)
-	cmd := exec.Command(args[0], args[1:]...)
+	cmd := cliCommand(args...)
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfReleaseEnv("PF_SOURCE_COMMIT=0f659b90c80c46a6bbfd51b0d37ea723b032fb9d")
 	out, err := cmd.CombinedOutput()
@@ -384,7 +425,7 @@ func TestVerifyReleaseChainCLI(t *testing.T) {
 	refreshReleaseManifestPins(t, root, artifactDir)
 	outPath := filepath.Join(t.TempDir(), "release_chain_validation_result.json")
 	registry := filepath.Join(release, "artifact_registry.json")
-	cmd := exec.Command("go", "run", ".", "verify", "release-chain",
+	cmd := cliCommand("verify", "release-chain",
 		"--manifest", manifest,
 		"--registry", registry,
 		"--artifact-dir", artifactDir,
@@ -410,14 +451,14 @@ func TestInspectPrintsCheckSummaryCLI(t *testing.T) {
 	bundle := filepath.Join(root, "tests", "pcs", "fixtures", "labtrust", "science_claim_bundle.certified.json")
 	signed := filepath.Join(t.TempDir(), "signed_science_claim_bundle.json")
 
-	sign := exec.Command("go", "run", ".", "sign", "science-claim", bundle, "--out", signed)
+	sign := cliCommand("sign", "science-claim", bundle, "--out", signed)
 	sign.Dir = pfDir(t)
 	sign.Env = pfCLIEnv()
 	if out, err := sign.CombinedOutput(); err != nil {
 		t.Fatalf("sign failed: %v\n%s", err, out)
 	}
 
-	inspect := exec.Command("go", "run", ".", "inspect", "science-claim", signed, "--strict")
+	inspect := cliCommand("inspect", "science-claim", signed, "--strict")
 	inspect.Dir = pfDir(t)
 	inspect.Env = pfCLIEnv()
 	out, err := inspect.CombinedOutput()
@@ -443,7 +484,7 @@ func TestReleaseModeRequiresHandoffCLI(t *testing.T) {
 	release := filepath.Join(root, "tests", "pcs", "fixtures", "labtrust-release")
 	bundle := filepath.Join(release, "science_claim_bundle.certified.json")
 	registry := filepath.Join(release, "artifact_registry.json")
-	cmd := exec.Command("go", "run", ".", "verify", "science-claim", bundle,
+	cmd := cliCommand("verify", "science-claim", bundle,
 		"--registry", registry, "--admission-profile", "labtrust_qc_release", "--release-mode")
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfReleaseEnv("PF_SOURCE_COMMIT=0f659b90c80c46a6bbfd51b0d37ea723b032fb9d")
@@ -462,7 +503,7 @@ func TestReleaseModeRequiresAdmissionProfileCLI(t *testing.T) {
 	bundle := filepath.Join(release, "science_claim_bundle.certified.json")
 	handoff := filepath.Join(release, "handoff_to_pf.json")
 	registry := filepath.Join(release, "artifact_registry.json")
-	cmd := exec.Command("go", "run", ".", "verify", "science-claim", bundle,
+	cmd := cliCommand("verify", "science-claim", bundle,
 		"--handoff", handoff, "--registry", registry, "--release-mode")
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfReleaseEnv("PF_SOURCE_COMMIT=0f659b90c80c46a6bbfd51b0d37ea723b032fb9d")
@@ -480,7 +521,7 @@ func TestReleaseModeRequiresRegistryCLI(t *testing.T) {
 	release := filepath.Join(root, "tests", "pcs", "fixtures", "labtrust-release")
 	bundle := filepath.Join(release, "science_claim_bundle.certified.json")
 	handoff := filepath.Join(release, "handoff_to_pf.json")
-	cmd := exec.Command("go", "run", ".", "verify", "science-claim", bundle,
+	cmd := cliCommand("verify", "science-claim", bundle,
 		"--handoff", handoff, "--admission-profile", "labtrust_qc_release", "--release-mode")
 	cmd.Dir = pfDir(t)
 	cmd.Env = pfReleaseEnv(
@@ -500,7 +541,7 @@ func TestExplainFailureCLI(t *testing.T) {
 	root := repoRoot(t)
 	bundle := filepath.Join(root, "tests", "pcs", "fixtures", "labtrust-release", "invalid_mismatched_trace_hash.json")
 	vrPath := filepath.Join(t.TempDir(), "verification_result.json")
-	verify := exec.Command("go", "run", ".", "verify", "science-claim", bundle, "--out", vrPath)
+	verify := cliCommand("verify", "science-claim", bundle, "--out", vrPath)
 	verify.Dir = pfDir(t)
 	verify.Env = pfCLIEnv()
 	out, err := verify.CombinedOutput()
@@ -510,7 +551,7 @@ func TestExplainFailureCLI(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected verify to reject invalid bundle: %s", out)
 	}
-	explain := exec.Command("go", "run", ".", "explain", "failure", vrPath)
+	explain := cliCommand("explain", "failure", vrPath)
 	explain.Dir = pfDir(t)
 	out, err = explain.CombinedOutput()
 	if err == nil {
@@ -543,7 +584,7 @@ func TestExplainComputationReleaseChainCLI(t *testing.T) {
 	if err := os.WriteFile(rcPath, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	explain := exec.Command("go", "run", ".", "explain", "release-chain", rcPath)
+	explain := cliCommand("explain", "release-chain", rcPath)
 	explain.Dir = pfDir(t)
 	out, err := explain.CombinedOutput()
 	if err == nil {

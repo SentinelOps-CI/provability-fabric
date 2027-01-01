@@ -996,14 +996,14 @@ func unifiedPolicyCompileCmd() *cobra.Command {
 
 			// Use existing policy compile logic
 			policyCompileCmd := policyCompileCmd()
-			policyCompileCmd.SetArgs([]string{
+			forward := []string{
 				"--in", inputFile,
 				"--out", outputDir,
-			})
-			if jsonOut {
-				policyCompileCmd.SetArgs(append(policyCompileCmd.ValidArgs, "--json"))
 			}
-
+			if jsonOut {
+				forward = append(forward, "--json")
+			}
+			policyCompileCmd.SetArgs(forward)
 			return policyCompileCmd.Execute()
 		},
 	}
@@ -1045,13 +1045,13 @@ func unifiedPolicyProveCmd() *cobra.Command {
 
 			// Use existing policy prove logic
 			policyProveCmd := policyProveCmd()
-			policyProveCmd.SetArgs([]string{
-				"--build-dir", buildDir,
-			})
-			if jsonOut {
-				policyProveCmd.SetArgs(append(policyProveCmd.ValidArgs, "--json"))
+			forward := []string{
+				"--build", buildDir,
 			}
-
+			if jsonOut {
+				forward = append(forward, "--json")
+			}
+			policyProveCmd.SetArgs(forward)
 			return policyProveCmd.Execute()
 		},
 	}
@@ -1139,13 +1139,13 @@ func unifiedReplayCmd() *cobra.Command {
 
 			// Use existing replay run logic
 			replayRunCmd := replayRunCmd()
-			replayRunCmd.SetArgs([]string{
+			forward := []string{
 				"--file", replayFile,
-			})
-			if jsonOut {
-				replayRunCmd.SetArgs(append(replayRunCmd.ValidArgs, "--json"))
 			}
-
+			if jsonOut {
+				forward = append(forward, "--json")
+			}
+			replayRunCmd.SetArgs(forward)
 			return replayRunCmd.Execute()
 		},
 	}

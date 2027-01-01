@@ -32,12 +32,12 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/spf13/cobra"
 
-	pfcmd "pf/cmd"
 	"gopkg.in/yaml.v3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	pfcmd "pf/cmd"
 )
 
 var (
@@ -180,7 +180,18 @@ func lintCmd() *cobra.Command {
 
 			// Run Lean builds
 			fmt.Println("Running Lean builds...")
-			if err := runCommand("find", ".", "-name", "lakefile.lean", "-execdir", "lake", "build", ";"); err != nil {
+			if err := filepath.WalkDir(".", func(path string, entry os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if entry.IsDir() && (entry.Name() == ".git" || entry.Name() == ".lake" || entry.Name() == "node_modules" || entry.Name() == "target") {
+					return filepath.SkipDir
+				}
+				if entry.Type().IsRegular() && entry.Name() == "lakefile.lean" {
+					return runCommandIn(filepath.Dir(path), "lake", "build")
+				}
+				return nil
+			}); err != nil {
 				return fmt.Errorf("Lean build failed: %w", err)
 			}
 
@@ -210,7 +221,7 @@ func signCmd() *cobra.Command {
 			}
 
 			fmt.Printf("Signing bundles in: %s\n", bundlePath)
-			if err := runCommand("cosign", "sign-blob", "--bundle", "spec.sig.bundle", "spec.sig"); err != nil {
+			if err := runCommandIn(bundlePath, "cosign", "sign-blob", "--bundle", "spec.sig.bundle", "spec.sig"); err != nil {
 				return fmt.Errorf("cosign signing failed: %w", err)
 			}
 
@@ -278,7 +289,7 @@ func watchCmd() *cobra.Command {
 			fmt.Printf("🔍 Watching %s for changes (debounce: %dms)\n", bundleDir, debounce)
 			fmt.Println("Press Ctrl+C to stop")
 
-			return watchDirectory(bundleDir, time.Duration(debounce)*time.Millisecond)
+			return watchDirectory(cmd.Context(), bundleDir, time.Duration(debounce)*time.Millisecond)
 		},
 	}
 
@@ -355,12 +366,19 @@ func copyDir(src, dst string) error {
 }
 
 func runCommand(name string, args ...string) error {
-	// Simplified command execution
-	fmt.Printf("Running: %s %v\n", name, args)
-	return nil
+	return runCommandIn("", name, args...)
 }
 
-func watchDirectory(dir string, debounce time.Duration) error {
+// Invoke the tool directly, with no shell expansion. A missing tool or a
+// nonzero exit must prevent lint, build and signing from reporting success.
+func runCommandIn(dir, name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+func watchDirectory(ctx context.Context, dir string, debounce time.Duration) error {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return fmt.Errorf("failed to create watcher: %w", err)
@@ -381,33 +399,45 @@ func watchDirectory(dir string, debounce time.Duration) error {
 		return fmt.Errorf("failed to add directories to watcher: %w", err)
 	}
 
-	var timer *time.Timer
+	return watchEvents(ctx, watcher.Events, watcher.Errors, debounce, func() error { return runLintAndNotify(dir) })
+}
 
+// Keep checking and debouncing on one goroutine. No callback survives shutdown.
+func watchEvents(ctx context.Context, events <-chan fsnotify.Event, failures <-chan error, debounce time.Duration, check func() error) error {
+	var timer *time.Timer
+	var ready <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		select {
-		case event, ok := <-watcher.Events:
+		case <-ctx.Done():
+			return ctx.Err()
+		case event, ok := <-events:
 			if !ok {
 				return nil
 			}
-
-			// Only watch for write events on relevant files
-			if event.Op&fsnotify.Write == fsnotify.Write {
-				if isRelevantFile(event.Name) {
-					// Reset timer
-					if timer != nil {
-						timer.Stop()
-					}
-					timer = time.AfterFunc(debounce, func() {
-						runLintAndNotify(dir)
-					})
-				}
+			if !event.Has(fsnotify.Write) || !isRelevantFile(event.Name) {
+				continue
 			}
-
-		case err, ok := <-watcher.Errors:
+			if timer == nil {
+				timer = time.NewTimer(debounce)
+			} else {
+				timer.Reset(debounce)
+			}
+			ready = timer.C
+		case <-ready:
+			ready = nil
+			if err := check(); err != nil {
+				return err
+			}
+		case err, ok := <-failures:
 			if !ok {
 				return nil
 			}
-			fmt.Printf("Watcher error: %v\n", err)
+			return fmt.Errorf("watcher error: %w", err)
 		}
 	}
 }
@@ -417,33 +447,11 @@ func isRelevantFile(path string) bool {
 	return ext == ".yaml" || ext == ".yml" || ext == ".lean" || ext == ".md"
 }
 
-func runLintAndNotify(dir string) {
-	fmt.Printf("\n🔄 Changes detected in %s, running checks...\n", dir)
-
-	// Run lint command
-	success := true
-	if err := runLint(dir); err != nil {
-		fmt.Printf("❌ Lint failed: %v\n", err)
-		success = false
-	} else {
-		fmt.Println("✅ Lint passed")
-	}
-
-	// Run build command
-	if err := runBuild(dir); err != nil {
-		fmt.Printf("❌ Build failed: %v\n", err)
-		success = false
-	} else {
-		fmt.Println("✅ Build passed")
-	}
-
-	// Send notification
-	sendNotification(success)
-
-	// Exit with appropriate code
-	if !success {
-		os.Exit(1)
-	}
+func runLintAndNotify(dir string) error {
+	fmt.Printf("Checking changes in %s\n", dir)
+	err := errors.Join(runLint(dir), runBuild(dir))
+	sendNotification(err == nil)
+	return err
 }
 
 func runLint(dir string) error {
@@ -471,7 +479,7 @@ func runBuild(dir string) error {
 
 	for _, file := range lakeFiles {
 		dir := filepath.Dir(file)
-		if err := runCommand("lake", "build"); err != nil {
+		if err := runCommandIn(dir, "lake", "build"); err != nil {
 			return fmt.Errorf("lake build failed in %s: %w", dir, err)
 		}
 	}
