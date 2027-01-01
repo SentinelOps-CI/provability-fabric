@@ -13,6 +13,7 @@ from scripts import sidecar_timing as timing
 def transcript(tests=timing.TIMING):
     lines = [f"test {name} ... ok" for name in tests]
     if tests == timing.TIMING:
+        lines.append("dfa_ns wall=888888 cpu=888999")
         lines.append("fifo_ns push=999999 pop=777777 cas=400000 push_cpu=600000 pop_cpu=700000 cas_cpu=400001")
     lines.append(f"test result: ok. {len(tests)} passed; 0 failed; 0 ignored; 186 filtered out;")
     return "\n".join(lines)
@@ -27,14 +28,22 @@ class EvidenceTests(unittest.TestCase):
             valid.replace("777777", "1000000"),
             valid.replace(timing.TIMING[0], timing.TIMING[1]),
             valid.replace("fifo_ns", "missing"),
+            valid.replace("dfa_ns", "missing"),
+            valid.replace("888888", "1000000"),
+            valid.replace("888888", "0"),
+            valid.replace("888999", "0"),
+            valid + "\ndfa_ns wall=20 cpu=21",
             valid.replace("4 passed", "3 passed"),
             valid + "\n" + valid,
         ):
             with self.subTest(output=bad):
                 self.assertFalse(timing.assess(bad, 0, timing.TIMING, True)[0])
-        passed, values = timing.assess(valid, 101, timing.TIMING, True)
+        passed, values, dfa = timing.assess(valid, 101, timing.TIMING, True)
         self.assertFalse(passed)
         self.assertEqual(values["push"], 999999)
+        self.assertEqual(dfa, {"wall": 888888, "cpu": 888999})
+        # CPU samples bracket the wall timer and need not fit its limit.
+        self.assertTrue(timing.assess(valid.replace("888999", "1000100"), 0, timing.TIMING, True)[0])
 
     def test_timeout_keeps_partial_log(self):
         with tempfile.TemporaryDirectory() as tmp:

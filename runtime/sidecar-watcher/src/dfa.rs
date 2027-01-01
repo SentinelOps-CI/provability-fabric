@@ -111,10 +111,46 @@ impl Default for DFAState {
     }
 }
 
+// Two overlapping words cover every byte of a 4..=8 byte name. Include
+// length in the comparison: e.g. "aaaa" and "aaaaa" have the same words.
+struct ShortCall {
+    tag: CallTag,
+    len: usize,
+    first: [u8; 4],
+    last: [u8; 4],
+    target: StateId,
+}
+
+impl ShortCall {
+    fn compile(tag: CallTag, tool: &str, target: StateId) -> Option<Self> {
+        let bytes = tool.as_bytes();
+        if bytes.len() > 8 {
+            return None;
+        }
+        Some(Self {
+            tag,
+            len: bytes.len(),
+            first: *bytes.first_chunk()?,
+            last: *bytes.last_chunk()?,
+            target,
+        })
+    }
+
+    #[inline(always)]
+    fn matches(&self, event: &Event) -> bool {
+        let bytes = event.tool_name.as_bytes();
+        self.tag == event.call_tag
+            && self.len == bytes.len()
+            && bytes.first_chunk() == Some(&self.first)
+            && bytes.last_chunk() == Some(&self.last)
+    }
+}
+
 /// A row retains the external state ID. Named calls distinguish tools that
 /// share a tag. Cold event kinds and wide numeric selectors use sparse storage.
 struct DispatchRow {
     jumps: DFAState,
+    short_call: Option<ShortCall>,
     named_calls: Vec<(CallTag, String, StateId)>,
     sparse: HashMap<(EventKind, u16), StateId>,
 }
@@ -129,6 +165,7 @@ impl DispatchRow {
                 emit_transitions: [id; 256],
                 is_accepting: false,
             },
+            short_call: None,
             named_calls: Vec::new(),
             sparse: HashMap::new(),
         }
@@ -185,19 +222,25 @@ impl DispatchRow {
             EventKind::Call => {
                 // Most exported rows have one named call. Compare it directly
                 // instead of computing a lexicographic ordering on every step.
-                match self.named_calls.as_slice() {
-                    [] => {}
-                    [(tag, tool, next)] => {
-                        if event.call_tag == *tag && event.tool_name == *tool {
-                            return *next;
-                        }
+                if let Some(call) = &self.short_call {
+                    if call.matches(event) {
+                        return call.target;
                     }
-                    calls => {
-                        let key = (event.call_tag, event.tool_name.as_str());
-                        if let Ok(index) =
-                            calls.binary_search_by(|(tag, tool, _)| (*tag, tool.as_str()).cmp(&key))
-                        {
-                            return calls[index].2;
+                } else {
+                    match self.named_calls.as_slice() {
+                        [] => {}
+                        [(tag, tool, next)] => {
+                            if event.call_tag == *tag && event.tool_name == *tool {
+                                return *next;
+                            }
+                        }
+                        calls => {
+                            let key = (event.call_tag, event.tool_name.as_str());
+                            if let Ok(index) = calls
+                                .binary_search_by(|(tag, tool, _)| (*tag, tool.as_str()).cmp(&key))
+                            {
+                                return calls[index].2;
+                            }
                         }
                     }
                 }
@@ -366,6 +409,13 @@ impl OptimizedDFA {
             states[index(edge.from_state)?].insert(&edge.event, edge.to_state)?;
         }
         for row in &mut states {
+            if let [(tag, name, target)] = row.named_calls.as_slice() {
+                if let Some(call) = ShortCall::compile(*tag, name, *target) {
+                    row.short_call = Some(call);
+                    row.named_calls = Vec::new();
+                    continue;
+                }
+            }
             row.named_calls.sort_unstable();
             if row.named_calls.windows(2).any(|pair| {
                 pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 && pair[0].2 != pair[1].2
@@ -637,6 +687,56 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn single_call_preserves_exact_name_and_tag() {
+        for name in [
+            "a",
+            "abc",
+            "aaaa",
+            "aaaaa",
+            "abcdef",
+            "abcdefg",
+            "abcdefgh",
+            "abcdefghi",
+            "é日",
+            "a\0bcde",
+        ] {
+            let dfa = OptimizedDFA::from_table(DFATable {
+                states: vec![0, 1, 2],
+                start: 0,
+                accepting: vec![1],
+                transitions: vec![
+                    Transition {
+                        from_state: 0,
+                        event: format!("call({name},1)"),
+                        to_state: 1,
+                    },
+                    Transition {
+                        from_state: 0,
+                        event: "call(1)".into(),
+                        to_state: 2,
+                    },
+                ],
+                rate_limits: vec![],
+            })
+            .unwrap();
+            let mut event = Event::new(EventKind::Call, 1, 0, name.to_owned());
+            assert_eq!(dfa.step(0, &event), 1);
+            event.call_tag = 2;
+            assert_eq!(dfa.step(0, &event), 0);
+            event.call_tag = 1;
+            event.tool_name.push('a');
+            assert_eq!(dfa.step(0, &event), 2);
+            for (index, ch) in name.char_indices() {
+                event.tool_name = name.to_owned();
+                event
+                    .tool_name
+                    .replace_range(index..index + ch.len_utf8(), "!");
+                assert_eq!(dfa.step(0, &event), 2);
+            }
+        }
+    }
+
+    #[test]
     fn test_optimized_dfa_creation() {
         let table = DFATable {
             states: vec![0, 1, 2],
@@ -868,12 +968,27 @@ mod tests {
 
         let event = Event::new(EventKind::Call, 1, 0, "tool1".to_string());
 
+        // Observe scheduling separately without discounting it from the gate.
+        #[cfg(target_os = "linux")]
+        let thread_ns = || {
+            use rustix::time::{clock_gettime, ClockId};
+            let now = clock_gettime(ClockId::ThreadCPUTime);
+            now.tv_sec as u128 * 1_000_000_000 + now.tv_nsec as u128
+        };
+        #[cfg(target_os = "linux")]
+        let before = thread_ns();
+
         // Benchmark hot path
         let start = Instant::now();
         for _ in 0..100_000 {
             std::hint::black_box(dfa.step(0, &event));
         }
         let duration = start.elapsed();
+        #[cfg(target_os = "linux")]
+        {
+            let cpu = thread_ns() - before;
+            println!("\ndfa_ns wall={} cpu={cpu}", duration.as_nanos());
+        }
 
         // Should complete in less than 1ms for 100k operations
         assert!(
