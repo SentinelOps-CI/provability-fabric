@@ -61,23 +61,8 @@ jobs:
         run: |
           set -euo pipefail
           cd core/cli/pf
-          if ls *_test.go >/dev/null 2>&1; then
-            go test -v -coverprofile=coverage.out ./...
-            COVERAGE=$(go tool cover -func=coverage.out | grep total: | awk '{print $3}' | sed 's/%//')
-            echo "Coverage: $COVERAGE%"
-            if [ "$ENFORCE_COVERAGE" = "true" ]; then
-              if awk "BEGIN {exit !($COVERAGE < 90)}"; then
-                echo "Coverage below 90% threshold"
-                exit 1
-              fi
-            else
-              echo "Coverage gate skipped on PR (enforced on main push / weekly)."
-            fi
-          else
-            # The CLI exercises the real binary from tests under cmd/.
-            go build -mod=readonly -v ./...
-            go test -mod=readonly -count=1 -v ./...
-          fi
+          python3 -m unittest test_check_coverage
+          bash coverage.sh
 
       - name: Verify Go SDK dependencies and behavior
         working-directory: core/sdk/go
