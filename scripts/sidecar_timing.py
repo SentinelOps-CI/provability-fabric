@@ -22,10 +22,14 @@ TIMING = (
 )
 BEHAVIOR = tuple("concurrency::tests::" + name for name in (
     "fifo_matches_reference_for_short_histories",
+    "fifo_concurrent_histories_match_lean",
     "fifo_transfers_ownership_without_retaining_a_copy",
     "test_concurrent_ring_buffer",
 ))
-FIFO = re.compile(r"^fifo_ns push=(\d+) pop=(\d+) cas=(\d+) push_cpu=(\d+) pop_cpu=(\d+) cas_cpu=(\d+)$", re.M)
+if sys.platform == "linux":
+    BEHAVIOR += ("concurrency::tests::fifo_ingress_observation",)
+FIFO = re.compile(r"^fifo_ns push=([0-9]{1,20}) pop=([0-9]{1,20}) cas=([0-9]{1,20}) push_cpu=([0-9]{1,20}) pop_cpu=([0-9]{1,20}) cas_cpu=([0-9]{1,20})$", re.M)
+DFA = re.compile(r"^dfa_ns wall=([0-9]{1,20}) cpu=([0-9]{1,20})$", re.M)
 FIELDS = ("push", "pop", "cas", "push_cpu", "pop_cpu", "cas_cpu")
 LIMIT_NS = 1_000_000
 
@@ -72,19 +76,53 @@ def snapshot():
     return result
 
 
-def assess(output, exit_code, tests, require_fifo):
+def assess(output, exit_code, tests, require_metrics):
     # A missing filter silently selects zero Rust tests. Verify names and totals.
     summary = f"test result: ok. {len(tests)} passed; 0 failed; 0 ignored;"
     names = re.findall(r"^test (\S+) \.\.\.", output, re.M)
     ok = exit_code == 0 and summary in output and sorted(names) == sorted(tests)
     rows = FIFO.findall(output)
-    if require_fifo:
-        if len(rows) != 1:
-            return False, None
+    if require_metrics:
+        dfa = DFA.findall(output)
+        # A malformed second record must not disappear during regex matching.
+        if (len(rows) != 1 or len(dfa) != 1
+                or len(re.findall(r"^fifo_ns\b", output, re.M)) != 1
+                or len(re.findall(r"^dfa_ns\b", output, re.M)) != 1):
+            return False, None, None
         values = dict(zip(FIELDS, map(int, rows[0])))
         ok = ok and all(0 < values[key] < LIMIT_NS for key in ("push", "pop"))
-        return ok, values
-    return ok, None
+        wall, cpu = map(int, dfa[0])
+        ok = ok and 0 < wall < LIMIT_NS and cpu > 0
+        return ok, values, {"wall": wall, "cpu": cpu}
+    return ok, None, None
+
+
+def contention_sample(output):
+    """The elapsed interval includes thread creation, transfer and joins."""
+    rows = [line for line in output.splitlines() if line.startswith("fifo_mpmc ")]
+    if len(rows) != 1:
+        return None
+    match = re.fullmatch(r"fifo_mpmc producers=4 consumers=2 items=4000 wall_ns=([1-9][0-9]{0,19})", rows[0])
+    if not match:
+        return None
+    return {"producers": 4, "consumers": 2, "items": 4000, "wall_ns": int(match[1])}
+
+
+def ingress_sample(output):
+    """Validate a single Linux observation without imposing a timing budget."""
+    rows = [line for line in output.splitlines() if line.startswith("fifo_ingress_ns ")]
+    if len(rows) != 1:
+        return None
+    match = re.fullmatch(
+        r"fifo_ingress_ns workers=4 items=100000 idle_wall=([0-9]{1,20}) idle_cpu=([0-9]{1,20}) "
+        r"submit=([0-9]{1,20}) total=([0-9]{1,20})", rows[0])
+    if not match:
+        return None
+    wall, cpu, submit, total = map(int, match.groups())
+    if not wall or not 0 < submit <= total:
+        return None
+    return {"workers": 4, "items": 100000, "idle_wall": wall, "idle_cpu": cpu,
+            "submit": submit, "total": total}
 
 
 def trial(binary, tests, report, label):
@@ -104,9 +142,16 @@ def trial(binary, tests, report, label):
     (report / f"{label}.log").write_bytes(raw)
     output = raw.decode(errors="replace")
     print(output, flush=True)
-    ok, values = assess(output, code, tests, tests == TIMING and sys.platform == "linux")
-    row = {"label": label, "exit": code, "pass": ok, "fifo_ns": values,
+    ok, values, dfa = assess(output, code, tests, tests == TIMING and sys.platform == "linux")
+    row = {"label": label, "exit": code, "pass": ok, "fifo_ns": values, "dfa_ns": dfa,
            "process_wall_ns": elapsed, "before": before, "after": after}
+    if tests == BEHAVIOR:
+        row["fifo_mpmc"] = contention_sample(output)
+        ok = ok and row["fifo_mpmc"] is not None
+        if sys.platform == "linux":
+            row["fifo_ingress_ns"] = ingress_sample(output)
+            ok = ok and row["fifo_ingress_ns"] is not None
+        row["pass"] = ok
     with (report / "results.jsonl").open("a") as out:
         print(json.dumps(row), file=out)
     print(f"{label} exit={code} pass={ok}", flush=True)

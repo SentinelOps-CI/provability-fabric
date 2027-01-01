@@ -18,12 +18,49 @@ digest and executable digests before running them.
 Each job runs three trials of each profile, with one test thread per invocation.
 Odd lanes run test first in rounds one and three. Even lanes use the reverse
 order. A failed trial does not cancel later trials or other lanes. Each profile
-also runs the bounded reference histories, ownership test and concurrent test
-(four producers, two consumers, 4,000 distinct deliveries). These check behavior
-under contention. The time limit applies to the single-thread loops only.
+also runs the bounded reference histories, ownership test, short concurrent
+histories and a transfer test with four producers and two consumers. The
+one-millisecond limit applies to the single-thread loops only.
 
-Every lane retains host.json, results.jsonl and the raw logs. The FIFO values
-are nanoseconds. The Linux thread CPU clock surrounds each wall measurement
+## Concurrent FIFO observations
+
+The offline Lean check regenerates 168 rows from `Runtime.BoundedFIFO.step`.
+For zero, one and three usable slots, each possible initial occupancy has
+24 total orders of two distinct pushes and two pops. The Rust test samples
+16 schedules per occupancy. A witness must respect every completion before
+a later invocation, reproduce all four replies and leave exactly the observed
+drain sequence. Overlapping calls permit either order. The clock reads bracket
+each call and perturb scheduling. This checks the recorded histories only.
+It does not prove linearizability for all executions or verify memory ordering.
+
+The separate `fifo_mpmc` sample records 4,000 transfers through 31 usable
+slots. Wall time includes thread startup, retries, collection and joins.
+Sorting and the delivery check occur after the timer. A missing or malformed
+sample fails evidence collection. The elapsed value is descriptive. Keep
+these observations distinct from production workload measurements.
+
+Linux lanes also retain one `fifo_ingress_ns` sample per profile after the
+timed trials. Four workers start with a 131,072-slot queue. During a requested
+150 ms idle interval, `idle_wall` measures elapsed time and `idle_cpu` measures
+process CPU time across threads, including any remaining worker startup.
+The producer then submits 100,000 integers. The `submit` and `total` intervals
+start together. The former ends after enqueueing, the latter after draining
+and joining. These observations measure worker scheduling and queue overhead.
+Workers drop the integers without running application handlers. Their times
+do not decide the one-millisecond gate. Missing or inconsistent samples fail
+evidence collection.
+
+An ingress without live workers rejects new events and returns ownership.
+The live count is a snapshot. Failure after admission remains possible.
+Shutdown reports a panicked worker in builds that unwind. The workspace
+release binary uses panic abort, so this recovery path applies only to
+unwinding builds such as the Rust test harness.
+
+Every lane retains host.json, results.jsonl and the raw logs. The FIFO and DFA
+values are nanoseconds. The DFA sample records the wall time of the same
+100,000 dispatches and the enclosing thread CPU interval. The runner rejects
+duplicate or missing measurements on Linux and checks the raw wall time
+against the same strict limit as the Rust test. The Linux thread CPU clock surrounds each wall measurement
 and includes the wall-clock reads. Elapsed time in excess of thread time is
 consistent with off-CPU delay. A pair of clocks cannot attribute delay to a
 specific cause. The atomic cursor cost is a diagnostic measured after the FIFO.
