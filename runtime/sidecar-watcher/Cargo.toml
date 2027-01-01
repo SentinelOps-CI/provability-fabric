@@ -36,7 +36,8 @@ cbor4ii = { version = "1.2.5", features = ["serde1"] }
 rand = "0.8"
 arc-swap = "1.6"
 parking_lot = "0.12"
-crossbeam-queue = "0.3.12"
+crossbeam-utils = "0.8.21"
+try-lock = "0.2.5"
 
 [[bin]]
 name = "emit_observation"

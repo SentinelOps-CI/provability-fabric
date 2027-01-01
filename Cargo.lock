@@ -4502,7 +4502,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "cbor4ii",
- "crossbeam-queue",
+ "crossbeam-utils",
  "ed25519-dalek",
  "jsonschema",
  "k8s-openapi",
@@ -4526,6 +4526,7 @@ dependencies = [
  "tokio-test",
  "tracing",
  "tracing-subscriber",
+ "try-lock",
  "uuid",
 ]
 

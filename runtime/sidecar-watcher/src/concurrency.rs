@@ -15,7 +15,7 @@
  */
 
 use arc_swap::ArcSwap;
-use crossbeam_queue::ArrayQueue;
+use crossbeam_utils::{Backoff, CachePadded};
 use parking_lot::RwLock;
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,12 +23,15 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use try_lock::TryLock;
 
-/// Bounded multi-producer, multi-consumer FIFO. Preserve the historical
-/// reserved slot, including the zero-usable-slot case (ArrayQueue requires
-/// a nonzero capacity). Values move through the queue without cloning.
+/// Bounded MPMC FIFO with one reserved slot. The historical public name is
+/// retained for source compatibility. Progress is slot-dependent: a descheduled
+/// owner can delay another caller at the same slot. No lock-free guarantee.
 pub struct LockFreeRingBuffer<T> {
-    queue: Option<ArrayQueue<T>>,
+    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
+    slots: Box<[TryLock<Option<T>>]>,
 }
 
 impl<T> LockFreeRingBuffer<T> {
@@ -37,44 +40,85 @@ impl<T> LockFreeRingBuffer<T> {
             .checked_next_power_of_two()
             .expect("ring capacity overflow");
         Self {
-            queue: (capacity > 1).then(|| ArrayQueue::new(capacity - 1)),
+            head: CachePadded::new(AtomicUsize::new(0)),
+            tail: CachePadded::new(AtomicUsize::new(0)),
+            slots: (0..capacity).map(|_| TryLock::new(None)).collect(),
         }
     }
 
     /// Number of slots including the reserved slot.
     pub fn slot_capacity(&self) -> usize {
-        // The absent queue still represents the reserved slot.
-        self.queue.as_ref().map_or(1, |q| q.capacity() + 1)
+        self.slots.len()
     }
 
-    /// Return the unmodified item if the queue is full.
-    #[inline(always)]
+    // Only the owner of the slot for cursor c can advance that cursor from
+    // c to c+1. Recheck under the guard: another caller may have advanced
+    // while we were acquiring it. Unlock publishes the cursor update to the
+    // next owner, including a caller that started with a stale position.
+    // Power-of-two indexing preserves the slot mapping across usize wrap.
+    #[inline]
     pub fn push(&self, item: T) -> Result<(), T> {
-        match &self.queue {
-            Some(queue) => queue.push(item),
-            None => Err(item),
+        let mask = self.slots.len() - 1;
+        let backoff = Backoff::new();
+        loop {
+            let tail = self.tail.load(Ordering::Acquire);
+            if let Some(mut slot) = self.slots[tail & mask].try_lock() {
+                if self.tail.load(Ordering::Acquire) == tail {
+                    if tail.wrapping_sub(self.head.load(Ordering::Acquire)) >= mask {
+                        return Err(item);
+                    }
+                    // No user callbacks or drops inside the critical section.
+                    debug_assert!(slot.is_none());
+                    *slot = Some(item);
+                    self.tail.store(tail.wrapping_add(1), Ordering::Release);
+                    return Ok(());
+                }
+            }
+            backoff.snooze();
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn pop(&self) -> Option<T> {
-        self.queue.as_ref()?.pop()
+        let mask = self.slots.len() - 1;
+        let backoff = Backoff::new();
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            if let Some(mut slot) = self.slots[head & mask].try_lock() {
+                if self.head.load(Ordering::Acquire) == head {
+                    if self.tail.load(Ordering::Acquire) == head {
+                        return None;
+                    }
+                    let value = slot.take();
+                    debug_assert!(value.is_some());
+                    self.head.store(head.wrapping_add(1), Ordering::Release);
+                    return value;
+                }
+            }
+            backoff.snooze();
+        }
     }
 
-    /// Snapshot only. Concurrent producers and consumers can change it immediately.
-    #[inline]
+    /// Snapshot only. Concurrent operations can change it immediately.
     pub fn len(&self) -> usize {
-        self.queue.as_ref().map_or(0, ArrayQueue::len)
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            let len = self.tail.load(Ordering::Acquire).wrapping_sub(head);
+            if len < self.slots.len() && head == self.head.load(Ordering::Acquire) {
+                return len;
+            }
+            std::hint::spin_loop();
+        }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.queue.as_ref().is_none_or(ArrayQueue::is_empty)
+        self.len() == 0
     }
 
     #[inline]
     pub fn is_full(&self) -> bool {
-        self.queue.as_ref().is_none_or(ArrayQueue::is_full)
+        self.len() == self.slots.len() - 1
     }
 }
 
@@ -103,7 +147,10 @@ impl IngressWaiters {
     // can claim different workers. A stale snapshot always gets rechecked.
     fn claim(&self) -> Option<usize> {
         for (index, word) in self.idle.iter().enumerate() {
-            let mut mask = word.load(Ordering::SeqCst);
+            // Pair publication with registration even if nobody is waiting.
+            // If registration follows this RMW, the worker observes the
+            // published item on recheck. Otherwise we claim its wakeup bit.
+            let mut mask = word.fetch_or(0, Ordering::SeqCst);
             while mask != 0 {
                 let offset = mask.trailing_zeros() as usize;
                 let bit = 1 << offset;
@@ -468,6 +515,24 @@ mod tests {
 
         assert!(buffer.is_empty());
         assert_eq!(buffer.pop(), None);
+    }
+
+    #[test]
+    fn fifo_cursors_cross_machine_word_boundary() {
+        let queue = LockFreeRingBuffer::new(4);
+        queue.head.store(usize::MAX - 1, Ordering::Relaxed);
+        queue.tail.store(usize::MAX - 1, Ordering::Relaxed);
+        for v in 0..3 {
+            assert_eq!(queue.push(v), Ok(()));
+        }
+        assert_eq!(queue.push(3), Err(3));
+        assert!(queue.is_full());
+        assert_eq!(queue.pop(), Some(0));
+        assert_eq!(queue.push(3), Ok(()));
+        for v in 1..4 {
+            assert_eq!(queue.pop(), Some(v));
+        }
+        assert!(queue.is_empty());
     }
 
     #[test]
@@ -1051,7 +1116,7 @@ mod tests {
         println!("100k push operations: {:?}", push_duration);
         println!("100k pop operations: {:?}", pop_duration);
 
-        // Diagnostic only. ArrayQueue advances a shared cursor with a CAS.
+        // Diagnostic only. Preserve the historical shared cursor CAS control.
         // Measure the uncontended primitive separately, after the queue, and
         // never subtract it from the elapsed times or adjust the thresholds.
         let cursor = AtomicUsize::new(0);
