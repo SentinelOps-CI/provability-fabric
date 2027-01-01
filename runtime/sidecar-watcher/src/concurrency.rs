@@ -29,7 +29,6 @@ use std::time::Duration;
 /// a nonzero capacity). Values move through the queue without cloning.
 pub struct LockFreeRingBuffer<T> {
     queue: Option<ArrayQueue<T>>,
-    capacity: usize,
 }
 
 impl<T> LockFreeRingBuffer<T> {
@@ -39,17 +38,17 @@ impl<T> LockFreeRingBuffer<T> {
             .expect("ring capacity overflow");
         Self {
             queue: (capacity > 1).then(|| ArrayQueue::new(capacity - 1)),
-            capacity,
         }
     }
 
     /// Number of slots including the reserved slot.
     pub fn slot_capacity(&self) -> usize {
-        self.capacity
+        // The absent queue still represents the reserved slot.
+        self.queue.as_ref().map_or(1, |q| q.capacity() + 1)
     }
 
     /// Return the unmodified item if the queue is full.
-    #[inline]
+    #[inline(always)]
     pub fn push(&self, item: T) -> Result<(), T> {
         match &self.queue {
             Some(queue) => queue.push(item),
@@ -57,7 +56,7 @@ impl<T> LockFreeRingBuffer<T> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn pop(&self) -> Option<T> {
         self.queue.as_ref()?.pop()
     }
@@ -70,12 +69,12 @@ impl<T> LockFreeRingBuffer<T> {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.queue.as_ref().is_none_or(ArrayQueue::is_empty)
     }
 
     #[inline]
     pub fn is_full(&self) -> bool {
-        self.len() == self.capacity - 1
+        self.queue.as_ref().is_none_or(ArrayQueue::is_full)
     }
 }
 
@@ -469,6 +468,29 @@ mod tests {
 
         assert!(buffer.is_empty());
         assert_eq!(buffer.pop(), None);
+    }
+
+    #[test]
+    fn fifo_snapshots_survive_repeated_wraparound() {
+        for requested in [2, 3, 4, 5, 17, 127, 128, 129] {
+            let queue = LockFreeRingBuffer::new(requested);
+            let limit = requested.next_power_of_two() - 1;
+            for round in 0..64 {
+                assert!(queue.is_empty());
+                for index in 0..limit {
+                    assert!(!queue.is_full());
+                    queue.push((round, index)).unwrap();
+                }
+                assert!(queue.is_full());
+                assert_eq!(queue.push((round, limit)), Err((round, limit)));
+                for index in 0..limit {
+                    assert!(!queue.is_empty());
+                    assert_eq!(queue.pop(), Some((round, index)));
+                }
+                assert_eq!(queue.len(), 0);
+                assert!(!queue.is_full());
+            }
+        }
     }
 
     #[test]

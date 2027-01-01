@@ -28,7 +28,8 @@ BEHAVIOR = tuple("concurrency::tests::" + name for name in (
 ))
 if sys.platform == "linux":
     BEHAVIOR += ("concurrency::tests::fifo_ingress_observation",)
-FIFO = re.compile(r"^fifo_ns push=(\d+) pop=(\d+) cas=(\d+) push_cpu=(\d+) pop_cpu=(\d+) cas_cpu=(\d+)$", re.M)
+FIFO = re.compile(r"^fifo_ns push=([0-9]{1,20}) pop=([0-9]{1,20}) cas=([0-9]{1,20}) push_cpu=([0-9]{1,20}) pop_cpu=([0-9]{1,20}) cas_cpu=([0-9]{1,20})$", re.M)
+DFA = re.compile(r"^dfa_ns wall=([0-9]{1,20}) cpu=([0-9]{1,20})$", re.M)
 FIELDS = ("push", "pop", "cas", "push_cpu", "pop_cpu", "cas_cpu")
 LIMIT_NS = 1_000_000
 
@@ -75,19 +76,25 @@ def snapshot():
     return result
 
 
-def assess(output, exit_code, tests, require_fifo):
+def assess(output, exit_code, tests, require_metrics):
     # A missing filter silently selects zero Rust tests. Verify names and totals.
     summary = f"test result: ok. {len(tests)} passed; 0 failed; 0 ignored;"
     names = re.findall(r"^test (\S+) \.\.\.", output, re.M)
     ok = exit_code == 0 and summary in output and sorted(names) == sorted(tests)
     rows = FIFO.findall(output)
-    if require_fifo:
-        if len(rows) != 1:
-            return False, None
+    if require_metrics:
+        dfa = DFA.findall(output)
+        # A malformed second record must not disappear during regex matching.
+        if (len(rows) != 1 or len(dfa) != 1
+                or len(re.findall(r"^fifo_ns\b", output, re.M)) != 1
+                or len(re.findall(r"^dfa_ns\b", output, re.M)) != 1):
+            return False, None, None
         values = dict(zip(FIELDS, map(int, rows[0])))
         ok = ok and all(0 < values[key] < LIMIT_NS for key in ("push", "pop"))
-        return ok, values
-    return ok, None
+        wall, cpu = map(int, dfa[0])
+        ok = ok and 0 < wall < LIMIT_NS and cpu > 0
+        return ok, values, {"wall": wall, "cpu": cpu}
+    return ok, None, None
 
 
 def contention_sample(output):
@@ -135,8 +142,8 @@ def trial(binary, tests, report, label):
     (report / f"{label}.log").write_bytes(raw)
     output = raw.decode(errors="replace")
     print(output, flush=True)
-    ok, values = assess(output, code, tests, tests == TIMING and sys.platform == "linux")
-    row = {"label": label, "exit": code, "pass": ok, "fifo_ns": values,
+    ok, values, dfa = assess(output, code, tests, tests == TIMING and sys.platform == "linux")
+    row = {"label": label, "exit": code, "pass": ok, "fifo_ns": values, "dfa_ns": dfa,
            "process_wall_ns": elapsed, "before": before, "after": after}
     if tests == BEHAVIOR:
         row["fifo_mpmc"] = contention_sample(output)

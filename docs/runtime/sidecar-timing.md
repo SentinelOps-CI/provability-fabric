@@ -56,8 +56,11 @@ Shutdown reports a panicked worker in builds that unwind. The workspace
 release binary uses panic abort, so this recovery path applies only to
 unwinding builds such as the Rust test harness.
 
-Every lane retains host.json, results.jsonl and the raw logs. The FIFO values
-are nanoseconds. The Linux thread CPU clock surrounds each wall measurement
+Every lane retains host.json, results.jsonl and the raw logs. The FIFO and DFA
+values are nanoseconds. The DFA sample records the wall time of the same
+100,000 dispatches and the enclosing thread CPU interval. The runner rejects
+duplicate or missing measurements on Linux and checks the raw wall time
+against the same strict limit as the Rust test. The Linux thread CPU clock surrounds each wall measurement
 and includes the wall-clock reads. Elapsed time in excess of thread time is
 consistent with off-CPU delay. A pair of clocks cannot attribute delay to a
 specific cause. The atomic cursor cost is a diagnostic measured after the FIFO.
